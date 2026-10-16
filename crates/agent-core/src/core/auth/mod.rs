@@ -27,6 +27,7 @@ pub mod github_copilot;
 pub mod google_vertex;
 pub mod identity;
 pub mod kimi_code;
+pub mod local_status;
 pub mod muse;
 mod openai_codex;
 mod pkce;

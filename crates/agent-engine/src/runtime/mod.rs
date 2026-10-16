@@ -1768,6 +1768,13 @@ impl Runtime {
         &self.model
     }
 
+    /// Non-secret login status of `provider` for this runtime's credential
+    /// source (`SessionQuery::AuthStatus`). Remote sources report only that a
+    /// broker serves the provider — the client holds nothing to inspect.
+    pub fn auth_status_json(&self, provider: &str) -> serde_json::Value {
+        auth_status_for_source(&self.credential_source, provider)
+    }
+
     pub fn http_client(&self) -> &Client {
         &self.client
     }
@@ -6381,5 +6388,49 @@ mod memory_binding_tests {
             assert_eq!(bound_key(&runtime), key_of(chat.path()), "{selector}");
             assert_eq!(runtime.memory_backend.base(), agent_core::config::base_dir());
         }
+    }
+}
+
+/// `SessionQuery::AuthStatus` for a credential source (see
+/// `Runtime::auth_status_json`). Never returns a secret: the Remote branch
+/// echoes only the provider, the Local branch is `auth::local_status`.
+pub(crate) fn auth_status_for_source(
+    source: &crate::auth::CredentialSource,
+    provider: &str,
+) -> serde_json::Value {
+    match source {
+        crate::auth::CredentialSource::Local => {
+            crate::auth::local_status::local_auth_status(provider).to_json()
+        }
+        crate::auth::CredentialSource::Remote { .. } => {
+            serde_json::json!({ "provider": provider, "source": "remote" })
+        }
+    }
+}
+
+#[cfg(test)]
+mod auth_status_tests {
+    use super::auth_status_for_source;
+    use crate::auth::CredentialSource;
+
+    #[test]
+    fn remote_source_reports_remote_and_never_the_machine_token() {
+        let src = CredentialSource::Remote {
+            endpoint: "http://127.0.0.1:1/broker/k".into(),
+            machine_token: "machine-SECRET".into(),
+        };
+        let v = auth_status_for_source(&src, "openai-codex");
+        assert_eq!(v, serde_json::json!({"provider":"openai-codex","source":"remote"}));
+        assert!(!v.to_string().contains("machine-SECRET"));
+        assert!(!v.to_string().contains("broker/k"));
+    }
+
+    #[test]
+    fn local_source_reports_local_status_shape() {
+        let v = auth_status_for_source(&CredentialSource::Local, "no-such-provider-xyz");
+        assert_eq!(v["source"], "local");
+        assert_eq!(v["provider"], "no-such-provider-xyz");
+        assert_eq!(v["present"], false);
+        assert_eq!(v["verdict"], "missing");
     }
 }

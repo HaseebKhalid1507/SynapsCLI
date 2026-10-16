@@ -4975,6 +4975,7 @@ impl SessionActor {
                     "should_compact": a.should_compact(),
                 })
             }
+            SessionQuery::AuthStatus { provider } => self.runtime.auth_status_json(&provider),
             SessionQuery::ContextReport => {
                 use crate::engine::commands::{context_command, CommandResult};
                 match context_command(&self.runtime, Some(&self.conv.api_messages)) {

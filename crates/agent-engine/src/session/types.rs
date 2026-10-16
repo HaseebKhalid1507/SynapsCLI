@@ -1682,6 +1682,12 @@ pub enum SessionQuery {
     /// [`FEATURE_CACHE_EXPIRY`](super::wire::FEATURE_CACHE_EXPIRY): an
     /// older daemon cannot decode it.
     CacheExpiry,
+    /// Non-secret login status of one provider for THIS session's credential
+    /// source: `{provider, source:"local", present, kind, refreshable,
+    /// access_expired, expires_at_ms, verdict}` from the local `auth.json`, or
+    /// `{provider, source:"remote"}` when a broker serves credentials. Never
+    /// carries a token, key, account id or path (auth::local_status).
+    AuthStatus { provider: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2295,6 +2301,20 @@ mod tests {
         }
         assert_eq!(ToolCall.title(), CONFIRM_PROMPT_TITLE);
         assert_eq!(Activation.title(), CONFIRM_ACTIVATION_PROMPT_TITLE);
+    }
+
+    #[test]
+    fn auth_status_query_wire_shape() {
+        // The frame body a daemon client sends.
+        let q: SessionQuery = serde_json::from_str(r#"{"query":"auth_status","provider":"openai-codex"}"#).unwrap();
+        match q {
+            SessionQuery::AuthStatus { ref provider } => assert_eq!(provider, "openai-codex"),
+            other => panic!("wrong variant {other:?}"),
+        }
+        assert_eq!(
+            serde_json::to_value(&q).unwrap(),
+            serde_json::json!({"query":"auth_status","provider":"openai-codex"})
+        );
     }
 
     #[test]
