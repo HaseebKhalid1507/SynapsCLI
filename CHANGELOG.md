@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- **Request trace: a retried request keeps the record of its failed
+  attempt.** The trace writer saved the newest record of a request in place
+  of each one waiting in its queue, so when it was behind by one record
+  (storage a few milliseconds slower than the retry) the failed first
+  attempt was written as a second copy of the attempt that followed it:
+  `request-trace.jsonl` and `synaps trace export` showed the retry twice and
+  the failure, with its HTTP status, not at all. Each attempt now writes its
+  own record.
+
 ## [0.13.0] — 2026-11-27
 
 Several clients can share a daemon session safely: a reply reaches only the

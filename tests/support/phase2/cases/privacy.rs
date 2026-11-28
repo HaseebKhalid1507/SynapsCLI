@@ -48,18 +48,22 @@ async fn s3_timing_buckets_headers_first_byte_model_event_are_ordered_and_distin
         .expect("first-model-event bucket observed");
     let end = t.stream_end_ms.expect("stream-end bucket observed");
 
-    // Tolerant lower bounds: each stage must absorb its own injected delay.
+    // Tolerant lower bounds: each stage must absorb its own injected delay
+    // and every delay before it. Cumulative from send start, never a gap
+    // between two client observations: the stub arms the next delay when it
+    // has sent a stage, so a client scheduled late observes that stage late
+    // and the gap shrinks, while the cumulative bound holds under any load.
     assert!(
         headers >= HEADER_MS - 50,
         "headers_ms={headers} < header delay"
     );
     assert!(
-        first_byte >= headers + FIRST_BYTE_MS - 50,
-        "first_byte_ms={first_byte} must include the body delay beyond headers_ms={headers}"
+        first_byte >= HEADER_MS + FIRST_BYTE_MS - 50,
+        "first_byte_ms={first_byte} must include the header and body delays (headers_ms={headers})"
     );
     assert!(
-        first_event >= first_byte + EVENT_MS - 50,
-        "first_model_event_ms={first_event} must include the event delay beyond first_byte_ms={first_byte}"
+        first_event >= HEADER_MS + FIRST_BYTE_MS + EVENT_MS - 50,
+        "first_model_event_ms={first_event} must include all three delays (first_byte_ms={first_byte})"
     );
     assert!(end >= first_event, "stream_end after first model event");
     // Distinct buckets: collapsing headers/first-byte/first-event into one
