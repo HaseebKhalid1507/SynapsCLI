@@ -496,8 +496,12 @@ async fn cancellation_while_awaiting_headers_emits_one_canceled_record() {
 
 #[tokio::test]
 async fn timing_buckets_from_independently_delayed_stages() {
-    const STAGE_MS: u64 = 80;
-    const TOL_MS: u64 = 60; // tolerant lower bound per stage
+    // As long as S3's delays (`tests/support/phase2/cases/privacy.rs`): the
+    // strict ordering below carries the distinct-buckets claim alone, and a
+    // client stalled for a whole stage observes two stages in the same
+    // millisecond.
+    const STAGE_MS: u64 = 250;
+    const SLACK_MS: u64 = 20;
     let app = Router::new().route(
         "/v1/messages",
         axum_post(|| async {
@@ -543,14 +547,29 @@ async fn timing_buckets_from_independently_delayed_stages() {
     let first_event = t.first_model_event_ms.expect("first model event observed");
     let end = t.stream_end_ms.expect("stream end observed");
 
-    assert!(headers >= TOL_MS, "headers delayed: {headers}ms");
+    // Lower bounds are CUMULATIVE from send start, never a gap between two
+    // client observations. The server's delays run back to back, so stage k
+    // cannot be observed before k * STAGE_MS, however the threads are
+    // scheduled. A gap bound (`first_byte >= headers + delay`) does not hold
+    // under load: the server arms its next delay when it has sent a stage,
+    // and a client that is scheduled late observes that stage late, which
+    // eats into the gap (seen: headers 132 ms, first byte 162 ms).
     assert!(
-        first_byte >= headers + TOL_MS,
-        "first byte distinctly after headers: {headers} → {first_byte}"
+        headers >= STAGE_MS - SLACK_MS,
+        "headers carry the header delay: {headers}ms"
     );
     assert!(
-        first_event >= first_byte + TOL_MS,
-        "first model event distinctly after first byte: {first_byte} → {first_event}"
+        first_byte >= 2 * STAGE_MS - SLACK_MS,
+        "first byte carries the header and body delays: {headers} → {first_byte}"
+    );
+    assert!(
+        first_event >= 3 * STAGE_MS - SLACK_MS,
+        "first model event carries all three delays: {first_byte} → {first_event}"
+    );
+    // Distinct buckets: one observation recorded for two stages fails here.
+    assert!(
+        headers < first_byte && first_byte < first_event,
+        "three distinct observations: {headers} / {first_byte} / {first_event}"
     );
     assert!(end >= first_event, "stream end ordered last");
     assert!(t.send_start_unix_ms.is_some());
