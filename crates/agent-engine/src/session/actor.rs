@@ -2758,7 +2758,9 @@ impl SessionActor {
         // Hand the freed pages back: jemalloc otherwise keeps them as
         // dirty/muzzy for its decay window, and a parked session that
         // still shows in RssAnon buys nothing.
-        crate::core::memstat::purge_arenas();
+        if let Err(e) = crate::core::memstat::purge_arenas() {
+            tracing::warn!(session = %self.id, error = %e, "park: jemalloc purge failed");
+        }
         // F10: release the journal lock so an in-process --continue can
         // pick up the parked session (the daemon will fail to re-acquire
         // on unpark and surface a clear error instead of a zombie).

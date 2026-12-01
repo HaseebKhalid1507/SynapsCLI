@@ -48,7 +48,7 @@ fn hl(ss: &SyntaxSet, theme: &Theme, token: &str, code: &str) -> usize {
 }
 
 fn snap() -> (u64, u64) {
-    purge_arenas();
+    purge_arenas().expect("jemalloc purge");
     let s = self_snapshot();
     (s.jemalloc_allocated_kb, s.rss_anon_kb)
 }

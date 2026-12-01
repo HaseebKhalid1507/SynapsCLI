@@ -79,8 +79,10 @@ fn res(r: &memstat::MallctlResult) -> &str {
 
 /// `arena.<all>.purge` and one ladder line at `stage`.
 pub fn purge_arenas(stage: &'static str) {
-    memstat::purge_arenas();
-    memstat::ladder(stage, &"");
+    match memstat::purge_arenas() {
+        Ok(()) => memstat::ladder(stage, &""),
+        Err(e) => memstat::ladder(stage, &format_args!("purge_err={e:?}")),
+    }
 }
 
 /// Idle purge delay: `SYNAPS_CLIENT_PURGE_SECS` (alias
@@ -163,8 +165,8 @@ impl IdlePurge {
                 let n = self.delay.map(|d| d.as_secs()).unwrap_or(0);
                 memstat::ladder("idle+N", &format_args!("n={n}"));
                 purge_arenas("purged");
-            } else {
-                memstat::purge_arenas();
+            } else if let Err(e) = memstat::purge_arenas() {
+                memstat::ladder("purge", &format_args!("purge_err={e:?}"));
             }
         }
         if let (Some(window), Some(since)) = (syntect_idle(), self.idle_since) {

@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- **Freeing memory back to the system now actually happens.** When a session
+  parked, when you ran `synaps daemon purge`, and when an attached TUI went
+  idle, Synaps asked its allocator to hand unused memory back, and the request
+  was silently refused every time. Memory came back only on the allocator's
+  own schedule, about a second or two later in the daemon. Now it is returned
+  on the spot, and the daemon logs a refusal instead of hiding it.
+
 ## [0.13.0] — 2026-11-27
 
 Several clients can share a daemon session safely: a reply reaches only the
