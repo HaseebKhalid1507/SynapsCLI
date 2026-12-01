@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- **An extension widget or theme file with a non-ASCII colour value no
+  longer crashes the TUI.** A colour such as `#1é345` closed the TUI at
+  once. It is now skipped like any other invalid colour.
+
 ## [0.13.0] — 2026-11-27
 
 Several clients can share a daemon session safely: a reply reaches only the
