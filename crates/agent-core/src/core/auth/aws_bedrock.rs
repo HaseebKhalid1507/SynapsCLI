@@ -622,7 +622,6 @@ impl AwsApi for AwsHttpApi {
         })
     }
     async fn converse_stream(&self, q: SignedRequest) -> Result<ConverseEventStream, AwsError> {
-        use futures::StreamExt;
         let url = format!("https://{}{}", q.host, q.path);
         let mut request = self.http.post(url).body(q.body);
         for (name, value) in q.headers {
@@ -634,48 +633,56 @@ impl AwsApi for AwsHttpApi {
             .map_err(|_| AwsError::Upstream)?
             .error_for_status()
             .map_err(|_| AwsError::Upstream)?;
-        let chunks = response.bytes_stream();
-        // `unfold` owns the response and parser buffer. Dropping the returned
-        // stream drops the response immediately (cancellation), while yielding
-        // one frame at a time and retaining at most one bounded frame.
-        const MAX_FRAME: usize = 1024 * 1024;
-        let stream = futures::stream::unfold(
-            (Box::pin(chunks), Vec::<u8>::new(), false),
-            |(mut chunks, mut buffer, done)| async move {
-                if done {
-                    return None;
-                }
-                loop {
-                    if buffer.len() >= 4 {
-                        let total = u32::from_be_bytes(buffer[..4].try_into().ok()?) as usize;
-                        if !(16..=MAX_FRAME).contains(&total) {
-                            return Some((Err(AwsError::Upstream), (chunks, buffer, true)));
-                        }
-                        if buffer.len() >= total {
-                            let frame: Vec<u8> = buffer.drain(..total).collect();
-                            let event = decode_event_frame(&frame);
-                            let terminal = matches!(event, Ok(Some(ConverseEvent::Done)) | Err(_));
-                            match event {
-                                Ok(Some(event)) => {
-                                    return Some((Ok(event), (chunks, buffer, terminal)))
-                                }
-                                Ok(None) => continue,
-                                Err(error) => return Some((Err(error), (chunks, buffer, true))),
-                            }
-                        }
-                    }
-                    match chunks.next().await {
-                        Some(Ok(chunk)) if buffer.len() + chunk.len() <= MAX_FRAME => {
-                            buffer.extend_from_slice(&chunk)
-                        }
-                        Some(_) => return Some((Err(AwsError::Upstream), (chunks, buffer, true))),
-                        None => return Some((Err(AwsError::Upstream), (chunks, buffer, true))),
-                    }
-                }
-            },
-        );
-        Ok(Box::pin(stream))
+        Ok(frame_events(response.bytes_stream()))
     }
+}
+
+const MAX_FRAME: usize = 1024 * 1024;
+
+/// Reassembles EventStream frames from HTTP body chunks.
+fn frame_events<S, E>(chunks: S) -> ConverseEventStream
+where
+    S: Stream<Item = Result<bytes::Bytes, E>> + Send + 'static,
+{
+    use futures::StreamExt;
+    // `unfold` owns the response and parser buffer. Dropping the returned
+    // stream drops the response immediately (cancellation), while yielding
+    // one frame at a time. Before each read the buffer holds less than one
+    // frame (`total <= MAX_FRAME`), so it never exceeds that plus one chunk.
+    let stream = futures::stream::unfold(
+        (Box::pin(chunks), Vec::<u8>::new(), false),
+        |(mut chunks, mut buffer, done)| async move {
+            if done {
+                return None;
+            }
+            loop {
+                if buffer.len() >= 4 {
+                    let total = u32::from_be_bytes(buffer[..4].try_into().ok()?) as usize;
+                    if !(16..=MAX_FRAME).contains(&total) {
+                        return Some((Err(AwsError::Upstream), (chunks, buffer, true)));
+                    }
+                    if buffer.len() >= total {
+                        let frame: Vec<u8> = buffer.drain(..total).collect();
+                        let event = decode_event_frame(&frame);
+                        let terminal = matches!(event, Ok(Some(ConverseEvent::Done)) | Err(_));
+                        match event {
+                            Ok(Some(event)) => {
+                                return Some((Ok(event), (chunks, buffer, terminal)))
+                            }
+                            Ok(None) => continue,
+                            Err(error) => return Some((Err(error), (chunks, buffer, true))),
+                        }
+                    }
+                }
+                match chunks.next().await {
+                    Some(Ok(chunk)) if chunk.len() <= MAX_FRAME => buffer.extend_from_slice(&chunk),
+                    Some(_) => return Some((Err(AwsError::Upstream), (chunks, buffer, true))),
+                    None => return Some((Err(AwsError::Upstream), (chunks, buffer, true))),
+                }
+            }
+        },
+    );
+    Box::pin(stream)
 }
 
 fn decode_event_frame(bytes: &[u8]) -> Result<Option<ConverseEvent>, AwsError> {
@@ -949,4 +956,121 @@ pub fn sign_bedrock_request(
         body: body.into(),
         headers,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use futures::{executor::block_on, stream, StreamExt};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    fn frame(event_type: &str, payload: &str) -> Vec<u8> {
+        let mut hs = Vec::new();
+        for (name, value) in [
+            (":message-type", "event"),
+            (":event-type", event_type),
+            (":content-type", "application/json"),
+        ] {
+            hs.push(name.len() as u8);
+            hs.extend_from_slice(name.as_bytes());
+            hs.push(7);
+            hs.extend_from_slice(&(value.len() as u16).to_be_bytes());
+            hs.extend_from_slice(value.as_bytes());
+        }
+        let total = 16 + hs.len() + payload.len();
+        let mut out = (total as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(&(hs.len() as u32).to_be_bytes());
+        out.extend_from_slice(&crc32(&out).to_be_bytes());
+        out.extend_from_slice(&hs);
+        out.extend_from_slice(payload.as_bytes());
+        out.extend_from_slice(&crc32(&out).to_be_bytes());
+        out
+    }
+
+    /// A text-delta frame of exactly `size` bytes.
+    fn text_frame(size: usize) -> Vec<u8> {
+        let empty = frame(
+            "contentBlockDelta",
+            r#"{"contentBlockDelta":{"delta":{"text":""}}}"#,
+        );
+        let text = "x".repeat(size - empty.len());
+        frame(
+            "contentBlockDelta",
+            &format!(r#"{{"contentBlockDelta":{{"delta":{{"text":"{text}"}}}}}}"#),
+        )
+    }
+
+    fn stop_frame() -> Vec<u8> {
+        frame("messageStop", r#"{"messageStop":{}}"#)
+    }
+
+    fn run(chunks: Vec<Vec<u8>>) -> Vec<Result<ConverseEvent, AwsError>> {
+        let chunks = stream::iter(chunks.into_iter().map(|c| Ok::<_, ()>(Bytes::from(c))));
+        block_on(frame_events(chunks).collect())
+    }
+
+    #[test]
+    fn large_frame_straddling_two_chunks_with_next_frame_decodes() {
+        let a = text_frame(MAX_FRAME);
+        assert_eq!(a.len(), MAX_FRAME);
+        let n = a.len() / 2;
+        let mut second = a[n..].to_vec();
+        second.extend_from_slice(&stop_frame());
+        let out = run(vec![a[..n].to_vec(), second]);
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(matches!(&out[0], Ok(ConverseEvent::TextDelta(t)) if t.len() > MAX_FRAME / 2));
+        assert!(matches!(out[1], Ok(ConverseEvent::Done)));
+    }
+
+    #[test]
+    fn declared_total_over_max_frame_errors() {
+        let mut big = stop_frame();
+        big[..4].copy_from_slice(&((MAX_FRAME + 1) as u32).to_be_bytes());
+        let out = run(vec![big]);
+        assert!(matches!(out[..], [Err(AwsError::Upstream)]), "{out:?}");
+    }
+
+    #[test]
+    fn endless_junk_errors_without_unbounded_reads() {
+        // A prelude that declares a maximal frame, then zeros forever.
+        let pulled = Arc::new(AtomicUsize::new(0));
+        let counter = pulled.clone();
+        let mut first = (MAX_FRAME as u32).to_be_bytes().to_vec();
+        first.resize(4096, 0);
+        let junk = stream::iter(std::iter::once(first).chain(std::iter::repeat(vec![0; 4096])))
+            .take(MAX_FRAME / 4096 * 4)
+            .map(move |c| {
+                counter.fetch_add(c.len(), Ordering::Relaxed);
+                Ok::<_, ()>(Bytes::from(c))
+            });
+        let out: Vec<_> = block_on(frame_events(junk).collect());
+        assert!(matches!(out[..], [Err(AwsError::Upstream)]), "{out:?}");
+        assert!(pulled.load(Ordering::Relaxed) <= MAX_FRAME + 4096);
+    }
+
+    #[test]
+    fn chunk_over_max_frame_errors() {
+        let mut chunk = stop_frame();
+        chunk.resize(MAX_FRAME + 1, 0);
+        let out = run(vec![chunk]);
+        assert!(matches!(out[..], [Err(AwsError::Upstream)]), "{out:?}");
+    }
+
+    #[test]
+    fn many_tiny_chunks_decode() {
+        let mut bytes = text_frame(300);
+        bytes.extend_from_slice(&stop_frame());
+        let out = run(bytes.chunks(1).map(<[u8]>::to_vec).collect());
+        assert!(
+            matches!(
+                out[..],
+                [Ok(ConverseEvent::TextDelta(_)), Ok(ConverseEvent::Done)]
+            ),
+            "{out:?}"
+        );
+    }
 }
