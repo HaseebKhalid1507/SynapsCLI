@@ -1245,6 +1245,23 @@ fn open_help_find_for_ambiguous_slash(app: &mut App, registry: &Arc<CommandRegis
     true
 }
 
+/// Byte length of the longest prefix shared by all `matches` (non-empty),
+/// always ending on a char boundary of the first one.
+fn common_prefix_len(matches: &[String]) -> usize {
+    let first = &matches[0];
+    let mut common_len = (0..first.len())
+        .take_while(|&i| {
+            matches
+                .iter()
+                .all(|m| m.as_bytes().get(i) == first.as_bytes().get(i))
+        })
+        .count();
+    while !first.is_char_boundary(common_len) {
+        common_len -= 1;
+    }
+    common_len
+}
+
 /// Tab completion for slash commands. First Tab completes to the longest
 /// common prefix; subsequent Tabs cycle through all matches. Falls back to
 /// fuzzy matching when no prefix matches exist. Cycle state is cleared by
@@ -1281,13 +1298,7 @@ fn handle_tab_complete(app: &mut App, registry: &Arc<CommandRegistry>) {
         // Multiple prefix matches: first extend to longest common prefix; if that
         // didn't add anything new, start cycling through matches.
         let first = &matches[0];
-        let common_len = (0..first.len())
-            .take_while(|&i| {
-                matches
-                    .iter()
-                    .all(|m| m.as_bytes().get(i) == first.as_bytes().get(i))
-            })
-            .count();
+        let common_len = common_prefix_len(&matches);
 
         if common_len > partial.len() {
             // Extend to common prefix — don't start cycling yet.
@@ -1311,6 +1322,28 @@ mod tests {
     use super::*;
     use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
     use synaps_cli::Session;
+
+    #[test]
+    fn common_prefix_len_stops_on_char_boundary() {
+        let m = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // "é" = C3 A9, "è" = C3 A8: they share a byte, not a character.
+        assert_eq!(common_prefix_len(&m(&["éa", "èb"])), 0);
+        assert_eq!(common_prefix_len(&m(&["aéa", "aèb"])), 1);
+        assert_eq!(common_prefix_len(&m(&["abc", "abd"])), 2);
+        assert_eq!(common_prefix_len(&m(&["é"])), 2);
+    }
+
+    #[test]
+    fn tab_complete_does_not_panic_when_matches_split_a_character() {
+        // "é" = C3 A9, "è" = C3 A8: "/x" + Tab used to slice inside the char.
+        let registry = Arc::new(CommandRegistry::new(&["xéa", "xèb"], vec![]));
+        let mut app = make_app();
+        app.set_input_text("/x");
+        handle_tab_complete(&mut app, &registry);
+        // No longer prefix to add, so it starts cycling from the first match.
+        assert_eq!(app.input_first_line(), "/xèb");
+        assert!(app.tab_cycle.is_some());
+    }
 
     fn models_key(code: KeyCode) -> Event {
         Event::Key(crossterm::event::KeyEvent::new(code, KeyModifiers::NONE))
