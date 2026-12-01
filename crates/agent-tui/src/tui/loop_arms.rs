@@ -85,15 +85,9 @@ pub(crate) fn handle_widget_event(
     }
 }
 
-/// Parse a CSS-style hex color string (e.g. "#ff0000") into a ratatui Color.
+/// Parse a widget's `#rrggbb` color. Extension input: anything else is `None`.
 fn parse_hex_color(s: &str) -> Option<ratatui::style::Color> {
-    let s = s.strip_prefix('#')?;
-    if s.len() != 6 {
-        return None;
-    }
-    let r = u8::from_str_radix(&s[0..2], 16).ok()?;
-    let g = u8::from_str_radix(&s[2..4], 16).ok()?;
-    let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+    let (r, g, b) = theme::mxc::parse_hex(s)?;
     Some(ratatui::style::Color::Rgb(r, g, b))
 }
 
@@ -637,6 +631,27 @@ pub(crate) fn abort_myx_live(app: &mut App) {
 #[cfg(test)]
 mod extension_toast_tests {
     use super::finished_toast_lines;
+    use ratatui::style::Color;
+
+    /// An extension widget's `fg`/`bg` is untrusted: six bytes that are not
+    /// six ASCII hex digits are rejected instead of crashing the TUI.
+    #[test]
+    fn widget_hex_color_with_non_ascii_bytes_is_rejected() {
+        assert_eq!(super::parse_hex_color("#1\u{e9}345"), None);
+    }
+
+    /// `from_str_radix` takes a leading `+`; a hex colour must not.
+    #[test]
+    fn widget_hex_color_rejects_a_sign() {
+        assert_eq!(super::parse_hex_color("#+f+f+f"), None);
+    }
+
+    #[test]
+    fn widget_hex_color_parses_rrggbb() {
+        assert_eq!(super::parse_hex_color("#ff0000"), Some(Color::Rgb(255, 0, 0)));
+        assert_eq!(super::parse_hex_color("#64E0D0"), Some(Color::Rgb(0x64, 0xe0, 0xd0)));
+        assert_eq!(super::parse_hex_color("ff0000"), None);
+    }
 
     /// "✓ Loaded 0 extensions" on every boot without extensions is noise.
     #[test]
