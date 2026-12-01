@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- `/sessions` and the other `synaps chat` / `synaps attach` lines that show a
+  short session id no longer crash when the id is short or not plain ASCII.
+
 ## [0.13.0] — 2026-11-27
 
 Several clients can share a daemon session safely: a reply reaches only the
