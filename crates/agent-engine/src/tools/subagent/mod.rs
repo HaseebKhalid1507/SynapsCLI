@@ -2235,6 +2235,11 @@ mod worker_context_window_wire_tests {
     }
 }
 
+/// A worker's time limit: the call's `timeout` against the WORKER turn
+/// budget, and a budget stop reported as a timeout.
+#[cfg(all(test, feature = "command-exec"))]
+mod time_limit_tests;
+
 /// The loopback provider and wire assertions the host-path twin
 /// (`tests/worker_config_inherit.rs`) shares.
 #[cfg(test)]
