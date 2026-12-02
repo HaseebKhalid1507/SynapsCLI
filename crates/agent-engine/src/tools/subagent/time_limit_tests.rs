@@ -340,3 +340,29 @@ async fn a_blocking_worker_stopped_by_its_time_budget_has_timed_out() {
         "{out}"
     );
 }
+
+/// The one policy point: a call's `timeout` (any, 0 included) drops the
+/// budget's wall clock; no `timeout` keeps it; nothing else changes.
+#[test]
+fn the_worker_budget_drops_its_wall_clock_only_for_a_call_timeout() {
+    let mut config = agent_core::config::TurnBudgetsConfig::default();
+    config.worker.max_elapsed_secs = Some(10800);
+    config.worker.max_tool_calls = Some(agent_core::config::TurnLimit::Max(1024));
+    let capped = super::worker_turn_budget(&config, None);
+    assert_eq!(
+        capped.max_elapsed,
+        Some(std::time::Duration::from_secs(10800))
+    );
+    for timeout in [14400, 600, 0] {
+        let budget = super::worker_turn_budget(&config, Some(timeout));
+        assert_eq!(budget.max_elapsed, None, "timeout {timeout}");
+        assert_eq!(
+            crate::runtime::budget::TurnBudget {
+                max_elapsed: capped.max_elapsed,
+                ..budget
+            },
+            capped,
+            "timeout {timeout}: only the wall clock changes"
+        );
+    }
+}

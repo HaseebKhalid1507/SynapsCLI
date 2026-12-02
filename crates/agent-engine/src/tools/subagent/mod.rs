@@ -122,7 +122,8 @@ impl WorkerWorkspace {
 /// paths (`oneshot`, `start`, `resume`) call it so the policy cannot regress.
 ///
 /// Called immediately after `Runtime::new()` in each spawn path, before any
-/// streaming starts.
+/// streaming starts. `call_timeout` is the `timeout` the call gave, if any
+/// (see [`worker_turn_budget`]).
 pub(crate) fn apply_subagent_runtime_policy(
     runtime: &mut crate::Runtime,
     config: &crate::config::SynapsConfig,
@@ -130,6 +131,7 @@ pub(crate) fn apply_subagent_runtime_policy(
     session_allow_all: Option<&std::sync::Arc<crate::tools::SessionConfirmLatch>>,
     telemetry: Option<&crate::runtime::telemetry::WorkerTelemetry>,
     workspace: &WorkerWorkspace,
+    call_timeout: Option<u64>,
 ) {
     // Workers run where their parent session runs. Under the daemon the
     // process cwd/env belong to the daemon, not the session; without this
@@ -211,10 +213,7 @@ pub(crate) fn apply_subagent_runtime_policy(
     // Task 23: workers run under the WORKER turn budget (typed config
     // overrides applied); the single policy point keeps all three spawn
     // paths identical.
-    runtime.set_turn_budget(crate::runtime::budget::TurnBudget::from_config(
-        crate::runtime::budget::TurnRole::Worker,
-        &config.turn_budgets,
-    ));
+    runtime.set_turn_budget(worker_turn_budget(&config.turn_budgets, call_timeout));
 
     // Automatic context rollover (`subagent_context_management`,
     // `subagent_rollover_tokens`). Inert until the spawn path attaches the
@@ -230,6 +229,38 @@ pub(crate) fn apply_subagent_runtime_policy(
     // The model is not chosen yet: `fit_subagent_context_window` drops a
     // window the worker's model cannot open once it is.
     runtime.set_context_window(config.context_window);
+}
+
+/// The WORKER turn budget for one spawn. A `timeout` given on the call is
+/// the worker's wall-clock limit (`0` = none), enforced by the spawn path's
+/// own deadline, so the budget's `max_elapsed`
+/// (`turn_budget.worker.max_elapsed_secs`) is dropped and never cuts it
+/// shorter. With no `timeout` on the call (the session default applies) the
+/// configured cap stays. Every other dimension is the configured one.
+pub(crate) fn worker_turn_budget(
+    config: &agent_core::config::TurnBudgetsConfig,
+    call_timeout: Option<u64>,
+) -> crate::runtime::budget::TurnBudget {
+    let mut budget = crate::runtime::budget::TurnBudget::from_config(
+        crate::runtime::budget::TurnRole::Worker,
+        config,
+    );
+    if call_timeout.is_some() {
+        budget.max_elapsed = None;
+    }
+    budget
+}
+
+/// A worker turn that its wall-clock budget ended. The worker ran out of
+/// time: every spawn path reports it as timed out (resumable), like its own
+/// `timeout`, never as a provider failure.
+pub(crate) fn is_wall_clock_stop(error: &agent_core::TurnError) -> bool {
+    matches!(
+        error.outcome,
+        agent_core::TurnOutcome::BudgetExceeded {
+            dimension: agent_core::BudgetDimension::WallClock
+        }
+    )
 }
 
 /// The window a worker on `model` runs with, given the configured
@@ -474,7 +505,7 @@ mod subagent_thinking_tests {
             let params = if value == "xhigh" { json!({}) } else { json!({"thinking":value}) };
             let level = resolve_subagent_thinking(&params, None, &cfg).unwrap();
             let mut runtime = crate::Runtime::new_headless();
-            apply_subagent_runtime_policy(&mut runtime, &cfg, None, None, None, &Default::default());
+            apply_subagent_runtime_policy(&mut runtime, &cfg, None, None, None, &Default::default(), None);
             runtime.set_model("openai-codex/gpt-6-astra".into());
             let parent = crate::Runtime::codex_delegation_plan(runtime.model(), ReasoningLevel::Ultra, CodexRequestRole::Foreground).unwrap();
             apply_codex_worker_reasoning(&mut runtime, Some(&parent));
@@ -590,7 +621,7 @@ mod cache_ttl_policy_tests {
         );
 
         // Apply the subagent runtime policy — this is what the spawn paths call.
-        apply_subagent_runtime_policy(&mut runtime, &parent_config, None, None, None, &Default::default());
+        apply_subagent_runtime_policy(&mut runtime, &parent_config, None, None, None, &Default::default(), None);
 
         // Post-condition: TTL must be FiveMinutes regardless of parent config.
         assert_eq!(
@@ -621,7 +652,7 @@ mod cache_ttl_policy_tests {
             "pre-condition: must be Hybrid"
         );
 
-        apply_subagent_runtime_policy(&mut runtime, &parent_config, None, None, None, &Default::default());
+        apply_subagent_runtime_policy(&mut runtime, &parent_config, None, None, None, &Default::default(), None);
 
         assert_eq!(
             runtime.cache_ttl(),
@@ -642,7 +673,7 @@ mod cache_ttl_policy_tests {
             .expect("Runtime::new() must succeed in test environment");
         runtime.set_cache_ttl(CacheTtl::FiveMinutes);
 
-        apply_subagent_runtime_policy(&mut runtime, &parent_config, None, None, None, &Default::default());
+        apply_subagent_runtime_policy(&mut runtime, &parent_config, None, None, None, &Default::default(), None);
 
         assert_eq!(
             runtime.cache_ttl(),
@@ -673,7 +704,7 @@ mod cache_ttl_policy_tests {
             "pre-condition: auto resolves to 1h on OAuth"
         );
 
-        apply_subagent_runtime_policy(&mut runtime, &parent_config, None, None, None, &Default::default());
+        apply_subagent_runtime_policy(&mut runtime, &parent_config, None, None, None, &Default::default(), None);
 
         assert_eq!(runtime.cache_ttl(), CacheTtl::FiveMinutes.into());
         assert_eq!(
@@ -690,7 +721,7 @@ mod cache_ttl_policy_tests {
             .await
             .expect("Runtime::new() must succeed in test environment");
 
-        apply_subagent_runtime_policy(&mut runtime, &config, None, None, None, &Default::default());
+        apply_subagent_runtime_policy(&mut runtime, &config, None, None, None, &Default::default(), None);
 
         assert_eq!(
             runtime.codex_request_role(),
@@ -708,7 +739,7 @@ mod cache_ttl_policy_tests {
         let mut runtime = crate::Runtime::new_headless();
         assert!(!runtime.tool_spill_policy().is_enabled(), "off until configured");
         let config = agent_core::config::load_config_from_str("tool_output_spill_bytes = 20000\n");
-        apply_subagent_runtime_policy(&mut runtime, &config, None, None, None, &Default::default());
+        apply_subagent_runtime_policy(&mut runtime, &config, None, None, None, &Default::default(), None);
         assert_eq!(runtime.tool_spill_policy().threshold_bytes, 20_000);
         let spill = runtime.tool_spill();
         let dir = spill.dir().expect("a worker gets its own spill dir");
@@ -717,7 +748,7 @@ mod cache_ttl_policy_tests {
         assert!(key.starts_with("session-"), "keyed by the runtime trace session: {key}");
         // `0` keeps a worker on the legacy path.
         let off = agent_core::config::load_config_from_str("tool_output_spill_bytes = 0\n");
-        apply_subagent_runtime_policy(&mut runtime, &off, None, None, None, &Default::default());
+        apply_subagent_runtime_policy(&mut runtime, &off, None, None, None, &Default::default(), None);
         assert!(!runtime.tool_spill().is_enabled());
     }
 
@@ -727,10 +758,10 @@ mod cache_ttl_policy_tests {
         let mut runtime = crate::Runtime::new_headless();
         assert!(!runtime.read_dedupe(), "off until configured");
         let on = agent_core::config::load_config_from_str("");
-        apply_subagent_runtime_policy(&mut runtime, &on, None, None, None, &Default::default());
+        apply_subagent_runtime_policy(&mut runtime, &on, None, None, None, &Default::default(), None);
         assert!(runtime.read_dedupe());
         let off = agent_core::config::load_config_from_str("read_dedupe = off\n");
-        apply_subagent_runtime_policy(&mut runtime, &off, None, None, None, &Default::default());
+        apply_subagent_runtime_policy(&mut runtime, &off, None, None, None, &Default::default(), None);
         assert!(!runtime.read_dedupe());
     }
 
@@ -741,10 +772,10 @@ mod cache_ttl_policy_tests {
         let mut runtime = crate::Runtime::new_headless();
         assert!(!runtime.tool_keepwarm(), "off until configured");
         let on = agent_core::config::load_config_from_str("");
-        apply_subagent_runtime_policy(&mut runtime, &on, None, None, None, &Default::default());
+        apply_subagent_runtime_policy(&mut runtime, &on, None, None, None, &Default::default(), None);
         assert!(runtime.tool_keepwarm());
         let off = agent_core::config::load_config_from_str("cache_keepwarm_tools = off\n");
-        apply_subagent_runtime_policy(&mut runtime, &off, None, None, None, &Default::default());
+        apply_subagent_runtime_policy(&mut runtime, &off, None, None, None, &Default::default(), None);
         assert!(!runtime.tool_keepwarm());
     }
 
@@ -767,7 +798,7 @@ mod cache_ttl_policy_tests {
             "bash_timeout = 90\nbash_max_timeout = 1200\nmax_tool_output = 120000\n\
              cache_diagnostics = true\nrequest_compression = off\nrequest_compression_level = 7\n",
         );
-        apply_subagent_runtime_policy(&mut runtime, &config, None, None, None, &Default::default());
+        apply_subagent_runtime_policy(&mut runtime, &config, None, None, None, &Default::default(), None);
         assert_eq!(runtime.bash_timeout(), 90);
         assert_eq!(runtime.bash_max_timeout(), 1200);
         assert_eq!(runtime.max_tool_output(), 120000);
@@ -781,7 +812,7 @@ mod cache_ttl_policy_tests {
         assert_eq!(chain.previous_message_id(), None);
         // Back to the defaults when the config says so (no stickiness).
         let plain = agent_core::config::load_config_from_str("");
-        apply_subagent_runtime_policy(&mut runtime, &plain, None, None, None, &Default::default());
+        apply_subagent_runtime_policy(&mut runtime, &plain, None, None, None, &Default::default(), None);
         assert_eq!(
             (
                 runtime.bash_timeout(),
@@ -804,10 +835,10 @@ mod cache_ttl_policy_tests {
         let mut runtime = crate::Runtime::new_headless();
         runtime.set_hook_bus(view.clone());
         let on = agent_core::config::load_config_from_str("");
-        apply_subagent_runtime_policy(&mut runtime, &on, None, None, None, &Default::default());
+        apply_subagent_runtime_policy(&mut runtime, &on, None, None, None, &Default::default(), None);
         assert!(std::sync::Arc::ptr_eq(runtime.hook_bus(), &view), "default on: kept");
         let off = agent_core::config::load_config_from_str("subagent_transform_hooks = off\n");
-        apply_subagent_runtime_policy(&mut runtime, &off, None, None, None, &Default::default());
+        apply_subagent_runtime_policy(&mut runtime, &off, None, None, None, &Default::default(), None);
         assert!(!runtime.hook_bus().is_worker_view(), "off: detached");
         assert!(!std::sync::Arc::ptr_eq(runtime.hook_bus(), &host), "never the full host bus");
     }
@@ -890,7 +921,7 @@ mod codex_ultra_worker_tests {
         let parent = parent("openai-codex/gpt-6-astra", ReasoningLevel::Ultra).unwrap();
         assert_eq!(parent.wire_effort, Some(CodexWireEffort::XHigh));
         let mut runtime = crate::Runtime::new_headless();
-        apply_subagent_runtime_policy(&mut runtime, &Default::default(), None, None, None, &Default::default());
+        apply_subagent_runtime_policy(&mut runtime, &Default::default(), None, None, None, &Default::default(), None);
         runtime.set_model(parent.qualified_model.clone());
         assert_eq!(runtime.reasoning_level(), ReasoningLevel::Medium);
         apply_codex_worker_reasoning(&mut runtime, Some(&parent));
@@ -921,7 +952,7 @@ mod codex_ultra_worker_tests {
             "openrouter/openai/gpt-6-astra",
         ] {
             let mut runtime = crate::Runtime::new_headless();
-            apply_subagent_runtime_policy(&mut runtime, &Default::default(), None, None, None, &Default::default());
+            apply_subagent_runtime_policy(&mut runtime, &Default::default(), None, None, None, &Default::default(), None);
             runtime.set_model(model.into());
             let default = runtime.reasoning_level();
             apply_codex_worker_reasoning(&mut runtime, Some(&parent));
@@ -962,7 +993,7 @@ mod codex_ultra_worker_tests {
             .is_none());
         }
         let mut runtime = crate::Runtime::new_headless();
-        apply_subagent_runtime_policy(&mut runtime, &Default::default(), None, None, None, &Default::default());
+        apply_subagent_runtime_policy(&mut runtime, &Default::default(), None, None, None, &Default::default(), None);
         runtime.set_model("openai-codex/gpt-6-astra".into());
         apply_codex_worker_reasoning(&mut runtime, None);
         assert_eq!(runtime.reasoning_level(), ReasoningLevel::Medium);
@@ -984,7 +1015,7 @@ mod codex_ultra_worker_tests {
         };
         let parent = crate::Runtime::new_headless();
         let mut independent = crate::Runtime::new_headless();
-        apply_subagent_runtime_policy(&mut independent, &Default::default(), None, None, None, &Default::default());
+        apply_subagent_runtime_policy(&mut independent, &Default::default(), None, None, None, &Default::default(), None);
         let mut worker = crate::Runtime::new_headless();
         apply_subagent_runtime_policy(
             &mut worker,
@@ -993,6 +1024,7 @@ mod codex_ultra_worker_tests {
             Some(parent.session_allow_all()),
             None,
             &Default::default(),
+            None,
         );
         assert!(Arc::ptr_eq(
             parent.session_allow_all(),
@@ -1051,6 +1083,7 @@ mod codex_ultra_worker_tests {
             Some(parent.session_allow_all()),
             None,
             &Default::default(),
+            None,
         );
         assert!(later.session_allow_all().allows_all(&jev));
         worker.session_allow_all().clear();
@@ -1130,6 +1163,7 @@ mod codex_ultra_worker_tests {
             None,
             Some(&parent.worker_telemetry().for_worker("spike", "sa_7")),
             &Default::default(),
+            None,
         );
         assert_eq!(worker.telemetry_level(), TelemetryLevel::Full);
         assert!(worker.trace_context().enabled());
@@ -1197,6 +1231,7 @@ mod codex_ultra_worker_tests {
             None,
             Some(&parent.worker_telemetry()),
             &Default::default(),
+            None,
         );
         assert_eq!(worker.telemetry_level(), TelemetryLevel::Off);
         assert!(worker.telemetry_writer().is_none());
@@ -1204,7 +1239,7 @@ mod codex_ultra_worker_tests {
 
         // Manual contexts pass no telemetry: still Off.
         let mut manual = crate::Runtime::new_headless();
-        apply_subagent_runtime_policy(&mut manual, &Default::default(), None, None, None, &Default::default());
+        apply_subagent_runtime_policy(&mut manual, &Default::default(), None, None, None, &Default::default(), None);
         assert_eq!(manual.telemetry_level(), TelemetryLevel::Off);
         assert!(manual.telemetry_writer().is_none());
     }
@@ -1372,6 +1407,7 @@ mod worker_author_tests {
                 None,
                 None,
                 &Default::default(),
+                None,
             );
             let inherited = worker.memory_backend_for_test();
             assert_eq!(inherited.author().group, author.group);
@@ -1467,6 +1503,7 @@ mod worker_author_tests {
             None,
             None,
             &workspace,
+            None,
         );
         let inherited = worker.memory_backend_for_test();
         assert_eq!(key(&inherited), key(&parent_binding));
@@ -1495,14 +1532,14 @@ mod worker_author_tests {
         assert_eq!((notes_of(&key(&parent_binding)), notes_of(&own)), (2, 0));
 
         let mut worker_none = crate::Runtime::new_headless();
-        apply_subagent_runtime_policy(&mut worker_none, &Default::default(), None, None, None, &workspace);
+        apply_subagent_runtime_policy(&mut worker_none, &Default::default(), None, None, None, &workspace, None);
         assert_eq!(key(&worker_none.memory_backend_for_test()), own);
 
         // A parent with no project: the worker has none either, and none
         // is found for it from its own folder.
         let nowhere = MemoryBinding::for_cwd(None);
         let mut orphan = crate::Runtime::new_headless();
-        apply_subagent_runtime_policy(&mut orphan, &Default::default(), Some(&nowhere), None, None, &workspace);
+        apply_subagent_runtime_policy(&mut orphan, &Default::default(), Some(&nowhere), None, None, &workspace, None);
         let refused = orphan.memory_backend_for_test().scope().unwrap_err().to_string();
         assert_eq!(refused, nowhere.scope().unwrap_err().to_string());
         assert_eq!(orphan.memory_backend_for_test().author().group, nowhere.author().group);
@@ -1602,7 +1639,7 @@ mod retry_inheritance_tests {
                 cache_ttl: crate::config::CacheTtl::OneHour.into(),
                 ..Default::default()
             };
-            super::apply_subagent_runtime_policy(&mut worker, &config, None, None, None, &Default::default());
+            super::apply_subagent_runtime_policy(&mut worker, &config, None, None, None, &Default::default(), None);
             assert_eq!(worker.api_retries(), api);
             assert_eq!(worker.refusal_retries(), refusal);
             assert_eq!(worker.cache_ttl(), crate::config::CacheTtl::FiveMinutes.into());
@@ -1872,7 +1909,7 @@ mod worker_rollover_tests {
     #[test]
     fn spawn_policy_applies_the_rollover_settings_and_keeps_the_5m_ttl() {
         let mut runtime = crate::Runtime::new_headless();
-        apply_subagent_runtime_policy(&mut runtime, &Default::default(), None, None, None, &Default::default());
+        apply_subagent_runtime_policy(&mut runtime, &Default::default(), None, None, None, &Default::default(), None);
         assert_eq!(
             runtime.worker_context().settings,
             Some(WorkerContextSettings { enabled: true, rollover_tokens: 200_000 })
@@ -1888,7 +1925,7 @@ mod worker_rollover_tests {
             ..Default::default()
         };
         let mut runtime = crate::Runtime::new_headless();
-        apply_subagent_runtime_policy(&mut runtime, &off, None, None, None, &Default::default());
+        apply_subagent_runtime_policy(&mut runtime, &off, None, None, None, &Default::default(), None);
         let settings = runtime.worker_context().settings.unwrap();
         assert!(!settings.enabled);
         assert!(settings.policy(1_000_000).is_none());
@@ -1907,7 +1944,7 @@ mod worker_rollover_tests {
         assert_eq!(one_m.context_window, Some(1_000_000));
         let worker = |config: &crate::config::SynapsConfig, model: &str| {
             let mut runtime = crate::Runtime::new_headless();
-            apply_subagent_runtime_policy(&mut runtime, config, None, None, None, &Default::default());
+            apply_subagent_runtime_policy(&mut runtime, config, None, None, None, &Default::default(), None);
             runtime.set_model(model.into());
             fit_subagent_context_window(&mut runtime);
             runtime
