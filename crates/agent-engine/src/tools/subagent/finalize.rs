@@ -20,6 +20,17 @@ fn wake_disabled() -> bool {
     std::env::var("SYNAPS_DISABLE_SUBAGENT_WAKE").is_ok_and(|v| wake_disabled_value(&v))
 }
 
+/// The live panel's completion line (`SubagentDone::result_preview`). Every
+/// frontend reads a "[TIMED OUT" lead as timed out and "ERROR" as failed, so
+/// a timed-out worker leads with its timeout report, not "ERROR: worker
+/// timed out".
+pub(crate) fn done_preview(s: &SubagentState) -> String {
+    match s.status.failure_reason() {
+        Some(reason) if s.status != SubagentStatus::TimedOut => format!("ERROR: {reason}"),
+        _ => s.partial_text.chars().take(120).collect(),
+    }
+}
+
 /// Build the completion event. Pure — unit-testable without threads.
 /// `resumed_from`: set by resume.rs only (the prior handle_id this run continues from).
 /// `usage`: what this run used, when the worker's totals are at hand; adds

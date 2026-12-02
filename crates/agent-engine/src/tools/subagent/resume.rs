@@ -370,7 +370,10 @@ impl Tool for SubagentResumeTool {
             prior.system_prompt,
             prior.messages,
         );
-        let timeout_secs = params["timeout"].as_u64().unwrap_or(prior.timeout_secs);
+        // The call's own `timeout` is the worker's wall-clock limit, over
+        // the worker time budget (`worker_turn_budget`).
+        let call_timeout = params["timeout"].as_u64();
+        let timeout_secs = call_timeout.unwrap_or(prior.timeout_secs);
         let timeout_warning = short_timeout_warning(timeout_secs);
         if let Some(warning) = timeout_warning {
             tracing::warn!(timeout_secs, warning, "short subagent resume timeout");
@@ -533,6 +536,7 @@ impl Tool for SubagentResumeTool {
                             session_allow_all.as_ref(),
                             telemetry.as_ref(),
                             &workspace,
+                            call_timeout,
                         );
                         runtime.set_system_prompt(super::compose_system_prompt(system_prompt));
                         runtime.set_model(model_a.clone());
@@ -654,10 +658,7 @@ impl Tool for SubagentResumeTool {
                 let s = state_for_finalizer
                     .read()
                     .unwrap_or_else(|p| p.into_inner());
-                let preview = match s.status.failure_reason() {
-                    Some(reason) => format!("ERROR: {reason}"),
-                    None => s.partial_text.chars().take(120).collect(),
-                };
+                let preview = super::finalize::done_preview(&s);
                 let _ = tx.send(crate::StreamEvent::Agent(AgentEvent::SubagentDone {
                     subagent_id,
                     agent_name: label_for_finalizer.clone(),
