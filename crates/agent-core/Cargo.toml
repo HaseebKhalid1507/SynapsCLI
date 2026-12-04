@@ -57,6 +57,10 @@ windows-sys = { version = "0.61", features = [
 # (src/main.rs): stats + manual arena purge for `memstat` (§3.7).
 [target.'cfg(all(unix, not(target_env = "musl")))'.dependencies]
 tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
+# `arena.<i>.purge` is a void mallctl and tikv-jemalloc-ctl has no call for
+# one (its `raw::read`/`write` always pass a pointer, which jemalloc refuses).
+# Already in the tree as tikv-jemalloc-ctl's own dependency.
+tikv-jemalloc-sys = "0.6.1"
 
 [dev-dependencies]
 serial_test = "3.4.0"

@@ -370,7 +370,9 @@ pub async fn serve(state: Arc<DaemonState>, stream: ServerStream, shutdown: Canc
             }
             // C2: jemalloc purge in the daemon (bench hygiene); reply Pong.
             Ok(Read::Frame(ClientFrame::Purge)) => {
-                agent_core::core::memstat::purge_arenas();
+                if let Err(e) = agent_core::core::memstat::purge_arenas() {
+                    tracing::warn!(error = %e, "daemon: jemalloc purge failed");
+                }
                 let _ = tx
                     .send(DaemonFrame::Pong { pid: std::process::id(), uptime_s: state.uptime_s(), sessions: state.live_sessions().len() })
                     .await;

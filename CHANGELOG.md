@@ -45,6 +45,12 @@ All notable changes to this project will be documented in this file.
   short session id no longer crash when the id is short or not plain ASCII.
 - Tab-completing a slash command no longer crashes the TUI when the matching
   commands differ at an accented or other non-ASCII letter.
+- **Freeing memory back to the system now actually happens.** When a session
+  parked, when you ran `synaps daemon purge`, and when an attached TUI went
+  idle, Synaps asked its allocator to hand unused memory back, and the request
+  was silently refused every time. Memory came back only on the allocator's
+  own schedule, about a second or two later in the daemon. Now it is returned
+  on the spot, and the daemon logs a refusal instead of hiding it.
 
 ### Changed
 
