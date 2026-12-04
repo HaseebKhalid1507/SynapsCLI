@@ -14,8 +14,12 @@
 //!   its newest message, and that request's retries and replays. Once a
 //!   provider has answered it they are dropped ([`TurnInjection::sent`]):
 //!   later requests of the turn (tool rounds, a host note) carry none, and
-//!   a steer's request carries the steer's own only. They are never written
-//!   anywhere durable. A marker per extension is saved on the message
+//!   a steer's request carries the steer's own only. Stated exactly: a
+//!   forget block is sent with the newest hooked user message, on the
+//!   first request that carries it; parts from an earlier message that no
+//!   answered request has carried ride with it (a rollover before the
+//!   first request, then a steer). They are never written anywhere
+//!   durable. A marker per extension is saved on the message
 //!   instead, at the same moment as the saved parts, so no durable byte
 //!   changes later.
 //! - A saved part over [`SAVED_PART_CAP`] is handled as forget (warn log).

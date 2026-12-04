@@ -746,10 +746,10 @@ fn attach_turn_context(messages: &[SharedMessage], guarded: &str) -> Vec<SharedM
 /// (`TurnInjection::tail`): `messages` with the block on the newest message
 /// ([`attach_turn_context`]). `None` = send `messages` as they are.
 ///
-/// A forget block belongs to one user message, the one the hook ran for,
-/// and is sent only while that message is the newest of the request: on the
-/// request that first carries it, and on that request's retries and
-/// replays. The turn loop drops it once a provider has answered
+/// A forget block is sent with the newest hooked user message, on the
+/// first request that carries it (and that request's retries and replays).
+/// Parts from an earlier message that no answered request has carried ride
+/// with it. The turn loop drops it once a provider has answered
 /// (`TurnInjection::sent`), so normally nothing is unsent by the time
 /// anything else is newest. This is the backstop for that rule: when the
 /// newest message is not one the hook ran for (tool results, a host note
@@ -1948,9 +1948,11 @@ impl StreamMethods {
                     return Err(e);
                 }
             };
-            // The provider answered this request, retries included: the
-            // forget context it carried has been shown, with the message it
-            // belongs to, and no later request of the turn repeats it.
+            // The provider answered this request, retries included, or the
+            // call was cut by a cancel, after which the turn sends nothing
+            // more: the forget context it carried has been shown, with the
+            // message it belongs to, and no later request of the turn
+            // repeats it.
             turn_injection.sent();
             // Whether this response was cut by a cancel. Read HERE, as the
             // provider call returns: a cancel that lands later (e.g. during
@@ -10312,6 +10314,17 @@ mod rich_output_tests {
                 .iter()
                 .all(|b| !ec::is_turn_only_text(b["text"].as_str().unwrap_or(""))));
             for (i, body) in first.bodies.iter().enumerate().skip(1) {
+                // The OpenAI wire sends text after a tool result as a
+                // `user` message of its own: translated for it, the same
+                // request ends on the `tool` message.
+                let sent: Vec<SharedMessage> =
+                    body["messages"].as_array().unwrap().iter().cloned().map(Arc::new).collect();
+                let oai = crate::runtime::openai::translate::messages_to_oai(
+                    &sent,
+                    &None,
+                    &Default::default(),
+                );
+                assert_eq!(oai.last().unwrap().role, "tool", "round {i}: the OpenAI wire");
                 assert!(!has_turn_only(body), "round {i}: no turn-only block");
                 assert!(!body.to_string().contains("FORGET-ME"), "round {i}");
                 assert_eq!(newest_block_types(body), ["tool_result"], "round {i}: tool results only");
