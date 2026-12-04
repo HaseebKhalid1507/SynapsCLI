@@ -2,6 +2,35 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- **`forget` context from `before_message` is shown once, not on every
+  request of the turn.** Since 0.13.0 a `"forget": true` part (Axel's
+  recall, the agent-comms peers line) was appended to the newest message of
+  every request of a turn. After the first tool call that message is the
+  tool results, so the model read the block as a new user message with no
+  words in it, said so ("the user's message came through empty"), and
+  started its work over, round after round. A `forget` part is now shown
+  once, with the message the hook ran for: in the request that first
+  carries that message, and that request's retries. It is not repeated on
+  later requests of the turn, is never stored, and the marker is saved as
+  before. A steer's request shows the steer's own `forget` parts only.
+  Requests after a tool call carry the tool results and nothing else,
+  which also stops the block being re-sent as uncached input on every
+  round. Saved parts are unchanged: they stay on the message and visible
+  for the whole turn.
+
+### Upgrade notes
+
+- **Extensions that use `"forget": true`:** the model now reads that
+  content before its first reply to the message and not again in the tool
+  rounds that follow. Send what it must still see many tool calls later as
+  a saved part (the default). Nothing changes on the wire: the
+  `inject.forget` feature, the result shape and the marker text are the
+  same.
+
 ## [0.13.0] — 2026-11-27
 
 Several clients can share a daemon session safely: a reply reaches only the

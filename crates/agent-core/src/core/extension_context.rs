@@ -4,8 +4,9 @@
 //! words, each with its own detector:
 //!
 //! - **turn-only** (`forget: true`): `[Extension context — …]` … `[End
-//!   extension context]`. Request-only: attached at the tail of every request
-//!   of one turn, never in durable history, never under the cache marker.
+//!   extension context]`. Request-only: attached once, to the user message
+//!   the hook ran for, in the request that first carries it; never in
+//!   durable history, never under the cache marker.
 //! - **saved** (the default): `[Extension context from <id> — …]` … `[End
 //!   extension context]`. Durable history on the user message the hook ran
 //!   for; ordinary, cache-markable bytes from then on.

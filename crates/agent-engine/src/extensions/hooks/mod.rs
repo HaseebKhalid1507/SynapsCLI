@@ -160,8 +160,9 @@ pub struct HookBus {
     /// Context injected by `on_session_start` handlers, held for the lifetime
     /// of the session.
     ///
-    /// `before_message` injection is per-turn and re-applied on every request.
-    /// Session-start injection is the once-per-session equivalent: an
+    /// `before_message` injection is per user message: saved on it, or
+    /// (`forget`) shown once with it. Session-start injection is the
+    /// once-per-session equivalent: an
     /// extension that wants to hand the model a session handoff should not
     /// have to fake it by tracking "have I injected yet?" across every
     /// message, and should not pay to re-send it each turn.
