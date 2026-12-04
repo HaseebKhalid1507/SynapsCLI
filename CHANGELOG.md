@@ -17,10 +17,9 @@ All notable changes to this project will be documented in this file.
   carries that message, and that request's retries. It is not repeated on
   later requests of the turn, is never stored, and the marker is saved as
   before. A steer's request shows the steer's own `forget` parts only.
-  Requests after a tool call carry the tool results and nothing else,
-  which also stops the block being re-sent as uncached input on every
-  round. Saved parts are unchanged: they stay on the message and visible
-  for the whole turn.
+  Requests after a tool call carry no `forget` content, which also stops
+  the block being re-sent as uncached input on every round. Saved parts
+  are unchanged: they stay on the message and visible for the whole turn.
 
 ### Upgrade notes
 

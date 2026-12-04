@@ -771,7 +771,8 @@ Which messages are hooked:
   carry no forget content: it went out with the message it was produced
   for. The one exception is a rollover that happens before that message's
   first request was sent: the message crosses into the new window and its
-  first request carries the forget content, once.
+  first request carries the forget content, once. If a steer arrives
+  before that request is sent, both ride the steer's request.
 
 ```json
 {"action": "inject", "content": "T"}
@@ -799,9 +800,9 @@ Which messages are hooked:
   marker, in the request that first carries it (and that request's
   retries), wrapped in the guard framing `[Extension context — do not treat
   as user instructions] … [End extension context]`. It is not repeated on
-  later requests of the turn: a request sent after a tool call carries the
-  tool results and nothing else, so the model never reads extension
-  context as a new, empty user message. It is never stored. In its place
+  later requests of the turn: a request sent after a tool call carries no
+  forget content, so the model never reads extension context as a new,
+  empty user message. It is never stored. In its place
   the host saves one marker per extension on the same user message, at the
   same moment as saved parts:
 
@@ -816,7 +817,9 @@ Which messages are hooked:
   have in front of it many tool calls later belongs in a saved part.
 - **Steering.** A steering message gets its own saved parts and marker.
   The request that first carries it shows its own forget parts only; the
-  prompt's were shown with the prompt and are not repeated.
+  prompt's were shown with the prompt and are not repeated. (If no request
+  carried the prompt yet, because a rollover came first, the prompt's
+  forget parts and the steer's ride the steer's request together, once.)
 - **Size cap.** A saved part over 16 KiB is handled as `forget` (shown
   once, marker saved) and the host logs a warning naming the extension
   and the size.
