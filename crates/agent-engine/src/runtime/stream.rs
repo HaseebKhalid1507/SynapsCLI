@@ -10796,6 +10796,33 @@ mod rich_output_tests {
             );
         }
 
+        // A turn resumed on a history that ends with the preamble nudge
+        // (the nudged request failed, then a resend), with a handler
+        // loaded: the nudge is the host's note, so the hook does not run,
+        // nothing is saved onto it and nothing is attached.
+        #[tokio::test]
+        async fn a_resend_that_ends_on_the_preamble_nudge_does_not_hook_it() {
+            let nudge = crate::runtime::openai::stream::PREAMBLE_NUDGE;
+            let axel = Injector::new("axel", vec![json!({"action":"inject","content":"","parts":[
+                {"content":"S-LATE"},{"content":"FORGET-LATE","forget":true}]})]);
+            let history = vec![
+                Arc::new(json!({"role":"user","content":"go","_synaps_hooked":0})),
+                Arc::new(json!({"role":"assistant","content":[{"type":"text","text":"Let me check:"}]})),
+                user(nudge),
+            ];
+            let run = turn(history, 0, false, bus(&[&axel]).await).await;
+            assert!(axel.seen().is_empty(), "the hook was given the host's note: {:?}", axel.seen());
+            assert_eq!(run.history[2]["content"], nudge, "nothing saved onto the nudge");
+            assert_eq!(ec::hooked(&run.history[2]), None);
+            assert_eq!(
+                blocks_of(&run.bodies[0]["messages"][2]["content"]),
+                vec![json!({"type": "text", "text": nudge})],
+                "the nudge alone"
+            );
+            let body = run.bodies[0].to_string();
+            assert!(!body.contains("S-LATE") && !body.contains("FORGET-LATE"));
+        }
+
         // Item 3: an extension cannot close its block and open a fake one
         // (from agent-comms, or as user text), for the model or the
         // detectors: saved and turn-only content alike.

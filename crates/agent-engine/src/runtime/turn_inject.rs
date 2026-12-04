@@ -119,8 +119,10 @@ impl TurnInjection {
 /// forget content is not shown again either; the marker stays.
 ///
 /// Host-made user messages (interruption markers, tool-in-flight notes, the
-/// rollover continuation marker) are never targets: saving onto them would
-/// turn their string content into blocks their detectors no longer match.
+/// rollover continuation marker, the preamble nudge) are never targets:
+/// saving onto them would turn their string content into blocks their
+/// detectors no longer match, and the hook would be given the host's words
+/// as the user's.
 // Deviation (#414): before, the hook fired for any newest user text on every
 // round, host notes included; those got only request-tail context.
 pub(super) fn hook_target_text(message: &Value) -> Option<String> {
@@ -133,6 +135,7 @@ pub(super) fn hook_target_text(message: &Value) -> Option<String> {
     }
     match &message["content"] {
         Value::String(text) if crate::engine::interrupt::is_interruption_marker(text) => None,
+        Value::String(text) if text == crate::runtime::openai::stream::PREAMBLE_NUDGE => None,
         Value::String(text) => Some(text.clone()),
         Value::Array(blocks) => blocks
             .iter()
@@ -284,6 +287,19 @@ mod tests {
         // The markers are durable and stay.
         assert_eq!(first["content"][1]["text"], ec::marker_text("a"));
         assert_eq!(steer["content"][1]["text"], ec::marker_text("b"));
+    }
+
+    /// The preamble nudge is the host's note, pushed mid-turn. A turn that
+    /// starts on a history ending with it (the nudged request failed or was
+    /// cancelled, then a resend) must not hook it: the hook would be given
+    /// the host's words as the user's, and saved parts would land on it.
+    #[test]
+    fn the_preamble_nudge_is_never_a_hook_target() {
+        let nudge = user(json!(crate::runtime::openai::stream::PREAMBLE_NUDGE));
+        assert_eq!(hook_target_text(&nudge), None);
+        // The user's own text around the same words is theirs.
+        let quoted = format!("why did it say: {}", crate::runtime::openai::stream::PREAMBLE_NUDGE);
+        assert_eq!(hook_target_text(&user(json!(quoted.clone()))), Some(quoted));
     }
 
     #[test]
