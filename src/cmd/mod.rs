@@ -14,3 +14,24 @@ pub(crate) mod send;
 pub(crate) mod status;
 pub(crate) mod tools;
 pub(crate) mod trace;
+
+/// First 8 bytes of a session id for display, cut on a char boundary.
+pub(crate) fn id_prefix(id: &str) -> &str {
+    agent_core::truncate_str(id, 8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::id_prefix;
+
+    #[test]
+    fn id_prefix_survives_short_and_non_ascii_ids() {
+        assert_eq!(id_prefix(""), "");
+        assert_eq!(id_prefix("abc"), "abc");
+        assert_eq!(id_prefix("0123456789"), "01234567");
+        // 4 chars fill exactly 8 bytes; the fifth is dropped.
+        assert_eq!(id_prefix("ééééé"), "éééé");
+        // 7 ASCII + a 2-byte char straddling byte 8.
+        assert_eq!(id_prefix("abcdefgé"), "abcdefg");
+    }
+}

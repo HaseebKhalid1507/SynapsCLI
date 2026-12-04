@@ -41,6 +41,10 @@ All notable changes to this project will be documented in this file.
   once. It is now skipped like any other invalid colour.
 - **A Bedrock reply that included one very large piece of output, such as a
   big tool call, no longer fails partway through with an upstream error.**
+- `/sessions` and the other `synaps chat` / `synaps attach` lines that show a
+  short session id no longer crash when the id is short or not plain ASCII.
+- Tab-completing a slash command no longer crashes the TUI when the matching
+  commands differ at an accented or other non-ASCII letter.
 
 ### Changed
 
