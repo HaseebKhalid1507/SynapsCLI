@@ -36,6 +36,9 @@ All notable changes to this project will be documented in this file.
   `request-trace.jsonl` and `synaps trace export` showed the retry twice and
   the failure, with its HTTP status, not at all. Each attempt now writes its
   own record.
+- **An extension widget or theme file with a non-ASCII colour value no
+  longer crashes the TUI.** A colour such as `#1é345` closed the TUI at
+  once. It is now skipped like any other invalid colour.
 
 ### Changed
 
