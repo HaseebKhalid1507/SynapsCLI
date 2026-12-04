@@ -116,9 +116,10 @@ impl Tool for SubagentTool {
         let session_allow_all = ctx.capabilities.session_allow_all.clone();
         let telemetry = ctx.capabilities.telemetry.clone();
         let workspace = super::WorkerWorkspace::from_capabilities(&ctx.capabilities);
-        let timeout_secs = params["timeout"]
-            .as_u64()
-            .unwrap_or(ctx.limits.subagent_timeout);
+        // The call's own `timeout` is the worker's wall-clock limit, over
+        // the worker time budget (`worker_turn_budget`).
+        let call_timeout = params["timeout"].as_u64();
+        let timeout_secs = call_timeout.unwrap_or(ctx.limits.subagent_timeout);
 
         let label = super::subagent_label(agent_name.as_deref(), params["name"].as_str());
         let telemetry = telemetry.map(|t| t.for_worker(&label, &orchestration_id));
@@ -184,7 +185,7 @@ impl Tool for SubagentTool {
                     // turn budget. Subagents are short-lived one-shots — paying the 1h
                     // write premium (~2× input price) on them is unrecoverable waste
                     // (~$0.23 per 10-spawn fan-out). (#110)
-                    super::apply_subagent_runtime_policy(&mut runtime, &config, memory_backend.as_ref(), session_allow_all.as_ref(), telemetry.as_ref(), &workspace);
+                    super::apply_subagent_runtime_policy(&mut runtime, &config, memory_backend.as_ref(), session_allow_all.as_ref(), telemetry.as_ref(), &workspace, call_timeout);
                     runtime.set_system_prompt(super::compose_system_prompt(system_prompt));
                     runtime.set_model(model);
                     super::fit_subagent_context_window(&mut runtime);
@@ -225,6 +226,35 @@ impl Tool for SubagentTool {
                 // TTL split: None only if no turn ever reported one; otherwise summed.
                 let mut total_cache_5m: Option<u64> = None;
                 let mut total_cache_1h: Option<u64> = None;
+
+                let run_started = std::time::Instant::now();
+                // A worker out of time after `secs` (its `timeout`, or its
+                // wall-clock turn budget): its partial work, not an error.
+                macro_rules! timed_out {
+                    ($secs:expr) => {{
+                        let mut partial = format!("[TIMED OUT after {}s — partial results below]\n\n", $secs);
+                        if !tool_log.is_empty() {
+                            partial.push_str(&tool_log.join("\n"));
+                            partial.push('\n');
+                        }
+                        if !final_text.is_empty() {
+                            partial.push_str("\n[partial response]:\n");
+                            partial.push_str(&final_text);
+                        }
+                        return Ok(SubagentResult {
+                            text: partial,
+                            model: model_inner,
+                            input_tokens: total_input_tokens,
+                            output_tokens: total_output_tokens,
+                            cache_read: total_cache_read,
+                            cache_creation: total_cache_creation,
+                            cache_creation_5m: total_cache_5m,
+                            cache_creation_1h: total_cache_1h,
+                            tool_count,
+                            timed_out: true,
+                        });
+                    }};
+                }
 
                 // 0 = no limit (tokio clamps Duration::MAX to its far-future instant).
                 let timeout_fut = tokio::time::sleep(if timeout_secs == 0 {
@@ -358,6 +388,11 @@ impl Tool for SubagentTool {
                                     crate::core::rpc_dispatch::merge_split(&mut total_cache_5m, cache_creation_5m);
                                     crate::core::rpc_dispatch::merge_split(&mut total_cache_1h, cache_creation_1h);
                                 }
+                                crate::StreamEvent::Session(SessionEvent::Error(e))
+                                    if super::is_wall_clock_stop(&e) =>
+                                {
+                                    timed_out!(run_started.elapsed().as_secs());
+                                }
                                 crate::StreamEvent::Session(SessionEvent::Error(e)) => {
                                     // Typed outcome from the engine — keep the
                                     // terminal category + correlation ID in the
@@ -370,27 +405,7 @@ impl Tool for SubagentTool {
                         }
                         _ = &mut timeout_fut => {
                             // Return partial work instead of just an error
-                            let mut partial = format!("[TIMED OUT after {}s — partial results below]\n\n", timeout_secs);
-                            if !tool_log.is_empty() {
-                                partial.push_str(&tool_log.join("\n"));
-                                partial.push('\n');
-                            }
-                            if !final_text.is_empty() {
-                                partial.push_str("\n[partial response]:\n");
-                                partial.push_str(&final_text);
-                            }
-                            return Ok(SubagentResult {
-                                text: partial,
-                                model: model_inner,
-                                input_tokens: total_input_tokens,
-                                output_tokens: total_output_tokens,
-                                cache_read: total_cache_read,
-                                cache_creation: total_cache_creation,
-                                cache_creation_5m: total_cache_5m,
-                                cache_creation_1h: total_cache_1h,
-                                tool_count,
-                                timed_out: true,
-                            });
+                            timed_out!(timeout_secs);
                         }
                     }
                 }
