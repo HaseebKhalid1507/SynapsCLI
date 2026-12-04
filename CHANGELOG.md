@@ -39,6 +39,8 @@ All notable changes to this project will be documented in this file.
 - **An extension widget or theme file with a non-ASCII colour value no
   longer crashes the TUI.** A colour such as `#1é345` closed the TUI at
   once. It is now skipped like any other invalid colour.
+- **A Bedrock reply that included one very large piece of output, such as a
+  big tool call, no longer fails partway through with an upstream error.**
 
 ### Changed
 
