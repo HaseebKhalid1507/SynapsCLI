@@ -503,8 +503,14 @@ fn process_job(job: Job, cfg: &WorkerCfg, c: &Counters) {
     let (serialized, path) = match &job {
         Job::Telemetry(r) => (serde_json::to_string(r), cfg.telemetry_path.as_deref()),
         Job::Trace(r) => {
+            // The per-request snapshot carries execution events recorded
+            // after the record was queued. It is the LATEST attempt's: a
+            // retried request queues one job per attempt under one request
+            // ID, and an earlier attempt's job must write its own record,
+            // never the snapshot of a later one.
             let latest = lock_recover(&cfg.latest_traces.latest_traces)
                 .get(r.request_id.as_str())
+                .filter(|latest| latest.attempt == r.attempt)
                 .cloned()
                 .unwrap_or_else(|| (**r).clone());
             (serde_json::to_string(&latest), cfg.trace_path.as_deref())
@@ -849,6 +855,106 @@ mod tests {
         assert_eq!(out.stats().written, 3);
         assert_eq!(read_lines(&telemetry_path).len(), 2);
         assert_eq!(read_lines(&trace_path).len(), 1);
+    }
+
+    /// A retried request emits one record per attempt under ONE request ID.
+    /// When the worker is behind (attempt 2 is emitted before attempt 1 is
+    /// written), each queued job must still persist its own attempt: the
+    /// per-request snapshot that carries late execution events is the
+    /// LATEST attempt's, and must never be written in place of an earlier
+    /// one.
+    #[test]
+    fn lagging_worker_persists_every_attempt_of_a_retried_request() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let trace_path = tmp.path().join("synaps/request-trace.jsonl");
+        let gate = WriteGate::closed();
+        let w = TelemetryWriter::new(WriterOptions {
+            telemetry_path: Some(tmp.path().join("synaps/api-log.jsonl")),
+            trace_path: Some(trace_path.clone()),
+            capacity: 16,
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            max_generations: DEFAULT_MAX_GENERATIONS,
+            write_delay: None,
+            write_gate: Some(gate.clone()),
+        });
+        let mut failed = sample_trace();
+        failed.outcome.http_status = Some(500);
+        failed.outcome.terminal = agent_core::TurnOutcome::ProviderFailed {
+            code: "http_500".to_string(),
+            correlation_id: "req-w1".to_string(),
+        };
+        let mut retried = sample_trace();
+        retried.attempt = 2;
+        // Storage is stuck: both attempts are queued before either is written.
+        w.enqueue_trace(failed.clone());
+        w.enqueue_trace(retried.clone());
+        gate.open();
+        assert!(w.shutdown(Duration::from_secs(5)).is_flushed());
+
+        let written: Vec<RequestTrace> = read_lines(&trace_path)
+            .iter()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(written, vec![failed, retried]);
+    }
+
+    /// Execution events recorded while the final attempt is still queued
+    /// reach that attempt's line, and no earlier attempt's.
+    #[test]
+    fn late_execution_events_enrich_only_the_latest_attempt() {
+        use crate::runtime::trace::{
+            ActivationGrantRef, ExecutionCommitStatus, ExecutionEffect, ExecutionPhase,
+            ToolExecutionEvent, WireName,
+        };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let trace_path = tmp.path().join("synaps/request-trace.jsonl");
+        let gate = WriteGate::closed();
+        let w = TelemetryWriter::new(WriterOptions {
+            telemetry_path: Some(tmp.path().join("synaps/api-log.jsonl")),
+            trace_path: Some(trace_path.clone()),
+            capacity: 16,
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            max_generations: DEFAULT_MAX_GENERATIONS,
+            write_delay: None,
+            write_gate: Some(gate.clone()),
+        });
+        let first = sample_trace();
+        let mut second = sample_trace();
+        second.attempt = 2;
+        w.enqueue_trace(first.clone());
+        w.enqueue_trace(second.clone());
+        let event = ToolExecutionEvent {
+            session_id: second.session_id.clone(),
+            turn_id: second.turn_id.clone(),
+            request_id: second.request_id.clone(),
+            tool_call_id: TraceId::new("call-w1").unwrap(),
+            stable_tool_id: TraceId::new("builtin-bash").unwrap(),
+            wire_name: WireName::new("bash").unwrap(),
+            phase: ExecutionPhase::ResultRecorded,
+            elapsed_ms: 7,
+            result_bytes: 64,
+            truncated: false,
+            preview_bytes: 64,
+            activation: ActivationGrantRef::Core,
+            effect: ExecutionEffect::ReadOnly,
+            commit_status: ExecutionCommitStatus::ResultRecorded,
+            model_order: 0,
+            virtualised: false,
+            deduped: false,
+            deduped_bytes: 0,
+        };
+        w.enrich_trace(&second.request_id, vec![event.clone()]);
+        gate.open();
+        assert!(w.shutdown(Duration::from_secs(5)).is_flushed());
+
+        let written: Vec<RequestTrace> = read_lines(&trace_path)
+            .iter()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(written.len(), 2);
+        assert_eq!(written[0], first, "the earlier attempt takes no later event");
+        assert_eq!(written[1].attempt, 2);
+        assert_eq!(written[1].execution_events, vec![event]);
     }
 
     // ── Overflow: dropped counter + warn once ────────────────────────────

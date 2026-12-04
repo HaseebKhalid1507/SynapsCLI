@@ -28,6 +28,14 @@ All notable changes to this project will be documented in this file.
   answer was dropped from a backed-up event stream.
 - **An owned session whose creator gave up on the attach ends at once**
   instead of waiting out the re-bind grace for a creator that is not coming.
+- **Request trace: a retried request keeps the record of its failed
+  attempt.** The trace writer saved the newest record of a request in place
+  of each one waiting in its queue, so when it was behind by one record
+  (storage a few milliseconds slower than the retry) the failed first
+  attempt was written as a second copy of the attempt that followed it:
+  `request-trace.jsonl` and `synaps trace export` showed the retry twice and
+  the failure, with its HTTP status, not at all. Each attempt now writes its
+  own record.
 
 ### Changed
 
