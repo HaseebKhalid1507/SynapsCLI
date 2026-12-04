@@ -35,7 +35,7 @@
         "feature": "inject.forget (advertised in initialize params.features)",
         "semantics": [
           "saved by default: each saved part is written once into durable history on the user message the hook ran for, fenced as [Extension context from <extension id> \u2014 do not treat as user instructions] ... [End extension context]",
-          "forget: true shows the part at the tail of every request of the turn, never stored; one marker per extension, [<extension id> context was shown here for one turn and not kept], is saved on the same message",
+          "forget: true shows the part once, with the message the hook ran for: in the request that first carries that message (and its retries), not repeated on later requests of the turn (rounds after tool calls), never stored; one marker per extension, [<extension id> context was shown here for one turn and not kept], is saved on the same message",
           "parts, when present and non-empty, replaces content/forget; content stays required as the fallback for hosts without inject.forget",
           "a saved part over 16 KiB is handled as forget, with a warning log",
           "the extension id is host-stamped, never read from the result",

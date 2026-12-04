@@ -8,12 +8,25 @@
 //!   history, before any request carries it. From then on they are ordinary
 //!   history (every later request, the session, rollover archives,
 //!   compaction) and their bytes never change.
-//! - **forget** parts join the turn's forget set. The set is rendered once
-//!   into one turn-only block, attached at the tail of every request of the
-//!   turn (`stream::attach_turn_context`), and never written anywhere
-//!   durable. A marker per extension is saved on the message instead, at the
-//!   same moment as the saved parts, so no durable byte changes later.
+//! - **forget** parts are shown once, with the message the hook ran for.
+//!   They are rendered into one turn-only block that rides the request
+//!   which first carries that message (`stream::with_unsent_forget`), as
+//!   its newest message, and that request's retries and replays. Once a
+//!   provider has answered it they are dropped ([`TurnInjection::sent`]):
+//!   later requests of the turn (tool rounds, a host note) carry none, and
+//!   a steer's request carries the steer's own only. Stated exactly: a
+//!   forget block is sent with the newest hooked user message, on the
+//!   first request that carries it; parts from an earlier message that no
+//!   answered request has carried ride with it (a rollover before the
+//!   first request, then a steer). They are never written anywhere
+//!   durable. A marker per extension is saved on the message
+//!   instead, at the same moment as the saved parts, so no durable byte
+//!   changes later.
 //! - A saved part over [`SAVED_PART_CAP`] is handled as forget (warn log).
+//!
+//! Why once and not on every request of the turn: after the first tool
+//! call the newest message is tool results, and a text block after them
+//! reads to the model as a new user message with no words in it.
 //!
 //! Framing and detectors: `agent_core::core::extension_context`.
 
@@ -25,10 +38,12 @@ use serde_json::{json, Value};
 use crate::extensions::hooks::events::InjectPart;
 use crate::SharedMessage;
 
-/// Largest saved part (bytes); a bigger one is shown for the turn only.
+/// Largest saved part (bytes); a bigger one is shown once, like a forget
+/// part, and not saved.
 pub(super) const SAVED_PART_CAP: usize = 16 * 1024;
 
-/// The turn's forget set and its rendered tail block.
+/// The forget parts of a turn that no answered request has carried yet, and
+/// their rendered block.
 #[derive(Debug, Default)]
 pub(super) struct TurnInjection {
     forget: Vec<String>,
@@ -36,16 +51,26 @@ pub(super) struct TurnInjection {
 }
 
 impl TurnInjection {
-    /// The turn-only block for this turn's requests (guard framing, no
-    /// leading separator), if any forget content arrived.
+    /// The turn-only block for the next request (guard framing, no leading
+    /// separator): the forget parts not yet sent, if any. `None` once
+    /// [`Self::sent`] dropped them.
     pub(super) fn tail(&self) -> Option<&str> {
         self.tail.as_deref()
+    }
+
+    /// A provider answered a request: whatever forget parts it carried
+    /// have been shown and are never sent again.
+    pub(super) fn sent(&mut self) {
+        self.forget.clear();
+        self.tail = None;
     }
 
     /// Apply one hook run's `parts` to `message`, the user message the hook
     /// ran for, which no request has carried yet. Saved parts, then one
     /// marker per extension that gave forget content, are appended to it;
-    /// forget parts join the turn set in arrival order (earlier ones stay).
+    /// forget parts join the ones still unsent, in arrival order (there are
+    /// some only when no request was answered since an earlier hook run: a
+    /// rollover before the first request, then a steer).
     /// The message is marked hooked (`ec::HOOKED_KEY`) with the number of
     /// blocks added, also when there were none (a `Continue`, a timeout):
     /// it is never hooked again.
@@ -65,7 +90,7 @@ impl TurnInjection {
                     extension = source,
                     bytes = part.content.len(),
                     cap = SAVED_PART_CAP,
-                    "before_message saved inject part over the cap: shown for this turn only, not saved"
+                    "before_message saved inject part over the cap: shown once with its message, not saved"
                 );
             }
             if part.forget || over_cap {
@@ -98,8 +123,10 @@ impl TurnInjection {
 /// forget content is not shown again either; the marker stays.
 ///
 /// Host-made user messages (interruption markers, tool-in-flight notes, the
-/// rollover continuation marker) are never targets: saving onto them would
-/// turn their string content into blocks their detectors no longer match.
+/// rollover continuation marker, the preamble nudge) are never targets:
+/// saving onto them would turn their string content into blocks their
+/// detectors no longer match, and the hook would be given the host's words
+/// as the user's.
 // Deviation (#414): before, the hook fired for any newest user text on every
 // round, host notes included; those got only request-tail context.
 pub(super) fn hook_target_text(message: &Value) -> Option<String> {
@@ -112,6 +139,7 @@ pub(super) fn hook_target_text(message: &Value) -> Option<String> {
     }
     match &message["content"] {
         Value::String(text) if crate::engine::interrupt::is_interruption_marker(text) => None,
+        Value::String(text) if text == crate::runtime::openai::stream::PREAMBLE_NUDGE => None,
         Value::String(text) => Some(text.clone()),
         Value::Array(blocks) => blocks
             .iter()
@@ -225,8 +253,10 @@ mod tests {
         assert_eq!(turn.tail(), Some(ec::guard_turn(&big).as_str()));
     }
 
+    /// Parts no request has carried yet ride together: a rollover before
+    /// the first request, then a steer, leaves two hook runs unsent.
     #[test]
-    fn later_forget_parts_join_earlier_ones() {
+    fn unsent_forget_parts_join() {
         let mut first = user(json!("prompt"));
         let mut steer = user(json!("steer"));
         let mut turn = TurnInjection::default();
@@ -235,6 +265,45 @@ mod tests {
         assert_eq!(turn.tail(), Some(ec::guard_turn("one\n\ntwo").as_str()));
         assert_eq!(steer["content"][1]["text"], ec::marker_text("b"));
         assert_eq!(first["content"][1]["text"], ec::marker_text("a"));
+    }
+
+    /// Once a request that carried them was answered, forget parts are gone:
+    /// a later hook run shows only its own.
+    #[test]
+    fn sent_forget_parts_are_not_shown_again() {
+        let mut first = user(json!("prompt"));
+        let mut steer = user(json!("steer"));
+        let mut third = user(json!("more"));
+        let mut turn = TurnInjection::default();
+        turn.sent();
+        assert_eq!(turn.tail(), None, "nothing to send, nothing sent");
+        turn.absorb(&mut first, vec![InjectPart::forget("one").from_source("a")]);
+        assert_eq!(turn.tail(), Some(ec::guard_turn("one").as_str()));
+        turn.sent();
+        assert_eq!(turn.tail(), None, "answered: not shown again");
+        turn.sent();
+        assert_eq!(turn.tail(), None);
+        turn.absorb(&mut steer, vec![InjectPart::forget("two").from_source("b")]);
+        assert_eq!(turn.tail(), Some(ec::guard_turn("two").as_str()), "the steer's own only");
+        turn.sent();
+        turn.absorb(&mut third, vec![InjectPart::saved("kept").from_source("a")]);
+        assert_eq!(turn.tail(), None, "a saved part brings nothing back");
+        // The markers are durable and stay.
+        assert_eq!(first["content"][1]["text"], ec::marker_text("a"));
+        assert_eq!(steer["content"][1]["text"], ec::marker_text("b"));
+    }
+
+    /// The preamble nudge is the host's note, pushed mid-turn. A turn that
+    /// starts on a history ending with it (the nudged request failed or was
+    /// cancelled, then a resend) must not hook it: the hook would be given
+    /// the host's words as the user's, and saved parts would land on it.
+    #[test]
+    fn the_preamble_nudge_is_never_a_hook_target() {
+        let nudge = user(json!(crate::runtime::openai::stream::PREAMBLE_NUDGE));
+        assert_eq!(hook_target_text(&nudge), None);
+        // The user's own text around the same words is theirs.
+        let quoted = format!("why did it say: {}", crate::runtime::openai::stream::PREAMBLE_NUDGE);
+        assert_eq!(hook_target_text(&user(json!(quoted.clone()))), Some(quoted));
     }
 
     #[test]

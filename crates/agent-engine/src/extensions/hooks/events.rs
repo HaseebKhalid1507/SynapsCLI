@@ -568,8 +568,9 @@ pub enum HookResult {
     /// cache-safe; `forget`/`parts` are ignored there). On `before_message`
     /// (#414) every part is SAVED by default: written once into durable
     /// history on the user message the hook ran for. A part with
-    /// `forget: true` is shown at the tail of every request of the turn
-    /// instead, never saved, and a marker is saved in its place.
+    /// `forget: true` is shown once instead, with that message: not
+    /// repeated on later requests of the turn, never saved, and a marker
+    /// is saved in its place.
     ///
     /// `parts`, when present and non-empty, replaces `content` (which stays
     /// required, so an older host still parses the result and injects
