@@ -5974,10 +5974,11 @@ mod calibration_transport_tests {
         );
     }
 
-    /// #414 review: a rollover while the turn's forget set is live. The
-    /// archive and every durable head hold the marker, never the content;
-    /// the hooked prompt crosses into the new window byte for byte, is not
-    /// hooked again, and the tail rides the new window's requests.
+    /// #414 review: a rollover before the prompt's forget block was sent.
+    /// The archive and every durable head hold the marker, never the
+    /// content; the hooked prompt crosses into the new window byte for
+    /// byte, is not hooked again, and the new window's first request
+    /// carries the block on it. The tool round after it carries none.
     #[tokio::test]
     #[serial_test::serial(synaps_base_dir)]
     async fn a_rollover_with_a_live_forget_set_archives_only_the_marker() {
@@ -5999,11 +6000,70 @@ mod calibration_transport_tests {
             }
             async fn shutdown(&self) {}
         }
+        struct Small;
+        #[async_trait::async_trait]
+        impl crate::tools::Tool for Small {
+            fn name(&self) -> &str {
+                "small_out"
+            }
+            fn description(&self) -> &str {
+                "returns a little text"
+            }
+            fn parameters(&self) -> Value {
+                json!({"type":"object","properties":{}})
+            }
+            fn origin(&self) -> crate::tools::ToolOrigin {
+                crate::tools::ToolOrigin::Builtin
+            }
+            fn effect(&self) -> crate::tools::catalog::ToolEffect {
+                crate::tools::catalog::ToolEffect::ReadOnly
+            }
+            async fn execute(
+                &self,
+                _params: Value,
+                _ctx: crate::tools::ToolContext,
+            ) -> crate::Result<String> {
+                Ok("TOOL-OUT small".into())
+            }
+        }
+        /// The first reply: one `small_out` call.
+        fn tool_round() -> String {
+            [
+                json!({"type":"message_start","message":{"id":"msg_t","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4-6","stop_reason":null,"stop_sequence":null}}),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_0","name":"small_out"}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null}}),
+                json!({"type":"message_stop"}),
+            ]
+            .iter()
+            .map(|e| format!("data: {e}\n\n"))
+            .collect()
+        }
+        let bodies: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let served = Arc::new(AtomicUsize::new(0));
+        let (b, c) = (bodies.clone(), served.clone());
+        let app = Router::new().route(
+            "/v1/messages",
+            post(move |body: String| {
+                let (b, c) = (b.clone(), c.clone());
+                async move {
+                    let n = c.fetch_add(1, Ordering::SeqCst);
+                    b.lock().unwrap().push(body);
+                    let sse = if n == 0 { tool_round() } else { sse(None) };
+                    (StatusCode::OK, [("content-type", "text/event-stream")], sse).into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
         let base = crate::test_env::BaseDirGuard::new();
-        let (url, mock) = spawn(Arc::new(|_, _| (200, None))).await;
         let _g = crate::test_env::EnvVarGuard::set("SYNAPS_ANTHROPIC_BASE_URL", &url);
         let rt = runtime();
         low_thresholds(&rt);
+        rt.tools_shared().write().await.register(Arc::new(Small));
         let calls = Arc::new(AtomicUsize::new(0));
         let mut perms = crate::extensions::permissions::PermissionSet::new();
         perms.grant(crate::extensions::hooks::events::HookKind::BeforeMessage.required_permission());
@@ -6049,18 +6109,36 @@ mod calibration_transport_tests {
             }
         }
         assert!(saw_marker, "the archive keeps the marker");
-        let bodies = mock.bodies.lock().unwrap().clone();
-        assert!(!bodies.is_empty());
+        // No request went out before the rollover, so the block was still
+        // unsent: the new window's first request carries it on the prompt.
+        // The request after the tool round carries none.
+        let bodies = bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 2, "the new window's first request, then its tool round");
+        let first: Value = serde_json::from_str(&bodies[0]).unwrap();
+        let newest = first["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_array()
+            .unwrap()
+            .clone();
+        // (The head is user messages only, so the wire folds them into
+        // one: the prompt's blocks are its last.)
+        let n = newest.len();
+        assert_eq!(newest[n - 4]["text"], "next", "the prompt ends the first request");
+        assert_eq!(newest[n - 3]["text"], ec::saved_block_text("axel", "SAVED-ROLL"));
+        assert_eq!(newest[n - 2]["text"], ec::marker_text("axel"));
+        let block = newest[n - 1]["text"].as_str().unwrap();
+        assert!(ec::is_turn_only_text(block) && block.contains("FORGET-ROLL"), "{block}");
+        assert!(bodies[1].contains("TOOL-OUT small"), "the second request is the tool round");
+        assert!(!bodies[1].contains("FORGET-ROLL"), "sent once, with the prompt");
         for body in &bodies {
-            assert!(body.contains("FORGET-ROLL"), "the tail rides every request of the turn");
             assert!(body.contains("SAVED-ROLL"));
         }
     }
 
-    /// #414 second review: the rollover comes after a tool round, with the
-    /// forget set live. The archive and the new window hold the marker,
-    /// never the content; the tool round crosses with it; the hook ran
-    /// once; every request of the turn, both windows, carries the tail.
+    /// #414 second review: the rollover comes after a tool round, the
+    /// prompt's forget block already sent. The archive and the new window
+    /// hold the marker, never the content; the tool round crosses with it;
+    /// the hook ran once; only the turn's first request carried the block,
+    /// no request after the tool round does, in either window.
     #[tokio::test]
     #[serial_test::serial(synaps_base_dir)]
     async fn a_rollover_after_a_tool_round_with_a_live_forget_set() {
@@ -6172,8 +6250,11 @@ mod calibration_transport_tests {
         let head = serde_json::to_string(&out.heads[0]).unwrap();
         assert!(head.contains("TOOL-OUT"), "the tool round crosses into the new window");
         assert!(head.contains(&serde_json::to_string(&ec::marker_text("axel")).unwrap()[1..20]));
+        assert!(bodies[0].contains("FORGET-ROLL"), "the first request carries it, with the prompt");
+        for (n, body) in bodies.iter().enumerate().skip(1) {
+            assert!(!body.contains("FORGET-ROLL"), "request {n}: sent once, with the prompt");
+        }
         for body in &bodies {
-            assert!(body.contains("FORGET-ROLL"), "the tail rides every request of the turn");
             assert!(body.contains("SAVED-ROLL"));
         }
         for head in &out.heads {

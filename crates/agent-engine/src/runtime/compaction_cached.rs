@@ -1097,6 +1097,121 @@ mod tests {
         assert_eq!(outcome.summary_text, CACHED_SUMMARY);
     }
 
+    /// After a turn whose prompt got a forget block (#414), the chat's
+    /// cache is still readable: what the turn's last request left cached
+    /// leads the history, so the compaction goes out as the chat's own next
+    /// request, and that request holds no turn-only block (the marker is in
+    /// it, as history). Both ways a turn ends: on the prompt's own request
+    /// (which carried the block, after the cache marker) and on a tool
+    /// round (which carried none).
+    #[tokio::test]
+    #[serial_test::serial(synaps_base_dir)]
+    async fn a_compaction_after_a_forget_turn_reads_the_cache() {
+        use agent_core::core::extension_context as ec;
+        use crate::extensions::hooks::events::{HookEvent, HookKind, HookResult};
+        struct Forget;
+        #[async_trait::async_trait]
+        impl crate::extensions::runtime::ExtensionHandler for Forget {
+            fn id(&self) -> &str {
+                "axel"
+            }
+            async fn handle(&self, _event: &HookEvent) -> HookResult {
+                serde_json::from_value(
+                    json!({"action": "inject", "content": "FORGET-COMPACT", "forget": true}),
+                )
+                .unwrap()
+            }
+            async fn shutdown(&self) {}
+        }
+        struct Probe;
+        #[async_trait::async_trait]
+        impl crate::tools::Tool for Probe {
+            fn name(&self) -> &str {
+                "probe"
+            }
+            fn description(&self) -> &str {
+                "returns a word"
+            }
+            fn parameters(&self) -> Value {
+                json!({"type": "object", "properties": {}})
+            }
+            fn origin(&self) -> crate::tools::ToolOrigin {
+                crate::tools::ToolOrigin::Builtin
+            }
+            fn effect(&self) -> crate::tools::catalog::ToolEffect {
+                crate::tools::catalog::ToolEffect::ReadOnly
+            }
+            async fn execute(
+                &self,
+                _params: Value,
+                _ctx: crate::tools::ToolContext,
+            ) -> crate::Result<String> {
+                Ok(RESULT_SENTINEL.into())
+            }
+        }
+        let _base = crate::test_env::BaseDirGuard::new();
+        for tool_round in [false, true] {
+            let mut streams = vec![
+                Stream::Blocks(vec![text("done")]),
+                Stream::Blocks(vec![text(CACHED_SUMMARY)]),
+            ];
+            if tool_round {
+                streams.insert(
+                    0,
+                    Stream::Blocks(vec![
+                        json!({"type": "tool_use", "id": "toolu_p", "name": "probe", "input": {}}),
+                    ]),
+                );
+            }
+            // Requests of the turn, and messages its last one carried.
+            let (requests, carried) = if tool_round { (2, 3) } else { (1, 1) };
+            let (url, mock) = spawn_mock(streams).await;
+            let _url = crate::test_env::EnvVarGuard::set("SYNAPS_ANTHROPIC_BASE_URL", &url);
+            let rt = opus();
+            rt.tools_shared().write().await.register(Arc::new(Probe));
+            let mut perms = crate::extensions::permissions::PermissionSet::new();
+            perms.grant(HookKind::BeforeMessage.required_permission());
+            rt.hook_bus()
+                .subscribe(HookKind::BeforeMessage, Arc::new(Forget), None, None, perms)
+                .await
+                .unwrap();
+
+            let history = real_turn(&rt, vec![user("hello")]).await;
+            assert_eq!(history.len(), carried + 1, "tool round: {tool_round}");
+            assert!(!canon(&json!(history)).contains("FORGET-COMPACT"));
+            let turn = mock.seen();
+            assert_eq!(turn.len(), requests, "tool round: {tool_round}");
+            assert!(canon(&turn[0].body).contains("FORGET-COMPACT"), "the hook's block was sent");
+            let CacheState::Warm(expect) = rt.compaction_cache_state().await else {
+                panic!("an accepted turn request leaves the cache known warm");
+            };
+            assert_eq!(expect.messages, carried, "the turn's last request");
+            assert!(
+                expect.leads(&history),
+                "tool round: {tool_round}: what it left cached leads the history"
+            );
+
+            let outcome = compact_as_previewed(&history, &rt, None)
+                .await
+                .expect("compaction");
+            let seen = mock.seen().split_off(requests);
+            assert_eq!(seen.len(), 1, "tool round: {tool_round}: one request");
+            assert!(seen[0].streams(), "tool round: {tool_round}: the chat's own next request");
+            assert_eq!(outcome.summary_text, CACHED_SUMMARY);
+            let body = canon(&seen[0].body);
+            assert!(!body.contains("FORGET-COMPACT"));
+            assert!(body.contains("axel context was shown here for one turn and not kept"));
+            for message in seen[0].body["messages"].as_array().unwrap() {
+                for block in message["content"].as_array().into_iter().flatten() {
+                    assert!(
+                        !block["text"].as_str().is_some_and(ec::is_turn_only_text),
+                        "a turn-only block in the compaction request: {block}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Condition 1: an exclusion policy is never bypassed. The filtered
     /// transcript goes out, without the excluded class.
     #[tokio::test]

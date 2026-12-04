@@ -2646,6 +2646,42 @@ mod tests {
         assert_eq!(super::super::request::durable_len(&history), 4);
     }
 
+    /// A turn-only (forget) block is cache-safe only on the LAST message of
+    /// a request, where it rides after the marker and is left out of the
+    /// digest. A request holding one on an earlier message (the block kept
+    /// in place on the prompt through the tool rounds) leaves a prefix no
+    /// history leads: every keep-warm ping, cache-expiry check and
+    /// cache-preserving compaction after that turn would miss.
+    #[test]
+    fn a_forget_block_in_mid_history_does_not_lead_the_history() {
+        let m = |role: &str, content: Value| Arc::new(json!({"role": role, "content": content}));
+        let block = json!({"type": "text", "text":
+            format!("\n\n{}", agent_core::core::extension_context::guard_turn("recall"))});
+        let prompt = json!([{"type": "text", "text": "go"}]);
+        let with_block = json!([{"type": "text", "text": "go"}, block]);
+        let tool_use = json!([{"type": "tool_use", "id": "tu_1", "name": "bash", "input": {}}]);
+        let results = json!([{"type": "tool_result", "tool_use_id": "tu_1", "content": "ok"}]);
+        let history = vec![
+            m("user", prompt.clone()),
+            m("assistant", tool_use.clone()),
+            m("user", results.clone()),
+            m("assistant", json!("done")),
+        ];
+        // The prompt's own request: the block is on the last message.
+        let first = CachedPrefix::of(1, &[m("user", with_block.clone())]);
+        assert!(first.leads(&history));
+        // The tool round as it is sent: the history itself.
+        let round = CachedPrefix::of(1, &history[..3]);
+        assert!(round.leads(&history));
+        // The block kept on the prompt in the tool round's request.
+        let in_place = CachedPrefix::of(
+            1,
+            &[m("user", with_block), m("assistant", tool_use), m("user", results)],
+        );
+        assert_ne!(in_place, round);
+        assert!(!in_place.leads(&history), "a block in mid-history is part of the prefix");
+    }
+
     #[test]
     fn only_a_finished_assistant_text_reply_is_markable() {
         assert!(tail_is_markable(
