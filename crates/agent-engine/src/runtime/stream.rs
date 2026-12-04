@@ -621,8 +621,9 @@ fn guard_extension_context(content: &str) -> String {
 ///
 /// Used by `annotate_cache_breakpoint` to keep the conversational cache
 /// marker on DURABLE bytes: both kinds exist only in the request they were
-/// built for (never in durable history; extension context never rides
-/// tool_result rounds, an advisory fires once per state transition), so a
+/// built for (never in durable history; extension context rides only the
+/// request that first carries the user message the hook ran for, never a
+/// tool_result round; an advisory fires once per state transition), so a
 /// cache entry terminating in one could never be matched by any later
 /// request. The marker must land on the last durable block and these blocks
 /// must ride after it as an uncached tail. Before advisories were recognised
@@ -661,11 +662,12 @@ pub(super) fn wrap_extension_context(base: &str, content: &str) -> String {
     format!("{base}\n\n{}", guard_extension_context(content))
 }
 
-/// Build the outgoing per-request message list with the turn's turn-only
-/// extension context (`before_message` inject with `forget`, #414) attached
-/// to the NEWEST user message as a trailing text block. Called for EVERY
-/// request of the turn with the same bytes (rounds after tool calls
-/// included: there the newest user message is the tool_result message).
+/// Build the outgoing per-request message list with turn-only extension
+/// context (`before_message` inject with `forget`, #414) attached to the
+/// NEWEST user message as a trailing text block. Placement only: WHICH
+/// request gets the block is [`with_unsent_forget`]'s call (the one whose
+/// newest message is the message the hook ran for, never a tool_result
+/// round or a host note).
 ///
 /// Why here and not the system prompt: the newest user message is uncached by
 /// definition, so varying per-turn content (brain context, current time, task
@@ -680,17 +682,21 @@ pub(super) fn wrap_extension_context(base: &str, content: &str) -> String {
 ///   not be the message's final block). The cached prefix therefore ends at
 ///   durable bytes that recur verbatim in the next request; the injected
 ///   block rides after the marker as a small uncached tail, by design.
-/// - The injected block is never durable: the history never carries it,
-///   and each round attaches it to a different newest message, so a cache
-///   entry terminating in it could never be matched by the next round or
-///   turn. That is exactly why it must never sit under the cache marker
+/// - The injected block is never durable: the history never carries it and
+///   no later request repeats it, so a cache entry terminating in it could
+///   never be matched by the next round or turn. That is exactly why it
+///   must never sit under the cache marker
 ///   (#297 follow-up: the original placement stamped the marker on this
 ///   block and killed every conversational cache hit in tool-free chat).
 /// - Only attaches when the request ENDS with a user message (mirrors the
 ///   hook's own gate). A trailing assistant message means the newest user
 ///   message is mid-history and cached — mutating it would burn the prefix.
 /// - Appending a `text` block after `tool_result` blocks is valid on the
-///   Anthropic wire and never disturbs tool_use/tool_result pairing.
+///   Anthropic wire and never disturbs tool_use/tool_result pairing. The
+///   turn loop does not do it for a bare tool_result message, though (a
+///   model reads text after tool results as a new, empty user turn; other
+///   wires send it as a user message of its own): it happens only when a
+///   hooked steer was merged after the results.
 /// - Empty-string content coerces to NO leading block (matching
 ///   `coerce_content_to_blocks` — Anthropic rejects empty text blocks).
 /// - The guarded text leads with a blank line: non-Anthropic wires join a
@@ -734,6 +740,38 @@ fn attach_turn_context(messages: &[SharedMessage], guarded: &str) -> Vec<SharedM
         );
     }
     out
+}
+
+/// The request's messages when a forget block is still unsent
+/// (`TurnInjection::tail`): `messages` with the block on the newest message
+/// ([`attach_turn_context`]). `None` = send `messages` as they are.
+///
+/// A forget block is sent with the newest hooked user message, on the
+/// first request that carries it (and that request's retries and replays).
+/// Parts from an earlier message that no answered request has carried ride
+/// with it. The turn loop drops it once a provider has answered
+/// (`TurnInjection::sent`), so normally nothing is unsent by the time
+/// anything else is newest. This is the backstop for that rule: when the
+/// newest message is not one the hook ran for (tool results, a host note
+/// such as the preamble nudge), the block is NOT attached. After tool
+/// results it would read as a new user message with no words in it (#414
+/// follow-up); a missing recall block is the lesser fault.
+fn with_unsent_forget(
+    messages: &[SharedMessage],
+    unsent: Option<&str>,
+) -> Option<Vec<SharedMessage>> {
+    let guarded = unsent?;
+    let newest_was_hooked = messages
+        .last()
+        .is_some_and(|m| agent_core::core::extension_context::hooked(m).is_some());
+    if !newest_was_hooked {
+        tracing::warn!(
+            len = guarded.len(),
+            "unsent forget context not attached: the newest message is not the one the hook ran for"
+        );
+        return None;
+    }
+    Some(attach_turn_context(messages, guarded))
 }
 
 impl StreamMethods {
@@ -1067,7 +1105,8 @@ impl StreamMethods {
 
         // before_message (#414): the hook runs once per new user message of
         // the turn — the prompt, then each steer — before that message is
-        // first sent (see `turn_inject`). Forget parts live for the turn.
+        // first sent (see `turn_inject`). Forget parts are held here only
+        // until a request that carried them is answered.
         let mut hook_pending = true;
         let mut turn_injection = super::turn_inject::TurnInjection::default();
 
@@ -1288,10 +1327,12 @@ impl StreamMethods {
             // them, and the frontend saved the prompt before the turn; the
             // publish below carries them (the journal amends that one
             // message). Rounds after tool calls, rollovers and host-made
-            // user messages (e.g. the preamble nudge) do not re-run it; the
-            // turn's forget set rides their requests instead. Of several
-            // steers drained at once only the last (the newest message) is
-            // hooked.
+            // user messages (e.g. the preamble nudge) do not re-run it, and
+            // their requests carry no forget block: that went out with the
+            // message it was produced for (a rollover before that request
+            // was sent leaves it unsent, and the new window's first request
+            // carries it). Of several steers drained at once only the last
+            // (the newest message) is hooked.
             // Every new user message is marked hooked, count 0 when nothing
             // was injected or no handler is registered (marked at the round
             // checkpoint above, in the publish it makes anyway): a resend
@@ -1328,9 +1369,10 @@ impl StreamMethods {
             //      SYSTEM prompt: byte-identical every turn.
             //   2. before_message, saved (default) — already written into
             //      durable history at the loop top, on the user message.
-            //   3. before_message, forget — the turn's forget set, attached
-            //      to the NEWEST message of every request of the turn
-            //      (uncached tail), below.
+            //   3. before_message, forget — shown once: attached to the
+            //      message the hook ran for, on the request that first
+            //      carries it as its newest message (uncached tail), below.
+            //      No later request of the turn repeats it.
 
             // Session-scoped context in system: byte-identical across the
             // whole session, cache-safe by construction.
@@ -1346,18 +1388,15 @@ impl StreamMethods {
                 None => system_prompt.clone(),
             };
 
-            // Turn-only (forget) context rides the request tail: an
+            // Forget context not yet sent rides this request's tail: an
             // ephemeral outgoing copy with the guarded block appended to the
-            // newest user message, every round of the turn. The durable
-            // `messages` history is untouched, so it never persists.
-            let injected_messages: Vec<SharedMessage>;
-            let request_messages: &[SharedMessage] = match turn_injection.tail() {
-                Some(guarded) => {
-                    injected_messages = attach_turn_context(&messages, guarded);
-                    &injected_messages
-                }
-                None => &messages,
-            };
+            // newest user message, the one the hook ran for. The durable
+            // `messages` history is untouched, so it never persists. Once
+            // this request is answered it is dropped (`sent()` below), so
+            // tool rounds and host notes go out as the history holds them.
+            let injected_messages = with_unsent_forget(&messages, turn_injection.tail());
+            let request_messages: &[SharedMessage] =
+                injected_messages.as_deref().unwrap_or(&messages);
 
             // Validate original media before any request-local pruning. A
             // malformed history must fail visibly. Native admission replays
@@ -1909,6 +1948,12 @@ impl StreamMethods {
                     return Err(e);
                 }
             };
+            // The provider answered this request, retries included, or the
+            // call was cut by a cancel, after which the turn sends nothing
+            // more: the forget context it carried has been shown, with the
+            // message it belongs to, and no later request of the turn
+            // repeats it.
+            turn_injection.sent();
             // Whether this response was cut by a cancel. Read HERE, as the
             // provider call returns: a cancel that lands later (e.g. during
             // the `on_message_complete` hook below) did not cut it, and a
@@ -3646,6 +3691,56 @@ mod tests {
         let once = attach_turn_context(&messages, &guarded);
         let twice = attach_turn_context(&once, &guarded);
         assert_eq!(count(&twice), 2);
+    }
+
+    // ── with_unsent_forget: which request carries a forget block ───────────
+
+    /// The block goes on the newest message only when that is the message
+    /// the hook ran for (marked hooked). Tool results, a host note, an
+    /// unhooked message: the request is the history as it is, and so is one
+    /// with nothing unsent.
+    #[test]
+    fn an_unsent_forget_block_goes_only_on_the_message_the_hook_ran_for() {
+        use agent_core::core::extension_context as ec;
+        let hooked = |content: Value| {
+            let mut m = json!({"role": "user", "content": content});
+            ec::set_hooked(&mut m, 1);
+            Arc::new(m)
+        };
+        let prompt = hooked(json!([{"type": "text", "text": "go"}, {"type": "text", "text": ec::marker_text("axel")}]));
+        let tool_use = Arc::new(json!({"role": "assistant", "content": [
+            {"type": "tool_use", "id": "tu_1", "name": "bash", "input": {}}
+        ]}));
+        let tool_results =
+            user_msg(json!([{"type": "tool_result", "tool_use_id": "tu_1", "content": "ok"}]));
+        let guarded = guard_extension_context("FORGET");
+
+        // The hooked message is newest: the block rides it, after its
+        // durable blocks; the history is untouched.
+        let history = vec![user_msg(json!("earlier")), assistant_msg("a"), prompt.clone()];
+        let out = with_unsent_forget(&history, Some(&guarded)).expect("attached");
+        let content = out[2]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 3);
+        assert_eq!(content[2]["text"], format!("\n\n{guarded}"));
+        assert_eq!(history[2], prompt);
+        // A hooked steer after tool results counts: it is the newest message.
+        let steer = vec![prompt.clone(), tool_use.clone(), tool_results.clone(), hooked(json!("steer"))];
+        let out = with_unsent_forget(&steer, Some(&guarded)).expect("attached");
+        assert_eq!(out[3]["content"][1]["text"], format!("\n\n{guarded}"));
+
+        // Anything else newest: nothing is attached.
+        let nudge = user_msg(json!(crate::runtime::openai::stream::PREAMBLE_NUDGE));
+        for (what, newest) in [
+            ("tool results", vec![prompt.clone(), tool_use.clone(), tool_results.clone()]),
+            ("a host note", vec![prompt.clone(), assistant_msg("preamble"), nudge]),
+            ("an unhooked user message", vec![prompt.clone(), assistant_msg("a"), user_msg(json!("later"))]),
+            ("an assistant message", vec![prompt.clone(), assistant_msg("a")]),
+            ("no message", vec![]),
+        ] {
+            assert!(with_unsent_forget(&newest, Some(&guarded)).is_none(), "{what}");
+        }
+        // Nothing unsent: nothing to attach.
+        assert!(with_unsent_forget(&history, None).is_none());
     }
 
     // ── interplay with the conversational cache marker ─────────────────────
@@ -9183,6 +9278,8 @@ mod rich_output_tests {
             /// cooling down (an explicit selector: the turn itself is not
             /// moved, only its pings are concerned).
             account_cooling: bool,
+            /// The turn's hook bus (`None` = no extension).
+            hooks: Option<Arc<crate::extensions::hooks::HookBus>>,
         }
 
         /// `(input, read, write)` of a request or a `Usage` event.
@@ -9232,7 +9329,9 @@ mod rich_output_tests {
                 crate::tools::shell::SessionManager::new(
                     crate::tools::shell::ShellConfig::default(),
                 ),
-                Arc::new(crate::extensions::hooks::HookBus::new()),
+                opts.hooks
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(crate::extensions::hooks::HookBus::new())),
                 crate::tools::activation::SessionId::parse(&format!(
                     "test-{}-{}",
                     std::process::id(),
@@ -9517,6 +9616,91 @@ mod rich_output_tests {
             run.assert_quiet().await;
         }
 
+        /// A turn whose prompt got a forget block (#414), kept warm through
+        /// both rounds. A replay ping is its round's request plus the ping
+        /// text: the first round's pings carry the block (it rode that
+        /// request, after the marker), the tool round's request and pings
+        /// carry none; every ping reads its round's whole prefix and writes
+        /// nothing.
+        #[tokio::test]
+        async fn a_replay_ping_matches_its_round() {
+            use agent_core::core::extension_context as ec;
+            let turn_only =
+                |b: &Value| b["text"].as_str().is_some_and(|t| ec::is_turn_only_text(t.trim_start()));
+            let carries = |req: &cache_sim::Req| {
+                req.body["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .flat_map(|m| m["content"].as_array().cloned().unwrap_or_default())
+                    .filter(|b| turn_only(b))
+                    .count()
+            };
+            let axel = super::inject_turn::Injector::new(
+                "axel",
+                vec![json!({"action":"inject","content":"FORGET-REPLAY","forget":true})],
+            );
+            let run = run(
+                Script {
+                    answer_pings: 2,
+                    ..Script::kept_warm(2)
+                },
+                Opts {
+                    interval: Some(INTERVAL),
+                    hooks: Some(super::inject_turn::bus(&[&axel]).await),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let at = run
+                .requests
+                .iter()
+                .position(|r| r.has_tool_result())
+                .expect("the tool round's request");
+            // Round 1: the prompt's request ends with the block; each ping
+            // is that request, block included, plus the ping text.
+            let first = &run.requests[0];
+            let newest = first.body["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_array()
+                .unwrap()
+                .clone();
+            let block = newest.last().unwrap();
+            assert!(turn_only(block), "the prompt's request ends with the block: {block}");
+            assert!(block["text"].as_str().unwrap().contains("FORGET-REPLAY"));
+            assert!(block.get("cache_control").is_none());
+            let pings = cache_sim::assert_round_kept_warm("round 1", &run.requests[..=at]);
+            assert!(pings >= 2, "round 1 pinged: {pings}");
+            for ping in &run.requests[1..at] {
+                assert_eq!(carries(ping), 1, "a round 1 ping replays the block");
+            }
+            // Round 2: tool results only, in the request and in its pings.
+            let (answer, pings) = (&run.requests[at], &run.requests[at + 1..]);
+            assert!(pings.len() >= 2, "round 2 pinged: {}", pings.len());
+            assert_eq!(carries(answer), 0, "the tool round carries no block");
+            assert!(!answer.body["messages"].to_string().contains("FORGET-REPLAY"));
+            let sent = answer.body["messages"].as_array().unwrap();
+            for ping in pings {
+                assert!(ping.is_ping(), "only pings after the tool round's request");
+                assert_eq!(carries(ping), 0, "a round 2 ping carries no block");
+                let replayed = ping.body["messages"].as_array().unwrap();
+                assert_eq!(replayed.len(), sent.len());
+                assert_eq!(replayed[..sent.len() - 1], sent[..sent.len() - 1], "history");
+                let (pl, rl) = (
+                    replayed.last().unwrap()["content"].as_array().unwrap(),
+                    sent.last().unwrap()["content"].as_array().unwrap(),
+                );
+                assert_eq!(pl[..pl.len() - 1], rl[..], "the tool round's last message");
+                assert_eq!(
+                    cache_sim::marker_layout(&ping.body),
+                    cache_sim::marker_layout(&answer.body),
+                    "the breakpoint layout"
+                );
+                assert_eq!(ping.read, answer.cached_prefix(), "reads the whole prefix");
+                assert_eq!(ping.write, 0, "writes nothing");
+            }
+            run.assert_quiet().await;
+        }
+
         /// The tools return while a ping is in flight: no new ping is
         /// scheduled, the one in flight completes, is booked as measured,
         /// and only then does the next request go out — reading the whole
@@ -9618,14 +9802,14 @@ mod rich_output_tests {
 
         /// A `before_message` subscriber answering with scripted results in
         /// order (then `Continue`); records the `message` it was given.
-        struct Injector {
+        pub(super) struct Injector {
             id: &'static str,
             answers: Mutex<VecDeque<HookResult>>,
             seen: Mutex<Vec<String>>,
         }
 
         impl Injector {
-            fn new(id: &'static str, answers: Vec<Value>) -> Arc<Self> {
+            pub(super) fn new(id: &'static str, answers: Vec<Value>) -> Arc<Self> {
                 Arc::new(Self {
                     id,
                     answers: Mutex::new(
@@ -9651,7 +9835,7 @@ mod rich_output_tests {
             async fn shutdown(&self) {}
         }
 
-        async fn bus(injectors: &[&Arc<Injector>]) -> Arc<crate::extensions::hooks::HookBus> {
+        pub(super) async fn bus(injectors: &[&Arc<Injector>]) -> Arc<crate::extensions::hooks::HookBus> {
             let bus = Arc::new(crate::extensions::hooks::HookBus::new());
             for injector in injectors {
                 let mut perms = PermissionSet::new();
@@ -10005,6 +10189,26 @@ mod rich_output_tests {
             format!("\n\n{}", ec::guard_turn(content))
         }
 
+        /// Whether any message of the request carries a turn-only block.
+        fn has_turn_only(body: &Value) -> bool {
+            body["messages"].as_array().unwrap().iter().any(|m| {
+                m["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|b| b["text"].as_str().is_some_and(|t| t.starts_with(TAIL_OPEN)))
+            })
+        }
+
+        /// The block types of the request's newest message.
+        fn newest_block_types(body: &Value) -> Vec<String> {
+            let last = body["messages"].as_array().unwrap().last().unwrap();
+            blocks_of(&last["content"])
+                .iter()
+                .map(|b| b["type"].as_str().unwrap_or_default().to_string())
+                .collect()
+        }
+
         /// Request messages with turn-only blocks and cache markers removed:
         /// the durable bytes a request sent.
         fn durable(body: &Value) -> Vec<Value> {
@@ -10090,12 +10294,12 @@ mod rich_output_tests {
             );
         }
 
-        // Test 2 (+9, 10): forget is byte-identical at the tail of every
-        // round, absent next turn, the marker is saved and stays, durable
-        // bytes never change, archives carry the marker but never the
-        // content.
+        // Test 2 (+9, 10): forget rides the one request that first carries
+        // the prompt; tool rounds send tool results only; it is absent next
+        // turn, the marker is saved and stays, durable bytes never change,
+        // archives carry the marker but never the content.
         #[tokio::test]
-        async fn forget_rides_every_round_then_leaves_a_marker() {
+        async fn forget_rides_only_the_request_that_carries_its_message() {
             let axel = Injector::new(
                 "axel",
                 vec![json!({"action":"inject","content":"FORGET-ME","forget":true})],
@@ -10103,14 +10307,27 @@ mod rich_output_tests {
             let hooks = bus(&[&axel]).await;
             let first = turn(vec![user("go")], 2, false, Arc::clone(&hooks)).await;
             assert_eq!(axel.seen(), ["go"], "tool rounds do not re-run the hook");
-            for (i, body) in first.bodies.iter().enumerate() {
-                let tail = tail_block(body);
-                assert_eq!(tail["text"], turn_only("FORGET-ME"), "round {i}");
-                assert!(tail.get("cache_control").is_none(), "round {i}: never cache-marked");
-                assert!(
-                    cache_marked(body).iter().all(|b| !ec::is_turn_only_text(b["text"].as_str().unwrap_or(""))),
-                    "round {i}"
+            let tail = tail_block(&first.bodies[0]);
+            assert_eq!(tail["text"], turn_only("FORGET-ME"), "with the prompt");
+            assert!(tail.get("cache_control").is_none(), "never cache-marked");
+            assert!(cache_marked(&first.bodies[0])
+                .iter()
+                .all(|b| !ec::is_turn_only_text(b["text"].as_str().unwrap_or(""))));
+            for (i, body) in first.bodies.iter().enumerate().skip(1) {
+                // The OpenAI wire sends text after a tool result as a
+                // `user` message of its own: translated for it, the same
+                // request ends on the `tool` message.
+                let sent: Vec<SharedMessage> =
+                    body["messages"].as_array().unwrap().iter().cloned().map(Arc::new).collect();
+                let oai = crate::runtime::openai::translate::messages_to_oai(
+                    &sent,
+                    &None,
+                    &Default::default(),
                 );
+                assert_eq!(oai.last().unwrap().role, "tool", "round {i}: the OpenAI wire");
+                assert!(!has_turn_only(body), "round {i}: no turn-only block");
+                assert!(!body.to_string().contains("FORGET-ME"), "round {i}");
+                assert_eq!(newest_block_types(body), ["tool_result"], "round {i}: tool results only");
             }
             assert_prefix(&first.bodies[0], &first.bodies[1], "round 1 → 2");
             assert_prefix(&first.bodies[1], &first.bodies[2], "round 2 → 3");
@@ -10154,9 +10371,16 @@ mod rich_output_tests {
                     ec::marker_text("axel")
                 ]
             );
+            assert_eq!(tail_block(&run.bodies[0])["text"], turn_only("P-FORGET"));
+            assert!(!has_turn_only(&run.bodies[1]), "the tool round carries none");
+            assert!(!run.bodies[1].to_string().contains("P-FORGET"));
             for body in &run.bodies {
-                assert_eq!(tail_block(body)["text"], turn_only("P-FORGET"));
                 assert!(!body.to_string().contains("FALLBACK"), "parts override content");
+                assert_eq!(
+                    texts(&body["messages"][0]["content"])[1],
+                    ec::saved_block_text("axel", "P-SAVED"),
+                    "the saved part is in every request"
+                );
             }
             assert!(!history_json(&run.history).contains("P-FORGET"));
         }
@@ -10187,24 +10411,28 @@ mod rich_output_tests {
             assert_eq!(tail_block(&run.bodies[0])["text"], turn_only("A\n\nB1\n\nB2"));
         }
 
-        // Test 6 (+7): a steer gets its own saved parts and marker; the
-        // turn's earlier forget parts stay to the end of the turn; the hook
+        // Test 6 (+7): a steer gets its own saved parts and marker; its
+        // request carries the steer's forget parts only, the prompt's were
+        // sent with the prompt; the request after carries none; the hook
         // only ever sees the user's words.
         #[tokio::test]
-        async fn steer_adds_its_own_parts_and_keeps_earlier_forget() {
+        async fn steer_round_carries_only_the_steers_forget() {
             let axel = Injector::new(
                 "axel",
                 vec![
-                    json!({"action":"inject","content":"","parts":[{"content":"S0"},{"content":"F0","forget":true}]}),
-                    json!({"action":"inject","content":"","parts":[{"content":"S1"},{"content":"F1","forget":true}]}),
+                    json!({"action":"inject","content":"","parts":[{"content":"S0"},{"content":"FORGET-PROMPT","forget":true}]}),
+                    json!({"action":"inject","content":"","parts":[{"content":"S1"},{"content":"FORGET-STEER","forget":true}]}),
                 ],
             );
             let hooks = bus(&[&axel]).await;
             let run = turn(vec![user("go")], 2, true, Arc::clone(&hooks)).await;
             assert_eq!(axel.seen(), ["go", "STEER WORDS"]);
-            assert_eq!(tail_block(&run.bodies[0])["text"], turn_only("F0"));
-            assert_eq!(tail_block(&run.bodies[1])["text"], turn_only("F0\n\nF1"));
-            assert_eq!(tail_block(&run.bodies[2])["text"], turn_only("F0\n\nF1"));
+            assert_eq!(tail_block(&run.bodies[0])["text"], turn_only("FORGET-PROMPT"));
+            assert_eq!(tail_block(&run.bodies[1])["text"], turn_only("FORGET-STEER"), "the steer's own");
+            assert!(!run.bodies[1].to_string().contains("FORGET-PROMPT"), "sent once, with the prompt");
+            assert!(!has_turn_only(&run.bodies[2]), "after the steer: none");
+            assert!(!run.bodies[2].to_string().contains("FORGET"));
+            assert_eq!(newest_block_types(&run.bodies[2]), ["tool_result"]);
             assert_prefix(&run.bodies[0], &run.bodies[1], "steer round");
             assert_prefix(&run.bodies[1], &run.bodies[2], "after the steer");
             let steer = run
@@ -10220,8 +10448,7 @@ mod rich_output_tests {
                 texts(&run.history[0]["content"]),
                 vec!["go".to_string(), ec::saved_block_text("axel", "S0"), ec::marker_text("axel")]
             );
-            let json = history_json(&run.history);
-            assert!(!json.contains("F0") && !json.contains("F1"));
+            assert!(!history_json(&run.history).contains("FORGET"));
 
             // The next turn's hook is given the new words only, and the
             // display shows the user's words with the extension blocks as
@@ -10244,7 +10471,8 @@ mod rich_output_tests {
             assert!(users.contains(&"STEER WORDS".to_string()));
         }
 
-        // Test 8: an over-cap saved part is shown for the turn, marked.
+        // Test 8: an over-cap saved part is shown once, like a forget part,
+        // and marked.
         #[tokio::test]
         async fn over_cap_saved_part_is_turn_only() {
             let big = "z".repeat(16 * 1024 + 1);
@@ -10330,10 +10558,11 @@ mod rich_output_tests {
             assert_eq!(sent_messages(&resend.bodies[0]), sent_messages(&first.bodies[0]));
         }
 
-        // Item 2: the turn fails after the marker was saved; a resend (of
-        // the prompt alone, or of the history as published) shows no
-        // forget content, keeps the marker, re-runs no hook, and sends the
-        // same bytes.
+        // Item 2: the turn fails after the marker was saved, on its first
+        // request or on the tool round after it (which carries no forget
+        // content); a resend (of the prompt alone, or of the history as
+        // published) shows no forget content, keeps the marker, re-runs no
+        // hook, and sends the same bytes.
         #[tokio::test]
         async fn error_after_the_marker_then_resend_keeps_the_marker_only() {
             for fail_at in [0, 1] {
@@ -10344,8 +10573,10 @@ mod rich_output_tests {
                 let failed = run(vec![user("go")], replies, Arc::clone(&hooks), Opts::default()).await;
                 assert!(failed.result.is_err(), "{fail_at}");
                 assert_eq!(failed.bodies.len(), fail_at + 1);
-                for body in &failed.bodies {
-                    assert_eq!(tail_block(body)["text"], turn_only("FORGET-1"), "{fail_at}");
+                assert_eq!(tail_block(&failed.bodies[0])["text"], turn_only("FORGET-1"), "{fail_at}");
+                for body in &failed.bodies[1..] {
+                    assert!(!has_turn_only(body), "{fail_at}: the tool round carries none");
+                    assert!(!body.to_string().contains("FORGET"), "{fail_at}");
                 }
                 assert_eq!(
                     texts(&failed.history[0]["content"]),
@@ -10360,7 +10591,7 @@ mod rich_output_tests {
                     assert!(!body.to_string().contains("FORGET"), "{fail_at}: no forget tail");
                     assert_eq!(texts(&body["messages"][0]["content"])[1], ec::marker_text("axel"));
                     // The failed turn's request over the same messages,
-                    // without its tail.
+                    // without its tail (the first request's).
                     let n = body["messages"].as_array().unwrap().len();
                     let same = failed
                         .bodies
@@ -10368,7 +10599,10 @@ mod rich_output_tests {
                         .find(|b| b["messages"].as_array().unwrap().len() == n)
                         .expect("a failed request over the same messages");
                     let mut before = sent_messages(same);
-                    before.last_mut().unwrap().1.pop();
+                    let newest = &mut before.last_mut().unwrap().1;
+                    if newest.last().and_then(|b| b["text"].as_str()).is_some_and(|t| t.starts_with(TAIL_OPEN)) {
+                        newest.pop();
+                    }
                     assert_eq!(sent_messages(body), before, "{fail_at}: bytes unchanged");
                 }
             }
@@ -10391,6 +10625,124 @@ mod rich_output_tests {
             assert_eq!(run.bodies[0]["messages"], run.bodies[1]["messages"]);
             assert_eq!(tail_block(&run.bodies[1])["text"], turn_only("FORGET-RETRY"));
             assert_eq!(axel.seen(), ["go"]);
+        }
+
+        // A retried request on a tool round (529, then success): both
+        // attempts are the same bytes and neither carries the forget block,
+        // which went out with the prompt.
+        #[tokio::test]
+        async fn a_retry_on_a_tool_round_carries_no_forget() {
+            let axel = Injector::new("axel", vec![forget("FORGET-RETRY")]);
+            let run = run(
+                vec![user("go")],
+                vec![tool_round(0, "session_probe"), Reply::Status(529)],
+                bus(&[&axel]).await,
+                Opts { api_retries: 1 },
+            )
+            .await;
+            assert!(run.result.is_ok());
+            assert_eq!(run.bodies.len(), 3, "the prompt, the 529 and its retry");
+            assert_eq!(tail_block(&run.bodies[0])["text"], turn_only("FORGET-RETRY"));
+            assert_eq!(run.bodies[1]["messages"], run.bodies[2]["messages"]);
+            for body in &run.bodies[1..] {
+                assert!(!has_turn_only(body));
+                assert!(!body.to_string().contains("FORGET-RETRY"));
+                assert_eq!(newest_block_types(body), ["tool_result"]);
+            }
+            assert_eq!(axel.seen(), ["go"]);
+        }
+
+        // A long tool turn: after the prompt's request, no request ends
+        // with text after its tool results (what a model reads as a new,
+        // empty user turn).
+        #[tokio::test]
+        async fn a_long_tool_turn_never_sends_text_after_tool_results() {
+            let axel = Injector::new("axel", vec![forget("FORGET-LONG")]);
+            let run = turn(vec![user("go")], 12, false, bus(&[&axel]).await).await;
+            assert_eq!(run.bodies.len(), 13);
+            assert_eq!(tail_block(&run.bodies[0])["text"], turn_only("FORGET-LONG"));
+            for (i, body) in run.bodies.iter().enumerate().skip(1) {
+                assert_eq!(newest_block_types(body), ["tool_result"], "request {i}");
+                assert!(!body.to_string().contains("FORGET-LONG"), "request {i}");
+            }
+            assert_eq!(axel.seen(), ["go"]);
+        }
+
+        // A tool round's request is the durable history, byte for byte:
+        // nothing request-only is added, so nothing has to be stripped to
+        // compare it (the first request differs by its forget block alone).
+        #[tokio::test]
+        async fn a_tool_round_request_equals_the_history_on_the_wire() {
+            let axel = Injector::new("axel", vec![json!({"action":"inject","content":"","parts":[
+                {"content":"S"},{"content":"FORGET-WIRE","forget":true}]})]);
+            let run = turn(vec![user("go")], 3, false, bus(&[&axel]).await).await;
+            let history = as_sent(&run.history);
+            for (i, body) in run.bodies.iter().enumerate().skip(1) {
+                let sent = sent_messages(body);
+                assert_eq!(sent[..], history[..sent.len()], "request {i}");
+            }
+            let mut first = sent_messages(&run.bodies[0]);
+            assert_ne!(first[..], history[..1], "the first request carries the block");
+            assert_eq!(first[0].1.pop().unwrap()["text"], turn_only("FORGET-WIRE"));
+            assert_eq!(first[..], history[..1]);
+        }
+
+        // After a forget turn, what each of its requests left cached leads
+        // the durable history, and a request built from that history (a
+        // keep-warm probe, a cache-preserving compaction) has the last
+        // request's prefix: the forget block never entered a cached prefix.
+        #[tokio::test]
+        async fn after_a_forget_turn_the_ping_prefix_still_matches() {
+            use crate::runtime::keepwarm::CachedPrefix;
+            let axel = Injector::new("axel", vec![forget("FORGET-PING")]);
+            let run = turn(vec![user("go")], 2, false, bus(&[&axel]).await).await;
+            assert_eq!(tail_block(&run.bodies[0])["text"], turn_only("FORGET-PING"));
+            for (i, body) in run.bodies.iter().enumerate() {
+                // The request's messages as the engine held them: the
+                // transport's cache markers removed.
+                let sent: Vec<SharedMessage> = body["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|m| {
+                        let mut m = m.clone();
+                        for b in m["content"].as_array_mut().into_iter().flatten() {
+                            b.as_object_mut().unwrap().remove("cache_control");
+                        }
+                        Arc::new(m)
+                    })
+                    .collect();
+                let prefix = CachedPrefix::of(1, &sent);
+                assert!(prefix.leads(&run.history), "request {i} leads the history");
+                assert_eq!(
+                    prefix,
+                    CachedPrefix::of(1, &run.history[..sent.len()]),
+                    "request {i}: a request built from the history has its prefix"
+                );
+            }
+        }
+
+        // A turn resumed from a history that ends with tool results (its
+        // prompt from before the hook existed, never hooked), with a
+        // handler loaded: the hook does not run and nothing is attached.
+        #[tokio::test]
+        async fn a_resend_from_mid_turn_history_never_rehooks() {
+            let axel = Injector::new("axel", vec![forget("FORGET-LATE")]);
+            let history = vec![
+                user("go"),
+                Arc::new(json!({"role":"assistant","content":[
+                    {"type":"tool_use","id":"toolu_old","name":"session_probe","input":{}}]})),
+                Arc::new(json!({"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":"toolu_old","content":"ok"}]})),
+            ];
+            let run = turn(history.clone(), 0, false, bus(&[&axel]).await).await;
+            assert!(axel.seen().is_empty(), "tool results are not a hook target");
+            assert!(!has_turn_only(&run.bodies[0]));
+            assert!(!run.bodies[0].to_string().contains("FORGET-LATE"));
+            assert_eq!(newest_block_types(&run.bodies[0]), ["tool_result"]);
+            assert_eq!(run.history[0]["content"], "go", "the old prompt is untouched");
+            assert_eq!(ec::hooked(&run.history[0]), None);
+            assert_eq!(ec::hooked(&run.history[2]), None);
         }
 
         // Item 7: a cancel mid-turn leaves the marker, never the content;
@@ -10426,9 +10778,10 @@ mod rich_output_tests {
         }
 
         // Item 6/7: the preamble nudge is a host message: not hooked, and
-        // the turn's forget tail moves onto it; the prompt's bytes stay.
+        // its request carries the nudge alone (the forget block went out
+        // with the prompt); the prompt's bytes stay.
         #[tokio::test]
-        async fn the_preamble_nudge_is_not_hooked_and_carries_the_tail() {
+        async fn the_preamble_nudge_is_not_hooked_and_carries_no_forget() {
             let _seam = PreambleSeam::on();
             let axel = Injector::new("axel", vec![json!({"action":"inject","content":"","parts":[
                 {"content":"S"},{"content":"FORGET-NUDGE","forget":true}]})]);
@@ -10442,13 +10795,45 @@ mod rich_output_tests {
                 .find(|m| m["content"] == crate::runtime::openai::stream::PREAMBLE_NUDGE)
                 .expect("the nudge in history");
             assert_eq!(ec::hooked(nudge), None);
+            assert_eq!(tail_block(&run.bodies[0])["text"], turn_only("FORGET-NUDGE"), "with the prompt");
             let sent = run.bodies[1]["messages"].as_array().unwrap();
-            assert_eq!(texts(&sent.last().unwrap()["content"])[0], crate::runtime::openai::stream::PREAMBLE_NUDGE);
-            assert_eq!(tail_block(&run.bodies[1])["text"], turn_only("FORGET-NUDGE"));
+            assert_eq!(
+                blocks_of(&sent.last().unwrap()["content"]),
+                vec![json!({"type": "text", "text": crate::runtime::openai::stream::PREAMBLE_NUDGE})],
+                "the nudge alone"
+            );
+            assert!(!run.bodies[1].to_string().contains("FORGET-NUDGE"));
             assert_eq!(
                 texts(&run.history[0]["content"]),
                 vec!["go".to_string(), ec::saved_block_text("axel", "S"), ec::marker_text("axel")]
             );
+        }
+
+        // A turn resumed on a history that ends with the preamble nudge
+        // (the nudged request failed, then a resend), with a handler
+        // loaded: the nudge is the host's note, so the hook does not run,
+        // nothing is saved onto it and nothing is attached.
+        #[tokio::test]
+        async fn a_resend_that_ends_on_the_preamble_nudge_does_not_hook_it() {
+            let nudge = crate::runtime::openai::stream::PREAMBLE_NUDGE;
+            let axel = Injector::new("axel", vec![json!({"action":"inject","content":"","parts":[
+                {"content":"S-LATE"},{"content":"FORGET-LATE","forget":true}]})]);
+            let history = vec![
+                Arc::new(json!({"role":"user","content":"go","_synaps_hooked":0})),
+                Arc::new(json!({"role":"assistant","content":[{"type":"text","text":"Let me check:"}]})),
+                user(nudge),
+            ];
+            let run = turn(history, 0, false, bus(&[&axel]).await).await;
+            assert!(axel.seen().is_empty(), "the hook was given the host's note: {:?}", axel.seen());
+            assert_eq!(run.history[2]["content"], nudge, "nothing saved onto the nudge");
+            assert_eq!(ec::hooked(&run.history[2]), None);
+            assert_eq!(
+                blocks_of(&run.bodies[0]["messages"][2]["content"]),
+                vec![json!({"type": "text", "text": nudge})],
+                "the nudge alone"
+            );
+            let body = run.bodies[0].to_string();
+            assert!(!body.contains("S-LATE") && !body.contains("FORGET-LATE"));
         }
 
         // Item 3: an extension cannot close its block and open a fake one
@@ -10562,6 +10947,16 @@ mod rich_output_tests {
                 assert!(receipt.bytes_written < 20_000, "publish {n}: {} bytes", receipt.bytes_written);
             }
             assert_eq!(amends, 2, "the prompt and the steer");
+            // Neither the journal's records nor the snapshot hold the
+            // forget content; the marker is saved.
+            let mut saw_marker = false;
+            for entry in std::fs::read_dir(dir.path()).unwrap() {
+                let path = entry.unwrap().path();
+                let bytes = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
+                assert!(!bytes.contains("FORGET-0"), "{} holds forget content", path.display());
+                saw_marker |= bytes.contains("axel context was shown here for one turn and not kept");
+            }
+            assert!(saw_marker, "the marker is saved");
             let loaded = load_session_in_dir(dir.path(), &session.id).unwrap();
             assert_eq!(
                 serde_json::to_value(&loaded.api_messages).unwrap(),
