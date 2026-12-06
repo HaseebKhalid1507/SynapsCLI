@@ -61,6 +61,21 @@ pub(crate) fn unix_tool_command(name: &str, ctx: &ToolContext) -> Result<Command
     Ok(cmd)
 }
 
+/// Windows: the `name.exe` [`unix_tool_command`] would run, from the engine
+/// process's own environment (no chat's): a PATH directory outside the
+/// Windows directory, else Git for Windows' `usr\bin`. `None` without one.
+#[cfg(windows)]
+pub(crate) fn git_program(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH");
+    let system_root = std::env::var_os("SystemRoot").map(PathBuf::from);
+    resolve_windows(
+        name,
+        path_var.as_deref(),
+        system_root.as_deref(),
+        &git_roots(path_var.as_deref()),
+    )
+}
+
 /// The error for a Windows machine without a GNU `name`.
 #[cfg(any(windows, test))]
 fn missing_message(name: &str) -> String {
