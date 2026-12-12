@@ -1,0 +1,78 @@
+{
+  "models": [
+    {
+      "slug": "gpt-6.3-astra",
+      "display_name": "GPT-6.3-Astra",
+      "description": "Our most capable and intuitive model.",
+      "default_reasoning_level": "low",
+      "supported_reasoning_levels": [
+        { "effort": "low", "description": "Fast responses with lighter reasoning" },
+        { "effort": "medium", "description": "Balances speed and reasoning depth for everyday tasks" },
+        { "effort": "high", "description": "Greater reasoning depth for complex problems" },
+        { "effort": "xhigh", "description": "Extra high reasoning depth for complex problems" },
+        { "effort": "max", "description": "Maximum reasoning depth for the hardest problems" },
+        { "effort": "ultra", "description": "Maximum reasoning with automatic task delegation" },
+        { "effort": "persistent", "description": "Keep working on long-running tasks" }
+      ],
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 1,
+      "additional_speed_tiers": ["fast"],
+      "service_tiers": [
+        { "id": "priority", "name": "Fast", "description": "2x speed, increased usage" }
+      ],
+      "context_window": 272000,
+      "max_context_window": 872000,
+      "effective_context_window_percent": 95,
+      "input_modalities": ["text", "image", "audio"],
+      "multi_agent_version": "v2",
+      "multi_agent_reasoning_effort": "xhigh"
+    },
+    {
+      "slug": "gpt-6.2-astra",
+      "display_name": "GPT-6.2-Astra",
+      "description": "Previous generation model for complex coding and professional work.",
+      "default_reasoning_level": "low",
+      "supported_reasoning_levels": [
+        { "effort": "low", "description": "Fast responses with lighter reasoning" },
+        { "effort": "medium", "description": "Balances speed and reasoning depth for everyday tasks" },
+        { "effort": "high", "description": "Greater reasoning depth for complex problems" },
+        { "effort": "xhigh", "description": "Extra high reasoning depth for complex problems" },
+        { "effort": "max", "description": "Maximum reasoning depth for the hardest problems" },
+        { "effort": "ultra", "description": "Maximum reasoning with automatic task delegation" }
+      ],
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 3,
+      "additional_speed_tiers": ["fast"],
+      "service_tiers": [
+        { "id": "priority", "name": "Fast", "description": "2x speed, increased usage" }
+      ],
+      "context_window": 272000,
+      "max_context_window": 872000,
+      "effective_context_window_percent": 95,
+      "input_modalities": ["text", "image"],
+      "multi_agent_version": "v2",
+      "multi_agent_reasoning_effort": "xhigh"
+    },
+    {
+      "slug": "codex-auto-review",
+      "display_name": "Codex Auto Review",
+      "default_reasoning_level": "medium",
+      "supported_reasoning_levels": [
+        { "effort": "low" },
+        { "effort": "medium" },
+        { "effort": "high" },
+        { "effort": "xhigh" },
+        { "effort": "max" }
+      ],
+      "visibility": "hide",
+      "supported_in_api": true,
+      "priority": 43,
+      "context_window": 272000,
+      "max_context_window": 272000,
+      "input_modalities": ["text", "image"],
+      "multi_agent_version": "v1"
+    }
+  ]
+}

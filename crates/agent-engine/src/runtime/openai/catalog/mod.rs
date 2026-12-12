@@ -52,10 +52,10 @@ pub use anthropic::{
 pub use codex::{
     codex_effort_floor_is_low, codex_models_path, codex_models_url, codex_static_capability,
     codex_static_catalog_models, is_gpt_6_2_model, parse_codex_catalog_models,
-    plan_codex_execution, validate_codex_level, CodexCapabilitySource, CodexExecutionMode,
-    CodexExecutionPlan, CodexMultiAgentMode, CodexPlanError, CodexPlanErrorCode, CodexRequestRole,
-    CodexWireEffort, ExecutionRole, CODEX_CLIENT_VERSION, PROVIDER_KEY as CODEX_PROVIDER_KEY,
-    PROVIDER_NAME as CODEX_PROVIDER_NAME,
+    plan_codex_execution, uses_gpt_6_2_wire, validate_codex_level, CodexCapabilitySource,
+    CodexExecutionMode, CodexExecutionPlan, CodexMultiAgentMode, CodexPlanError,
+    CodexPlanErrorCode, CodexRequestRole, CodexWireEffort, ExecutionRole, CODEX_CLIENT_VERSION,
+    PROVIDER_KEY as CODEX_PROVIDER_KEY, PROVIDER_NAME as CODEX_PROVIDER_NAME,
 };
 pub use generic::parse_generic_catalog_models;
 pub use github_copilot::{

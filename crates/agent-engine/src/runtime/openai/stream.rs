@@ -1242,7 +1242,8 @@ pub(crate) fn build_codex_body(
     // GPT-6.2 appends the top-level `instructions` field AFTER `input`, so the
     // system prompt goes in as the first `developer` input message (keeps the
     // ordering and the cached prefix) and no top-level field is sent.
-    let gpt_6_2 = crate::runtime::openai::catalog::is_gpt_6_2_model(model);
+    // GPT-6.3 Astra gets the same shape.
+    let gpt_6_2 = crate::runtime::openai::catalog::uses_gpt_6_2_wire(model);
     let mut input = input;
     if gpt_6_2 && !instructions.is_empty() {
         if let Some(items) = input.as_array_mut() {
@@ -5169,6 +5170,53 @@ mod codex_wire_tests {
     #[test]
     fn gpt_6_2_sol_body_leads_with_developer_prompt_and_never_sends_none_or_flex() {
         assert_gpt_6_2_request_shape("gpt-6.2-sol");
+    }
+
+    #[test]
+    fn gpt_6_3_astra_body_leads_with_developer_prompt_and_never_sends_none_or_flex() {
+        assert_gpt_6_2_request_shape("gpt-6.3-astra");
+    }
+
+    /// Production order for GPT-6.3-Astra Ultra: the multi-agent mode item goes
+    /// at the head of `input`, then the body puts the system prompt ahead of
+    /// it, so the request is prompt, proactive mode item, user.
+    #[test]
+    fn gpt_6_3_astra_ultra_body_has_prompt_then_proactive_mode_item() {
+        let user = serde_json::json!({"type":"message","role":"user",
+            "content":[{"type":"input_text","text":"hi"}]});
+        let plan = plan_codex_execution(
+            "openai-codex/gpt-6.3-astra",
+            ReasoningLevel::Ultra,
+            CodexRequestRole::Foreground,
+            None,
+        )
+        .expect("gpt-6.3-astra Ultra plan");
+        assert_eq!(plan.multi_agent_mode, Some(CodexMultiAgentMode::Proactive));
+        let mut items = vec![user.clone()];
+        super::insert_codex_multi_agent_mode(&mut items, &plan);
+        let body = super::build_codex_body(
+            "gpt-6.3-astra",
+            &plan,
+            serde_json::Value::Array(items),
+            "You are Synaps.".to_string(),
+            vec![],
+            None,
+            None,
+            "synaps-test-cache-key",
+        );
+        assert_eq!(body["model"], "gpt-6.3-astra");
+        assert_eq!(body["reasoning"]["effort"], "xhigh");
+        assert!(body.get("instructions").is_none(), "{body}");
+        assert!(body.get("service_tier").is_none(), "{body}");
+        let input = body["input"].as_array().expect("input");
+        assert_eq!(input.len(), 3, "{body}");
+        assert_eq!(input[0]["role"], "developer");
+        assert_eq!(input[0]["content"][0]["text"], "You are Synaps.");
+        assert_eq!(
+            Some(&input[1]),
+            super::codex_multi_agent_mode_item(&plan).as_ref()
+        );
+        assert_eq!(input[2], user);
     }
 
     /// GPT-6.1 Sol is unchanged: top-level `instructions`, untouched input,

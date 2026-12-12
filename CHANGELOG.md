@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- **GPT-6.3 Astra joins the Codex models**, listed first: low to max plus
+  ultra (default low), multi-agent v2 (ultra sends xhigh), text and image
+  input and a 272,000-token context window. Requests take the GPT-6.2
+  shape: the system prompt goes as the first developer message and Off is
+  sent as low. Its price is $8 input, $0.40 cached input and $40 output
+  per 1M tokens. Codex's `persistent` level and audio input aren't
+  supported yet: `persistent` is dropped from the catalog and refused as a
+  reasoning level.
+
 ## [0.13.0] — 2026-11-27
 
 Several clients can share a daemon session safely: a reply reaches only the
