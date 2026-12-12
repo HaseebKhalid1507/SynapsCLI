@@ -25,10 +25,12 @@ pub const MODELS_PATH: &str = "/codex/models";
 /// live (2026-10-04): `gpt-6-astra` is listed from 0.153.0, `gpt-6-sol` /
 /// `gpt-6-luna` from 0.155.0 and `gpt-6.1-sol` only from 0.159.0 (its row
 /// still reports minimal_client_version 0.153.0 — the backend gates it
-/// separately, so trust the observed floor, not that field). Bump
-/// deliberately when a new model raises the floor; never derive it from
-/// SynapsCLI's version.
-pub const CODEX_CLIENT_VERSION: &str = "0.159.0";
+/// separately, so trust the observed floor, not that field). Observed
+/// 2026-12-12: `gpt-6.2-sol` / `gpt-6.2-astra` from 0.166.0 and
+/// `gpt-6.3-astra` only from 0.177.1 (its row reports 0.177.0, which does
+/// not list it). Bump deliberately when a new model raises the floor; never
+/// derive it from SynapsCLI's version.
+pub const CODEX_CLIENT_VERSION: &str = "0.177.1";
 
 // ─── Static capability table ─────────────────────────────────────────────────
 //
@@ -48,11 +50,19 @@ pub fn codex_static_capability(model_id: &str) -> Option<ReasoningSupport> {
         ReasoningLevel,
         Option<CodexMultiAgentVersion>,
     ) = match model_id {
-        // GPT-6.2 generation (official model pages): Responses API,
-        // reasoning.effort, multi-agent. No Codex ladder or default is
-        // published, so each row copies its predecessor: Sol as gpt-6.1-sol,
-        // Astra as gpt-6-astra. `none` is rejected by the API, so Off is sent
-        // as low (see `codex_effort_floor_is_low`).
+        // GPT-6.3-Astra. Live row (2026-12-12, client_version >= 0.177.1):
+        // default medium, full ladder through Ultra (plus `persistent`, which
+        // is not a ReasoningLevel and is dropped), multi-agent v2 with
+        // multi_agent_reasoning_effort xhigh. Rejects `none` like GPT-6.2.
+        "gpt-6.3-astra" => (
+            &[Low, Medium, High, XHigh, Max, Ultra],
+            Medium,
+            Some(CodexMultiAgentVersion::V2),
+        ),
+        // GPT-6.2 generation. Live rows (2026-12-12, client_version >=
+        // 0.166.0): default low, full ladder through Ultra, multi-agent v2
+        // with multi_agent_reasoning_effort xhigh. `none` is rejected by the
+        // API, so Off is sent as low (see `codex_effort_floor_is_low`).
         "gpt-6.2-sol" => (
             &[Low, Medium, High, XHigh, Max, Ultra],
             Low,
@@ -60,20 +70,23 @@ pub fn codex_static_capability(model_id: &str) -> Option<ReasoningSupport> {
         ),
         "gpt-6.2-astra" => (
             &[Low, Medium, High, XHigh, Max, Ultra],
-            Medium,
+            Low,
             Some(CodexMultiAgentVersion::V2),
         ),
         // GPT-6.1 generation. Live row (2026-10-04, client_version >= 0.159.0):
         // default low, full ladder through Ultra, multi-agent v2 with
         // multi_agent_reasoning_effort xhigh (Ultra requests use xhigh).
-        "gpt-6.1-sol" => (
+        // gpt-6.1-terra's live row (2026-12-12) is the same.
+        "gpt-6.1-sol" | "gpt-6.1-terra" => (
             &[Low, Medium, High, XHigh, Max, Ultra],
             Low,
             Some(CodexMultiAgentVersion::V2),
         ),
         // GPT-6 generation. Live row (2026-09): default medium, full ladder
         // through Ultra, multi-agent v2 (Ultra requests use xhigh).
-        "gpt-6-astra" => (
+        // gpt-6-sol's live row (2026-12-12) is the same, but with no
+        // multi_agent_reasoning_effort.
+        "gpt-6-astra" | "gpt-6-sol" => (
             &[Low, Medium, High, XHigh, Max, Ultra],
             Medium,
             Some(CodexMultiAgentVersion::V2),
@@ -98,15 +111,18 @@ pub fn codex_static_capability(model_id: &str) -> Option<ReasoningSupport> {
             Medium,
             Some(CodexMultiAgentVersion::V1),
         ),
-        "gpt-5.5" | "gpt-5.4" | "gpt-5.4-mini" => (&[Low, Medium, High, XHigh], Medium, None),
-        "gpt-5.3-codex-spark" => (&[Low, Medium, High, XHigh], High, None),
         _ => return None,
     };
     Some(ReasoningSupport::CodexNamed {
         supported: supported.to_vec(),
         multi_agent_reasoning_effort: matches!(
             model_id,
-            "gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-6-astra" | "gpt-6.1-sol"
+            "gpt-6.3-astra"
+                | "gpt-6.2-sol"
+                | "gpt-6.2-astra"
+                | "gpt-6-astra"
+                | "gpt-6.1-sol"
+                | "gpt-6.1-terra"
         )
         .then_some(XHigh),
         default_level: Some(default_level),
@@ -114,36 +130,38 @@ pub fn codex_static_capability(model_id: &str) -> Option<ReasoningSupport> {
     })
 }
 
-/// GPT-6.2 models (bare id or `openai-codex/`-qualified, exact ids only).
-/// Their API rejects `reasoning.effort: none` (use `low` for none/minimal)
-/// and appends the top-level `instructions` field after `input`, so the
-/// system prompt belongs in a leading developer message instead.
-pub fn is_gpt_6_2_model(model: &str) -> bool {
+/// Models with the GPT-6.2 request quirks: GPT-6.2 and GPT-6.3-Astra (bare
+/// id or `openai-codex/`-qualified, exact ids only). Their API rejects
+/// `reasoning.effort: none` (use `low` for none/minimal) and appends the
+/// top-level `instructions` field after `input`, so the system prompt
+/// belongs in a leading developer message instead. Both observed live on
+/// gpt-6.3-astra (2026-12-12): a 400 for `none`, and no cached prefix across
+/// turns until the instructions moved into the input.
+pub fn has_gpt_6_2_quirks(model: &str) -> bool {
     let id = model.strip_prefix("openai-codex/").unwrap_or(model);
-    matches!(id, "gpt-6.2-sol" | "gpt-6.2-astra")
+    matches!(id, "gpt-6.3-astra" | "gpt-6.2-sol" | "gpt-6.2-astra")
 }
 
 /// Whether `model_id` must never be sent an effort below `low` (`none` /
 /// `minimal`): Off is planned as wire `low`.
 pub fn codex_effort_floor_is_low(model_id: &str) -> bool {
-    is_gpt_6_2_model(model_id)
+    has_gpt_6_2_quirks(model_id)
 }
 
 /// Build the static catalog models with static capability data attached.
 pub fn codex_static_catalog_models() -> Vec<CatalogModel> {
     [
+        ("gpt-6.3-astra", "GPT-6.3-Astra"),
         ("gpt-6.2-sol", "GPT-6.2-Sol"),
         ("gpt-6.2-astra", "GPT-6.2-Astra"),
         ("gpt-6.1-sol", "GPT-6.1-Sol"),
+        ("gpt-6.1-terra", "GPT-6.1 Terra"),
         ("gpt-6-astra", "GPT-6-Astra"),
+        ("gpt-6-sol", "GPT-6-Sol"),
         ("gpt-6-luna", "GPT-6-Luna"),
         ("gpt-5.6-sol", "GPT-5.6-Sol"),
         ("gpt-5.6-terra", "GPT-5.6-Terra"),
         ("gpt-5.6-luna", "GPT-5.6-Luna"),
-        ("gpt-5.5", "GPT-5.5"),
-        ("gpt-5.4", "GPT-5.4"),
-        ("gpt-5.4-mini", "GPT-5.4 Mini"),
-        ("gpt-5.3-codex-spark", "GPT-5.3-Codex-Spark"),
     ]
     .into_iter()
     .filter_map(|(id, label)| {
@@ -151,27 +169,31 @@ pub fn codex_static_catalog_models() -> Vec<CatalogModel> {
         m.provider_kind = CatalogProviderKind::OpenAiCodex;
         m.label = Some(label.to_string());
         m.reasoning = codex_static_capability(id).unwrap_or(ReasoningSupport::Unknown);
-        // GPT-6.2: exact 1,050,000-token window from the official model pages.
-        if is_gpt_6_2_model(id) {
+        // GPT-6.2 / 6.3: exact 1,050,000-token window from the official model pages.
+        if has_gpt_6_2_quirks(id) {
             m.context_tokens = Some(agent_core::models::context_window_for_model(id));
         }
         // Exact input-modality evidence from the official local Codex cache,
-        // verified 2026-09-05. Do not infer from generation/family names:
-        // gpt-5.4 was not observed, and spark explicitly advertises text only.
+        // verified 2026-09-05. Do not infer from generation/family names.
         // GPT-6.2: "Text, Image" input on both official model pages.
+        // gpt-6.3-astra / gpt-6.1-terra / gpt-6-sol: live rows (2026-12-12).
         if matches!(
             id,
-            "gpt-6.2-sol"
+            "gpt-6.3-astra"
+                | "gpt-6.2-sol"
                 | "gpt-6.2-astra"
                 | "gpt-6.1-sol"
+                | "gpt-6.1-terra"
                 | "gpt-6-astra"
+                | "gpt-6-sol"
                 | "gpt-5.6-sol"
                 | "gpt-5.6-terra"
                 | "gpt-5.6-luna"
-                | "gpt-5.5"
-                | "gpt-5.4-mini"
         ) {
             m.input_modalities.push(Modality::Image);
+        }
+        if id == "gpt-6.3-astra" {
+            m.input_modalities.push(Modality::Audio);
         }
         // No static row has observed File support.
         m.source = CatalogSource::StaticFallback;
@@ -821,13 +843,14 @@ mod tests {
         ] {
             for model in models {
                 let expected = match model.id.as_str() {
-                    "gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-6.1-sol" | "gpt-6-astra"
-                    | "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna" | "gpt-5.5"
-                    | "gpt-5.4-mini" => {
+                    "gpt-6.3-astra" => vec![Modality::Text, Modality::Image, Modality::Audio],
+                    "gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-6.1-sol" | "gpt-6.1-terra"
+                    | "gpt-6-astra" | "gpt-6-sol" | "gpt-5.6-sol" | "gpt-5.6-terra"
+                    | "gpt-5.6-luna" | "gpt-5.5" | "gpt-5.4-mini" => {
                         vec![Modality::Text, Modality::Image]
                     }
-                    // 5.4 unobserved; spark explicitly text-only; 6-luna
-                    // not observed in the local Codex cache.
+                    // Fixture only: 5.4 unobserved, spark explicitly
+                    // text-only. 6-luna not observed in the local Codex cache.
                     "gpt-5.4" | "gpt-5.3-codex-spark" | "gpt-6-luna" => vec![Modality::Text],
                     _ => panic!("unexpected selectable fixture row"),
                 };
@@ -1628,61 +1651,6 @@ mod tests {
     }
 
     #[test]
-    fn static_gpt55_family_has_xhigh_not_max_ultra_default_medium() {
-        for id in ["gpt-5.5", "gpt-5.4", "gpt-5.4-mini"] {
-            let cap = codex_static_capability(id).expect(id);
-            match cap {
-                ReasoningSupport::CodexNamed {
-                    supported,
-                    default_level,
-                    ..
-                } => {
-                    assert!(
-                        supported.contains(&ReasoningLevel::XHigh),
-                        "{id} needs xhigh"
-                    );
-                    assert!(
-                        !supported.contains(&ReasoningLevel::Max),
-                        "{id} must NOT have max"
-                    );
-                    assert!(
-                        !supported.contains(&ReasoningLevel::Ultra),
-                        "{id} must NOT have ultra"
-                    );
-                    assert_eq!(
-                        default_level,
-                        Some(ReasoningLevel::Medium),
-                        "{id} default is Medium"
-                    );
-                }
-                _ => panic!(),
-            }
-        }
-    }
-
-    #[test]
-    fn static_spark_default_high() {
-        let cap = codex_static_capability("gpt-5.3-codex-spark").unwrap();
-        match cap {
-            ReasoningSupport::CodexNamed {
-                supported,
-                default_level,
-                ..
-            } => {
-                assert!(supported.contains(&ReasoningLevel::XHigh));
-                assert!(!supported.contains(&ReasoningLevel::Max));
-                assert!(!supported.contains(&ReasoningLevel::Ultra));
-                assert_eq!(
-                    default_level,
-                    Some(ReasoningLevel::High),
-                    "spark default is High"
-                );
-            }
-            _ => panic!(),
-        }
-    }
-
-    #[test]
     fn static_unknown_model_returns_none() {
         assert!(codex_static_capability("gpt-future-unknown").is_none());
         // Internal/hidden models are also not in the table.
@@ -1758,6 +1726,42 @@ mod tests {
         assert!(row.input_modalities.contains(&Modality::Image));
     }
 
+    /// Live rows (2026-12-12): Terra defaults low with an xhigh multi-agent
+    /// effort; GPT-6-Sol defaults medium with none, so its Ultra uses Max.
+    #[test]
+    fn static_gpt_6_1_terra_and_gpt_6_sol_match_live_rows() {
+        for (id, default, ultra_wire) in [
+            ("gpt-6.1-terra", ReasoningLevel::Low, CodexWireEffort::XHigh),
+            ("gpt-6-sol", ReasoningLevel::Medium, CodexWireEffort::Max),
+        ] {
+            let Some(ReasoningSupport::CodexNamed {
+                supported,
+                default_level,
+                multi_agent_version,
+                ..
+            }) = codex_static_capability(id)
+            else {
+                panic!("{id}: expected CodexNamed");
+            };
+            assert_eq!(supported.last(), Some(&ReasoningLevel::Ultra), "{id}");
+            assert_eq!(supported.len(), 6, "{id}");
+            assert_eq!(default_level, Some(default), "{id}");
+            assert_eq!(
+                multi_agent_version,
+                Some(CodexMultiAgentVersion::V2),
+                "{id}"
+            );
+            let ultra = plan_codex_execution(
+                &format!("openai-codex/{id}"),
+                ReasoningLevel::Ultra,
+                CodexRequestRole::Foreground,
+                None,
+            )
+            .expect("ultra plan");
+            assert_eq!(ultra.wire_effort, Some(ultra_wire), "{id}");
+        }
+    }
+
     #[test]
     fn validate_sol_ultra_ok() {
         assert!(validate_codex_level("gpt-5.6-sol", ReasoningLevel::Ultra, None).is_ok());
@@ -1774,12 +1778,6 @@ mod tests {
         let err = validate_codex_level("gpt-5.6-luna", ReasoningLevel::Ultra, None).unwrap_err();
         assert!(err.contains("ultra"), "error must name the rejected level");
         assert!(err.contains("gpt-5.6-luna"));
-    }
-
-    #[test]
-    fn validate_gpt55_max_rejected() {
-        assert!(validate_codex_level("gpt-5.5", ReasoningLevel::Max, None).is_err());
-        assert!(validate_codex_level("gpt-5.5", ReasoningLevel::Ultra, None).is_err());
     }
 
     #[test]
@@ -1914,24 +1912,41 @@ mod tests {
         assert!(!codex_model_is_selectable(Some("hidden"), Some(true)));
     }
 
-    /// GPT-6.2 rows copy their predecessor's ladder (Sol: gpt-6.1-sol,
-    /// Astra: gpt-6-astra), carry the exact 1,050,000 window, and never plan
-    /// `none`: Off is sent as `low`. Predecessors are unchanged.
+    /// GPT-6.2 / 6.3 rows match their live ladders, carry the exact
+    /// 1,050,000 window, and never plan `none`: Off is sent as `low`.
+    /// Predecessors are unchanged.
     #[test]
-    fn gpt_6_2_rows_copy_their_predecessors_with_exact_window_and_low_floor() {
+    fn gpt_6_2_quirk_rows_have_exact_window_and_low_floor() {
         let models = codex_static_catalog_models();
-        for (id, pred) in [
-            ("gpt-6.2-sol", "gpt-6.1-sol"),
-            ("gpt-6.2-astra", "gpt-6-astra"),
+        for (id, pred, default) in [
+            ("gpt-6.2-sol", "gpt-6.1-sol", ReasoningLevel::Low),
+            ("gpt-6.2-astra", "gpt-6-astra", ReasoningLevel::Low),
+            ("gpt-6.3-astra", "gpt-6-astra", ReasoningLevel::Medium),
         ] {
             let row = models.iter().find(|m| m.id == id).expect(id);
             let prev = models.iter().find(|m| m.id == pred).expect(pred);
-            assert_eq!(row.reasoning, prev.reasoning, "{id}");
-            assert_eq!(row.input_modalities, prev.input_modalities, "{id}");
             assert_eq!(
-                row.input_modalities,
-                vec![Modality::Text, Modality::Image],
+                row.codex_supported_levels(),
+                prev.codex_supported_levels(),
                 "{id}"
+            );
+            let ReasoningSupport::CodexNamed {
+                default_level,
+                multi_agent_reasoning_effort,
+                ..
+            } = &row.reasoning
+            else {
+                panic!("{id}: expected CodexNamed");
+            };
+            assert_eq!(*default_level, Some(default), "{id}");
+            assert_eq!(
+                *multi_agent_reasoning_effort,
+                Some(ReasoningLevel::XHigh),
+                "{id}"
+            );
+            assert_eq!(
+                row.codex_multi_agent_version(),
+                prev.codex_multi_agent_version()
             );
             assert_eq!(row.context_tokens, Some(1_050_000), "{id}");
             assert_eq!(prev.context_tokens, None, "{pred}");
@@ -1953,7 +1968,7 @@ mod tests {
                 Some(CodexWireEffort::Low),
                 "{id}: none -> low"
             );
-            assert!(is_gpt_6_2_model(id) && is_gpt_6_2_model(&qualified));
+            assert!(has_gpt_6_2_quirks(id) && has_gpt_6_2_quirks(&qualified));
         }
         // Predecessors keep Off omitted, as before.
         for pred in ["openai-codex/gpt-6.1-sol", "openai-codex/gpt-6-astra"] {
@@ -1970,9 +1985,11 @@ mod tests {
             "gpt-6.2-astra-preview",
             "other/gpt-6.2-sol",
             "gpt-6.1-sol",
+            "gpt-6.1-terra",
             "gpt-6-astra",
+            "gpt-6-sol",
         ] {
-            assert!(!is_gpt_6_2_model(other), "{other}");
+            assert!(!has_gpt_6_2_quirks(other), "{other}");
         }
     }
 
@@ -1983,20 +2000,25 @@ mod tests {
         assert_eq!(
             ids,
             vec![
+                "gpt-6.3-astra",
                 "gpt-6.2-sol",
                 "gpt-6.2-astra",
                 "gpt-6.1-sol",
+                "gpt-6.1-terra",
                 "gpt-6-astra",
+                "gpt-6-sol",
                 "gpt-6-luna",
                 "gpt-5.6-sol",
                 "gpt-5.6-terra",
                 "gpt-5.6-luna",
-                "gpt-5.5",
-                "gpt-5.4",
-                "gpt-5.4-mini",
-                "gpt-5.3-codex-spark",
             ]
         );
+        // Rejected by the backend for ChatGPT accounts (model_not_found,
+        // 2026-12-12), so no longer offered.
+        for gone in ["gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.3-codex-spark"] {
+            assert!(!ids.contains(&gone), "{gone}");
+            assert!(codex_static_capability(gone).is_none(), "{gone}");
+        }
         // ChatGPT-web-only / API-only slugs never appear in the Codex picker.
         for api_only in [
             "gpt-6-astra-wm",

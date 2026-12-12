@@ -246,11 +246,12 @@ pub fn model_keeps_earlier_thinking(model: &str) -> bool {
 /// `context_window` setting.
 ///
 /// Exception: models whose only published window is larger and that need no
-/// opt-in header. GPT-6.2 Astra and Sol publish a 1,050,000-token context
-/// window (922,000 max input, 128,000 max output). Exact ids only, bare or
-/// `openai-codex/`-qualified.
+/// opt-in header. GPT-6.3 Astra and GPT-6.2 Astra and Sol publish a
+/// 1,050,000-token context window (922,000 max input, 128,000 max output).
+/// Exact ids only, bare or `openai-codex/`-qualified.
 pub fn context_window_for_model(model: &str) -> u64 {
     match model {
+        "gpt-6.3-astra" | "openai-codex/gpt-6.3-astra" => 1_050_000,
         "gpt-6.2-astra" | "openai-codex/gpt-6.2-astra" => 1_050_000,
         "gpt-6.2-sol" | "openai-codex/gpt-6.2-sol" => 1_050_000,
         _ => 200_000,
@@ -471,6 +472,8 @@ mod tests {
     #[test]
     fn context_window_gpt_6_2_is_exact_1_05m() {
         for model in [
+            "gpt-6.3-astra",
+            "openai-codex/gpt-6.3-astra",
             "gpt-6.2-astra",
             "openai-codex/gpt-6.2-astra",
             "gpt-6.2-sol",

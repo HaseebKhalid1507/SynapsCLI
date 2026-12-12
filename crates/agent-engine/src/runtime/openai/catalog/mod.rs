@@ -51,7 +51,7 @@ pub use anthropic::{
 };
 pub use codex::{
     codex_effort_floor_is_low, codex_models_path, codex_models_url, codex_static_capability,
-    codex_static_catalog_models, is_gpt_6_2_model, parse_codex_catalog_models,
+    codex_static_catalog_models, has_gpt_6_2_quirks, parse_codex_catalog_models,
     plan_codex_execution, validate_codex_level, CodexCapabilitySource, CodexExecutionMode,
     CodexExecutionPlan, CodexMultiAgentMode, CodexPlanError, CodexPlanErrorCode, CodexRequestRole,
     CodexWireEffort, ExecutionRole, CODEX_CLIENT_VERSION, PROVIDER_KEY as CODEX_PROVIDER_KEY,
@@ -1426,9 +1426,8 @@ mod tests {
         #[test]
         fn static_catalog_uses_fallback_source_and_prefixed_runtime_ids() {
             let models = codex_static_catalog_models();
-            assert!(models.iter().any(|m| m.id == "gpt-5.5"));
-            assert!(models.iter().any(|m| m.id == "gpt-5.4"));
-            assert!(models.iter().any(|m| m.id == "gpt-5.4-mini"));
+            assert!(models.iter().any(|m| m.id == "gpt-6.3-astra"));
+            assert!(!models.iter().any(|m| m.id == "gpt-5.5"));
             assert!(!models.iter().any(|m| m.id == "gpt-5.5-pro"));
             assert!(!models.iter().any(|m| m.id == "gpt-5.4-nano"));
             assert!(!models.iter().any(|m| m.id == "gpt-5.1-codex-mini"));
@@ -1464,8 +1463,8 @@ mod tests {
 
         #[test]
         fn pinned_codex_protocol_version_meets_astra_floor() {
-            // gpt-6-astra publishes minimal_client_version 0.153.0, but the
-            // live backend only lists gpt-6.1-sol from client_version 0.159.0.
+            // gpt-6.3-astra publishes minimal_client_version 0.177.0, but the
+            // live backend only lists it from client_version 0.177.1.
             let parse = |v: &str| -> (u64, u64, u64) {
                 let mut it = v.split('.').map(|p| p.parse::<u64>().expect("numeric"));
                 (
@@ -1474,7 +1473,7 @@ mod tests {
                     it.next().unwrap_or(0),
                 )
             };
-            assert!(parse(codex::CODEX_CLIENT_VERSION) >= parse("0.159.0"));
+            assert!(parse(codex::CODEX_CLIENT_VERSION) >= parse("0.177.1"));
         }
 
         #[test]

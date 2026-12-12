@@ -180,7 +180,7 @@ fn keeper_requires_explicit_model_and_canonical_local_ledger_before_any_network(
             "--activate",
             "openai-codex@second",
             "--model",
-            "gpt-5.4-mini",
+            "gpt-6-luna",
             "--state-dir",
             "/unused-test-ledger",
         ],
@@ -212,7 +212,7 @@ fn keeper_requires_explicit_model_and_canonical_local_ledger_before_any_network(
             "--activate",
             "openai-codex@second",
             "--model",
-            "gpt-5.4-mini",
+            "gpt-6-luna",
         ])
         .output()
         .unwrap();
