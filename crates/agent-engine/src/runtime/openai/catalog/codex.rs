@@ -25,10 +25,13 @@ pub const MODELS_PATH: &str = "/codex/models";
 /// live (2026-10-04): `gpt-6-astra` is listed from 0.153.0, `gpt-6-sol` /
 /// `gpt-6-luna` from 0.155.0 and `gpt-6.1-sol` only from 0.159.0 (its row
 /// still reports minimal_client_version 0.153.0 — the backend gates it
-/// separately, so trust the observed floor, not that field). Bump
-/// deliberately when a new model raises the floor; never derive it from
+/// separately, so trust the observed floor, not that field). Raised to
+/// 0.177.0 for `gpt-6.3-astra`, whose row (bundled Codex 0.177.3 catalog)
+/// publishes minimal_client_version 0.177.0. Sent only as the
+/// `client_version` query on catalog discovery, never on response requests.
+/// Bump deliberately when a new model raises the floor; never derive it from
 /// SynapsCLI's version.
-pub const CODEX_CLIENT_VERSION: &str = "0.159.0";
+pub const CODEX_CLIENT_VERSION: &str = "0.177.0";
 
 // ─── Static capability table ─────────────────────────────────────────────────
 //
