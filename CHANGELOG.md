@@ -17,6 +17,11 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- **Claude Sonnet 5.5 is the default model** (was Sonnet 4.6) and joins the
+  Anthropic models: adaptive thinking, image and PDF input, and a 1M window
+  with `context_window = 1m`. A chat with a `model` set is unchanged; one
+  with no `model` set moves from budgeted thinking to adaptive thinking.
+
 - **GPT-6.2 Astra defaults to low reasoning**, as the live Codex catalog
   says (was medium). GPT-5.6 Sol is priced at $5 / $30 now that its
   promotional price has ended.

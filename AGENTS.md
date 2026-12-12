@@ -454,7 +454,7 @@ Mapping (`crates/agent-core/src/core/models.rs::thinking_level_for_budget`):
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `model` | string | — | Default model (e.g. `claude-sonnet-4-6`) |
+| `model` | string | — | Default model (e.g. `claude-sonnet-5-5`) |
 | `thinking` | string/int | — | Thinking budget: `low`, `medium`, `high`, `xhigh`, `adaptive`, or token count |
 | `context_window` | string/int | auto | `200k`, `1m`, or token count |
 | `identity` | string | SynapsCLI default | System prompt preamble injected as the first message in the system block. Defines who the agent is. |
