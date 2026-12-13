@@ -2,13 +2,14 @@
 //! Centralized so the settings dropdown, defaults, and subagent hints agree.
 
 pub const KNOWN_MODELS: &[(&str, &str)] = &[
-    ("claude-sonnet-4-6", "Sonnet 4.6 — balanced (default)"),
+    ("claude-sonnet-5-5", "Sonnet 5.5 — balanced (default)"),
     ("claude-fable-5-2", "Fable 5.2 — most capable"),
     ("claude-fable-5-1", "Fable 5.1"),
     ("claude-fable-5", "Fable 5"),
     ("claude-opus-5-5", "Opus 5.5 — most capable Opus"),
     ("claude-opus-4-7", "Opus 4.7"),
     ("claude-opus-4-6", "Opus 4.6 — previous flagship"),
+    ("claude-sonnet-4-6", "Sonnet 4.6"),
     ("claude-haiku-4-5-20251001", "Haiku 4.5 — fast"),
     ("claude-haiku-5-5", "Haiku 5.5 — fast"),
 ];
@@ -246,11 +247,12 @@ pub fn model_keeps_earlier_thinking(model: &str) -> bool {
 /// `context_window` setting.
 ///
 /// Exception: models whose only published window is larger and that need no
-/// opt-in header. GPT-6.2 Astra and Sol publish a 1,050,000-token context
-/// window (922,000 max input, 128,000 max output). Exact ids only, bare or
-/// `openai-codex/`-qualified.
+/// opt-in header. GPT-6.3 Astra and GPT-6.2 Astra and Sol publish a
+/// 1,050,000-token context window (922,000 max input, 128,000 max output).
+/// Exact ids only, bare or `openai-codex/`-qualified.
 pub fn context_window_for_model(model: &str) -> u64 {
     match model {
+        "gpt-6.3-astra" | "openai-codex/gpt-6.3-astra" => 1_050_000,
         "gpt-6.2-astra" | "openai-codex/gpt-6.2-astra" => 1_050_000,
         "gpt-6.2-sol" | "openai-codex/gpt-6.2-sol" => 1_050_000,
         _ => 200_000,
@@ -341,6 +343,7 @@ mod tests {
         assert!(ids.contains(&"claude-fable-5"));
         assert!(ids.contains(&"claude-opus-5-5"));
         assert!(ids.contains(&"claude-opus-4-7"));
+        assert!(ids.contains(&"claude-sonnet-5-5"));
         assert!(ids.contains(&"claude-sonnet-4-6"));
         assert!(ids.contains(&"claude-haiku-4-5-20251001"));
         assert!(ids.contains(&"claude-haiku-5-5"));
@@ -471,6 +474,8 @@ mod tests {
     #[test]
     fn context_window_gpt_6_2_is_exact_1_05m() {
         for model in [
+            "gpt-6.3-astra",
+            "openai-codex/gpt-6.3-astra",
             "gpt-6.2-astra",
             "openai-codex/gpt-6.2-astra",
             "gpt-6.2-sol",
@@ -536,6 +541,13 @@ mod tests {
         assert!(model_supports_1m("claude-opus-5-5"));
         // Not the default: adding a model must not silently change it.
         assert_ne!(default_model(), "claude-opus-5-5");
+    }
+
+    #[test]
+    fn sonnet_5_5_is_the_default_adaptive_1m_capable_model() {
+        assert_eq!(default_model(), "claude-sonnet-5-5");
+        assert!(model_supports_adaptive_thinking("claude-sonnet-5-5"));
+        assert!(model_supports_1m("claude-sonnet-5-5"));
     }
 
     #[test]

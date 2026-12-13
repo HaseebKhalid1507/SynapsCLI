@@ -2,6 +2,42 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- **GPT-6.3 Astra, GPT-6.1 Terra and GPT-6 Sol join the Codex models.**
+  Their reasoning levels, defaults and image input follow the live Codex
+  catalog (GPT-6.3 Astra also takes audio). GPT-6.3 Astra is handled like
+  GPT-6.2: Off is sent as `low`, the system prompt is the first developer
+  message, and its window is 1,050,000 tokens. The Codex catalog is now
+  requested as client 0.177.1, the first version that lists GPT-6.3 Astra.
+  GPT-6.3 Astra, GPT-6.2 Astra, GPT-6.2 Sol, GPT-6.1 Terra, GPT-6 Sol and
+  GPT-6 Luna are priced at OpenAI's list price.
+
+### Changed
+
+- **Claude Sonnet 5.5 is the default model** (was Sonnet 4.6) and joins the
+  Anthropic models: adaptive thinking, image and PDF input, and a 1M window
+  with `context_window = 1m`. A chat with a `model` set is unchanged; one
+  with no `model` set moves from budgeted thinking to adaptive thinking.
+
+- **GPT-6.2 Astra defaults to low reasoning**, as the live Codex catalog
+  says (was medium). GPT-5.6 Sol is priced at $5 / $30 now that its
+  promotional price has ended.
+
+### Removed
+
+- **GPT-5.5, GPT-5.4, GPT-5.4 Mini and GPT-5.3-Codex-Spark are no longer
+  offered for `openai-codex`.** The Codex backend rejects them for ChatGPT
+  accounts (`model_not_found`). Their GitHub Copilot rows are unchanged.
+  A config, `subagent_model` or saved session that names one of them now
+  fails before sending at any named reasoning level ("no capability
+  metadata"); switch it to another Codex model. A quota-keeper set up with
+  the previously documented `--model gpt-5.4-mini` now fails at startup and,
+  under systemd's `Restart=on-failure`, restarts every 30 seconds: change the
+  drop-in to `--model gpt-6-luna`.
+
 ## [0.13.0] — 2026-11-27
 
 Several clients can share a daemon session safely: a reply reaches only the

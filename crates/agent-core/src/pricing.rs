@@ -102,15 +102,21 @@ const fn tiered(base: Rates, long_from: u64, long: Rates) -> ProviderRow {
 }
 
 // OpenAI, Standard tier: <https://developers.openai.com/api/docs/pricing>
-// (read 2026-11-23). "Long" is ">272K input tokens", so 272_001 and up.
-// gpt-5.6-sol is the page's current (promotional, to 2026-11-30) price;
-// gpt-5.3-codex and gpt-5-mini are listed as deprecated.
+// (read 2026-12-12). "Long" is ">272K input tokens", so 272_001 and up.
+// gpt-5.6-sol's promotional price ended 2026-11-30; gpt-5.3-codex and
+// gpt-5-mini are listed as deprecated.
 fn openai_row(id: &str) -> Option<ProviderRow> {
     const LONG: u64 = 272_001;
     Some(match id {
+        "gpt-6.3-astra" => tiered(rates(8.0, 40.0, 0.4), LONG, rates(16.0, 60.0, 0.8)),
+        "gpt-6.2-astra" => tiered(rates(8.0, 40.0, 0.4), LONG, rates(16.0, 60.0, 0.8)),
+        "gpt-6.2-sol" => tiered(rates(2.0, 10.0, 0.1), LONG, rates(4.0, 15.0, 0.2)),
         "gpt-6.1-sol" => tiered(rates(2.0, 10.0, 0.1), LONG, rates(4.0, 15.0, 0.2)),
+        "gpt-6.1-terra" => tiered(rates(1.0, 5.0, 0.05), LONG, rates(2.0, 7.5, 0.1)),
         "gpt-6-astra" => tiered(rates(10.0, 50.0, 1.0), LONG, rates(20.0, 75.0, 2.0)),
-        "gpt-5.6-sol" => tiered(rates(4.0, 20.0, 0.4), LONG, rates(8.0, 30.0, 0.8)),
+        "gpt-6-sol" => tiered(rates(2.0, 10.0, 0.2), LONG, rates(4.0, 15.0, 0.4)),
+        "gpt-6-luna" => tiered(rates(0.1, 0.5, 0.01), LONG, rates(0.2, 0.75, 0.02)),
+        "gpt-5.6-sol" => tiered(rates(5.0, 30.0, 0.5), LONG, rates(10.0, 45.0, 1.0)),
         "gpt-5.6-terra" => tiered(rates(2.0, 12.0, 0.2), LONG, rates(4.0, 18.0, 0.4)),
         "gpt-5.6-luna" => tiered(rates(0.2, 1.2, 0.02), LONG, rates(0.4, 1.8, 0.04)),
         "gpt-5.5" => tiered(rates(5.0, 30.0, 0.5), LONG, rates(10.0, 45.0, 1.0)),
@@ -845,6 +851,13 @@ mod tests {
     fn openai_rows_at_api_list_price() {
         assert_rates(&[
             ("openai-codex/gpt-5.5", 5.0, 30.0, 0.5),
+            ("openai-codex/gpt-6.3-astra", 8.0, 40.0, 0.4),
+            ("openai-codex/gpt-6.2-astra", 8.0, 40.0, 0.4),
+            ("openai-codex/gpt-6.2-sol", 2.0, 10.0, 0.1),
+            ("openai-codex/gpt-6.1-terra", 1.0, 5.0, 0.05),
+            ("openai-codex/gpt-6-sol", 2.0, 10.0, 0.2),
+            ("openai-codex/gpt-6-luna", 0.1, 0.5, 0.01),
+            ("openai-codex/gpt-5.6-sol", 5.0, 30.0, 0.5),
             ("openai-codex/gpt-6.1-sol", 2.0, 10.0, 0.1),
             ("openai-codex/gpt-6-astra", 10.0, 50.0, 1.0),
             ("openai-codex/gpt-5.6-luna", 0.2, 1.2, 0.02),
@@ -889,6 +902,12 @@ mod tests {
                 272_000,
                 (5.0, 30.0, 0.5),
                 (10.0, 45.0, 1.0),
+            ),
+            (
+                "openai-codex/gpt-6.3-astra",
+                272_000,
+                (8.0, 40.0, 0.4),
+                (16.0, 60.0, 0.8),
             ),
             (
                 "google-gemini/gemini-2.5-pro",

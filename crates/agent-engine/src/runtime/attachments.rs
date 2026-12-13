@@ -591,7 +591,7 @@ mod tests {
 
     const NATIVE: &str = "anthropic/claude-sonnet-4-6";
     const ASTRA: &str = "openai-codex/gpt-6-astra";
-    const SPARK: &str = "openai-codex/gpt-5.3-codex-spark";
+    const LUNA: &str = "openai-codex/gpt-6-luna";
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII=";
 
     fn image() -> Value {
@@ -705,14 +705,13 @@ mod tests {
     }
 
     #[test]
-    fn astra_image_and_text_work_but_static_pdf_and_spark_image_do_not() {
+    fn astra_image_and_text_work_but_static_pdf_and_luna_image_do_not() {
         assert!(check(ASTRA, image()).is_ok());
         assert!(validate_tool_blocks(ASTRA, &[image()]).is_ok());
         assert!(check(ASTRA, text("attached text")).is_ok());
         assert!(check(ASTRA, pdf()).is_err());
-        assert!(check(SPARK, image()).is_err());
-        assert!(check(SPARK, text("still a text model")).is_ok());
-        assert!(check("openai-codex/gpt-5.4", image()).is_err());
+        assert!(check(LUNA, image()).is_err());
+        assert!(check(LUNA, text("still a text model")).is_ok());
         assert!(check("openai-codex/gpt-6-astra-unobserved", image()).is_err());
     }
 

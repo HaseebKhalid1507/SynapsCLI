@@ -5675,10 +5675,11 @@ mod set_reasoning_level_checked_tests {
         );
     }
 
-    /// gpt-5.5 does not support Max; checked must reject and not mutate.
+    /// A Codex model with no capability metadata can't authorize Max;
+    /// checked must reject and not mutate.
     #[test]
-    fn checked_rejects_max_for_gpt55_no_mutation() {
-        let mut rt = codex_runtime("gpt-5.5");
+    fn checked_rejects_max_for_unknown_codex_model_no_mutation() {
+        let mut rt = codex_runtime("gpt-zz-invented");
         rt.set_reasoning_level(ReasoningLevel::Medium);
         let err = rt
             .set_reasoning_level_checked(ReasoningLevel::Max)
