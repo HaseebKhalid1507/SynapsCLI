@@ -1239,10 +1239,10 @@ pub(crate) fn build_codex_body(
     max_tokens: Option<u32>,
     prompt_cache_key: &str,
 ) -> serde_json::Value {
-    // GPT-6.2 appends the top-level `instructions` field AFTER `input`, so the
-    // system prompt goes in as the first `developer` input message (keeps the
-    // ordering and the cached prefix) and no top-level field is sent.
-    let gpt_6_2 = crate::runtime::openai::catalog::is_gpt_6_2_model(model);
+    // GPT-6.2 / 6.3 append the top-level `instructions` field AFTER `input`, so
+    // the system prompt goes in as the first `developer` input message (keeps
+    // the ordering and the cached prefix) and no top-level field is sent.
+    let gpt_6_2 = crate::runtime::openai::catalog::has_gpt_6_2_quirks(model);
     let mut input = input;
     if gpt_6_2 && !instructions.is_empty() {
         if let Some(items) = input.as_array_mut() {
@@ -4855,18 +4855,6 @@ mod codex_wire_tests {
     }
 
     #[test]
-    fn gpt55_emits_xhigh_exact() {
-        let effort = codex_effort_for("gpt-5.5", ReasoningLevel::XHigh).unwrap();
-        assert_eq!(effort, "xhigh");
-    }
-
-    #[test]
-    fn gpt55_rejects_max_before_network() {
-        assert!(codex_effort_for("gpt-5.5", ReasoningLevel::Max).is_err());
-        assert!(codex_effort_for("gpt-5.5", ReasoningLevel::Ultra).is_err());
-    }
-
-    #[test]
     fn off_and_adaptive_omit_reasoning_field() {
         // Off/Adaptive: build_codex_body must NOT emit a "reasoning" key.
         for level in [ReasoningLevel::Off, ReasoningLevel::Adaptive] {
@@ -5171,6 +5159,11 @@ mod codex_wire_tests {
         assert_gpt_6_2_request_shape("gpt-6.2-sol");
     }
 
+    #[test]
+    fn gpt_6_3_astra_body_has_the_gpt_6_2_request_shape() {
+        assert_gpt_6_2_request_shape("gpt-6.3-astra");
+    }
+
     /// GPT-6.1 Sol is unchanged: top-level `instructions`, untouched input,
     /// Off omits reasoning, no service tier.
     #[test]
@@ -5207,7 +5200,7 @@ mod codex_wire_tests {
     #[test]
     fn body_always_sets_model_and_stream_and_include() {
         let body = body_for_level(
-            "gpt-5.5",
+            "gpt-5.6-sol",
             ReasoningLevel::XHigh,
             serde_json::json!([]),
             "instructions".to_string(),
@@ -5217,7 +5210,7 @@ mod codex_wire_tests {
         );
         assert_eq!(
             body.get("model").and_then(serde_json::Value::as_str),
-            Some("gpt-5.5")
+            Some("gpt-5.6-sol")
         );
         assert_eq!(
             body.get("stream").and_then(serde_json::Value::as_bool),

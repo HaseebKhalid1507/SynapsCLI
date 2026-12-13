@@ -58,11 +58,11 @@ synaps quota-keeper --once --json
 synaps quota-keeper --once --provider openai-codex --account openai-codex@astra2
 
 # Opt ONE Codex account into activation (explicit model required)
-# Confirm this model anchors the intended bucket; mini may not anchor Astra.
-synaps quota-keeper --activate openai-codex@astra2 --model gpt-5.4-mini
+# Confirm this model anchors the intended bucket; Luna may not anchor Astra.
+synaps quota-keeper --activate openai-codex@astra2 --model gpt-6-luna
 
 # One extra attempt for a generation that stayed unverified (operator decision)
-synaps quota-keeper --once --activate openai-codex@astra2 --model gpt-5.4-mini --rearm openai-codex@astra2
+synaps quota-keeper --once --activate openai-codex@astra2 --model gpt-6-luna --rearm openai-codex@astra2
 
 # Inspect persisted state (secret-free)
 synaps quota-keeper --show-state

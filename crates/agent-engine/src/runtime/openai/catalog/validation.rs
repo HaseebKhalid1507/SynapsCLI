@@ -619,7 +619,7 @@ mod tests {
     #[test]
     fn known_codex_model_membership_still_enforced() {
         assert!(validate_reasoning_mutation("openai-codex/gpt-5.6-sol", Ultra).is_ok());
-        assert!(validate_reasoning_mutation("openai-codex/gpt-5.5", Ultra).is_err());
+        assert!(validate_reasoning_mutation("openai-codex/gpt-6-luna", Ultra).is_err());
     }
 
     #[test]
@@ -721,8 +721,8 @@ mod tests {
         );
         assert_eq!(default_level_for_model("anthropic/claude-opus-4-7"), None);
         assert_eq!(
-            default_level_for_model("openai-codex/gpt-5.3-codex-spark"),
-            Some(High)
+            default_level_for_model("openai-codex/gpt-6.2-astra"),
+            Some(Low)
         );
     }
 
