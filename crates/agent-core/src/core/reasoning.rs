@@ -238,6 +238,10 @@ mod tests {
         assert_eq!(ReasoningLevel::parse("maximum"), None);
         assert_eq!(ReasoningLevel::parse("hyper"), None);
         assert_eq!(ReasoningLevel::parse("xhigh+"), None);
+        // Codex's `persistent` level is not a Synaps level: a saved or config
+        // "persistent" is refused, never coerced to another level.
+        assert_eq!(ReasoningLevel::parse("persistent"), None);
+        assert_eq!(ReasoningLevel::parse("Persistent"), None);
     }
 
     #[test]

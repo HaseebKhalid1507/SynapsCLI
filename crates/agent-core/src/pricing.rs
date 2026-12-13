@@ -108,6 +108,12 @@ const fn tiered(base: Rates, long_from: u64, long: Rates) -> ProviderRow {
 fn openai_row(id: &str) -> Option<ProviderRow> {
     const LONG: u64 = 272_001;
     Some(match id {
+        // GPT-6.3 Astra: <https://openai.com/index/introducing-gpt-6-3-astra/>
+        // (read 2026-12-11), "unchanged from GPT-6.2 Astra"; no long tier given.
+        "gpt-6.3-astra" => flat(8.0, 40.0, 0.4),
+        // GPT-6.2 Astra: the same launch page gives 6.3's price as unchanged
+        // from GPT-6.2 Astra's; no long tier given.
+        "gpt-6.2-astra" => flat(8.0, 40.0, 0.4),
         "gpt-6.1-sol" => tiered(rates(2.0, 10.0, 0.1), LONG, rates(4.0, 15.0, 0.2)),
         "gpt-6-astra" => tiered(rates(10.0, 50.0, 1.0), LONG, rates(20.0, 75.0, 2.0)),
         "gpt-5.6-sol" => tiered(rates(4.0, 20.0, 0.4), LONG, rates(8.0, 30.0, 0.8)),
@@ -844,6 +850,8 @@ mod tests {
     #[test]
     fn openai_rows_at_api_list_price() {
         assert_rates(&[
+            ("openai-codex/gpt-6.3-astra", 8.0, 40.0, 0.4),
+            ("openai-codex/gpt-6.2-astra", 8.0, 40.0, 0.4),
             ("openai-codex/gpt-5.5", 5.0, 30.0, 0.5),
             ("openai-codex/gpt-6.1-sol", 2.0, 10.0, 0.1),
             ("openai-codex/gpt-6-astra", 10.0, 50.0, 1.0),

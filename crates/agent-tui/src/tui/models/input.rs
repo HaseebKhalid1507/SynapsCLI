@@ -164,7 +164,7 @@ pub(crate) fn open_expanded_provider(
         load_state: ExpandedLoadState::Loading,
     });
     if provider_key == "openai-codex" {
-        // Canonicalization resolves this to the twelve static OAuth entries
+        // Canonicalization resolves this to the thirteen static OAuth entries
         // (and marks favorites) — same central invariant as live results.
         super::apply_model_list_result(state, &provider_key, Ok(Vec::new()));
         return InputOutcome::None;
@@ -307,6 +307,7 @@ mod tests {
                 assert_eq!(
                     ids,
                     vec![
+                        "openai-codex/gpt-6.3-astra",
                         "openai-codex/gpt-6.2-sol",
                         "openai-codex/gpt-6.2-astra",
                         "openai-codex/gpt-6.1-sol",
@@ -320,7 +321,7 @@ mod tests {
                         "openai-codex/gpt-5.4-mini",
                         "openai-codex/gpt-5.3-codex-spark",
                     ],
-                    "expanded rows must be exactly the twelve static OAuth models, in order"
+                    "expanded rows must be exactly the thirteen static OAuth models, in order"
                 );
             }
             other => panic!("expected static Ready rows without fetching, got {other:?}"),

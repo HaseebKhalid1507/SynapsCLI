@@ -247,12 +247,14 @@ pub fn model_keeps_earlier_thinking(model: &str) -> bool {
 ///
 /// Exception: models whose only published window is larger and that need no
 /// opt-in header. GPT-6.2 Astra and Sol publish a 1,050,000-token context
-/// window (922,000 max input, 128,000 max output). Exact ids only, bare or
+/// window (922,000 max input, 128,000 max output). GPT-6.3 Astra's Codex
+/// catalog row gives a 272,000-token window. Exact ids only, bare or
 /// `openai-codex/`-qualified.
 pub fn context_window_for_model(model: &str) -> u64 {
     match model {
         "gpt-6.2-astra" | "openai-codex/gpt-6.2-astra" => 1_050_000,
         "gpt-6.2-sol" | "openai-codex/gpt-6.2-sol" => 1_050_000,
+        "gpt-6.3-astra" | "openai-codex/gpt-6.3-astra" => 272_000,
         _ => 200_000,
     }
 }
@@ -485,6 +487,18 @@ mod tests {
             "openai-codex/gpt-6.1-sol",
             "gpt-6-astra",
         ] {
+            assert_eq!(context_window_for_model(model), 200_000, "{model}");
+        }
+    }
+
+    /// GPT-6.3-Astra: the bundled Codex 0.177.3 catalog's context_window
+    /// (272,000), not GPT-6.2's 1,050,000. Exact ids only.
+    #[test]
+    fn context_window_gpt_6_3_astra_is_codex_272k() {
+        for model in ["gpt-6.3-astra", "openai-codex/gpt-6.3-astra"] {
+            assert_eq!(context_window_for_model(model), 272_000, "{model}");
+        }
+        for model in ["gpt-6.3-astra-preview", "other/gpt-6.3-astra", "gpt-6.3-sol"] {
             assert_eq!(context_window_for_model(model), 200_000, "{model}");
         }
     }

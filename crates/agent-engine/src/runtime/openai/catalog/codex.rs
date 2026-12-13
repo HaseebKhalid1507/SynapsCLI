@@ -25,10 +25,13 @@ pub const MODELS_PATH: &str = "/codex/models";
 /// live (2026-10-04): `gpt-6-astra` is listed from 0.153.0, `gpt-6-sol` /
 /// `gpt-6-luna` from 0.155.0 and `gpt-6.1-sol` only from 0.159.0 (its row
 /// still reports minimal_client_version 0.153.0 — the backend gates it
-/// separately, so trust the observed floor, not that field). Bump
-/// deliberately when a new model raises the floor; never derive it from
+/// separately, so trust the observed floor, not that field). Raised to
+/// 0.177.0 for `gpt-6.3-astra`, whose row (bundled Codex 0.177.3 catalog)
+/// publishes minimal_client_version 0.177.0. Sent only as the
+/// `client_version` query on catalog discovery, never on response requests.
+/// Bump deliberately when a new model raises the floor; never derive it from
 /// SynapsCLI's version.
-pub const CODEX_CLIENT_VERSION: &str = "0.159.0";
+pub const CODEX_CLIENT_VERSION: &str = "0.177.0";
 
 // ─── Static capability table ─────────────────────────────────────────────────
 //
@@ -48,6 +51,15 @@ pub fn codex_static_capability(model_id: &str) -> Option<ReasoningSupport> {
         ReasoningLevel,
         Option<CodexMultiAgentVersion>,
     ) = match model_id {
+        // GPT-6.3 Astra, from the bundled Codex 0.177.3 catalog row: default
+        // low, low through ultra, multi-agent v2 with
+        // multi_agent_reasoning_effort xhigh. Its `persistent` level is not
+        // supported yet (the catalog parser drops it).
+        "gpt-6.3-astra" => (
+            &[Low, Medium, High, XHigh, Max, Ultra],
+            Low,
+            Some(CodexMultiAgentVersion::V2),
+        ),
         // GPT-6.2 generation (official model pages): Responses API,
         // reasoning.effort, multi-agent. No Codex ladder or default is
         // published, so each row copies its predecessor: Sol as gpt-6.1-sol,
@@ -106,7 +118,7 @@ pub fn codex_static_capability(model_id: &str) -> Option<ReasoningSupport> {
         supported: supported.to_vec(),
         multi_agent_reasoning_effort: matches!(
             model_id,
-            "gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-6-astra" | "gpt-6.1-sol"
+            "gpt-6.3-astra" | "gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-6-astra" | "gpt-6.1-sol"
         )
         .then_some(XHigh),
         default_level: Some(default_level),
@@ -123,15 +135,25 @@ pub fn is_gpt_6_2_model(model: &str) -> bool {
     matches!(id, "gpt-6.2-sol" | "gpt-6.2-astra")
 }
 
+/// Models sent the GPT-6.2 request shape (bare id or `openai-codex/`-
+/// qualified, exact ids only): the GPT-6.2 models and GPT-6.3 Astra. Off is
+/// sent as `low`, and the system prompt goes as a leading developer message
+/// instead of the top-level `instructions` field.
+pub fn uses_gpt_6_2_wire(model: &str) -> bool {
+    let id = model.strip_prefix("openai-codex/").unwrap_or(model);
+    is_gpt_6_2_model(id) || id == "gpt-6.3-astra"
+}
+
 /// Whether `model_id` must never be sent an effort below `low` (`none` /
 /// `minimal`): Off is planned as wire `low`.
 pub fn codex_effort_floor_is_low(model_id: &str) -> bool {
-    is_gpt_6_2_model(model_id)
+    uses_gpt_6_2_wire(model_id)
 }
 
 /// Build the static catalog models with static capability data attached.
 pub fn codex_static_catalog_models() -> Vec<CatalogModel> {
     [
+        ("gpt-6.3-astra", "GPT-6.3-Astra"),
         ("gpt-6.2-sol", "GPT-6.2-Sol"),
         ("gpt-6.2-astra", "GPT-6.2-Astra"),
         ("gpt-6.1-sol", "GPT-6.1-Sol"),
@@ -152,16 +174,20 @@ pub fn codex_static_catalog_models() -> Vec<CatalogModel> {
         m.label = Some(label.to_string());
         m.reasoning = codex_static_capability(id).unwrap_or(ReasoningSupport::Unknown);
         // GPT-6.2: exact 1,050,000-token window from the official model pages.
-        if is_gpt_6_2_model(id) {
+        // GPT-6.3 Astra: 272,000 tokens, from the bundled Codex 0.177.3 row.
+        if is_gpt_6_2_model(id) || id == "gpt-6.3-astra" {
             m.context_tokens = Some(agent_core::models::context_window_for_model(id));
         }
         // Exact input-modality evidence from the official local Codex cache,
         // verified 2026-09-05. Do not infer from generation/family names:
         // gpt-5.4 was not observed, and spark explicitly advertises text only.
         // GPT-6.2: "Text, Image" input on both official model pages.
+        // GPT-6.3 Astra: text and image from the bundled Codex 0.177.3 row;
+        // its audio input is not supported yet.
         if matches!(
             id,
-            "gpt-6.2-sol"
+            "gpt-6.3-astra"
+                | "gpt-6.2-sol"
                 | "gpt-6.2-astra"
                 | "gpt-6.1-sol"
                 | "gpt-6-astra"
@@ -792,6 +818,8 @@ mod tests {
     use super::*;
 
     const FIXTURE: &str = include_str!("fixtures/openai_codex_models.json");
+    /// Trimmed rows from the bundled Codex 0.177.3 catalog.
+    const FIXTURE_0177: &str = include_str!("fixtures/openai_codex_models_0177.json");
 
     #[test]
     fn catalog_rows_never_gate_hosted_web_search() {
@@ -821,8 +849,8 @@ mod tests {
         ] {
             for model in models {
                 let expected = match model.id.as_str() {
-                    "gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-6.1-sol" | "gpt-6-astra"
-                    | "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna" | "gpt-5.5"
+                    "gpt-6.3-astra" | "gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-6.1-sol"
+                    | "gpt-6-astra" | "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna" | "gpt-5.5"
                     | "gpt-5.4-mini" => {
                         vec![Modality::Text, Modality::Image]
                     }
@@ -1976,6 +2004,77 @@ mod tests {
         }
     }
 
+    /// Codex 0.177.3 catalog shape: GPT-6.3-Astra lists a `persistent` level,
+    /// which is dropped (never coerced), and the new keys (max_context_window,
+    /// service_tiers, additional_speed_tiers) are ignored. Hidden rows stay
+    /// out, and the older fixture still parses.
+    #[test]
+    fn codex_0177_fixture_drops_persistent_and_keeps_known_levels() {
+        use ReasoningLevel::*;
+        let models = parse_codex_catalog_models(FIXTURE_0177).expect("0.177 fixture");
+        let ids: Vec<_> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["gpt-6.3-astra", "gpt-6.2-astra"]);
+        let astra = &models[0];
+        assert_eq!(astra.label.as_deref(), Some("GPT-6.3-Astra"));
+        assert_eq!(astra.context_tokens, Some(272_000));
+        assert_eq!(
+            astra.reasoning,
+            ReasoningSupport::CodexNamed {
+                supported: vec![Low, Medium, High, XHigh, Max, Ultra],
+                multi_agent_reasoning_effort: Some(XHigh),
+                default_level: Some(Low),
+                multi_agent_version: Some(CodexMultiAgentVersion::V2),
+            }
+        );
+        assert_eq!(
+            astra.input_modalities,
+            vec![Modality::Text, Modality::Image, Modality::Audio]
+        );
+        assert_eq!(astra.source, CatalogSource::Live);
+        assert!(!parse_codex_catalog_models(FIXTURE).unwrap().is_empty());
+    }
+
+    /// The static GPT-6.3-Astra row is the bundled 0.177.3 row without
+    /// `persistent` and audio input: same label, levels, default, multi-agent
+    /// version and effort, and context window. It is listed first (bundled
+    /// priority 1), takes the GPT-6.2 request shape (Off as low) and is not
+    /// a GPT-6.2 model (no 1,050,000 window).
+    #[test]
+    fn static_gpt_6_3_astra_matches_codex_0177_row() {
+        let live = parse_codex_catalog_models(FIXTURE_0177).expect("0.177 fixture");
+        let live = live.iter().find(|m| m.id == "gpt-6.3-astra").expect("live");
+        let models = codex_static_catalog_models();
+        let row = models
+            .iter()
+            .find(|m| m.id == "gpt-6.3-astra")
+            .expect("static gpt-6.3-astra");
+        assert_eq!(models[0].id, "gpt-6.3-astra");
+        assert_eq!(row.label, live.label);
+        assert_eq!(row.reasoning, live.reasoning);
+        assert_eq!(row.context_tokens, Some(272_000));
+        assert_eq!(row.context_tokens, live.context_tokens);
+        assert_eq!(row.input_modalities, vec![Modality::Text, Modality::Image]);
+        assert_eq!(row.source, CatalogSource::StaticFallback);
+        assert_eq!(row.runtime_id(), "openai-codex/gpt-6.3-astra");
+        let qualified = "openai-codex/gpt-6.3-astra";
+        let plan = |level| {
+            plan_codex_execution(qualified, level, CodexRequestRole::Foreground, None)
+                .expect("gpt-6.3-astra plan")
+        };
+        assert_eq!(plan(ReasoningLevel::Off).wire_effort, Some(CodexWireEffort::Low));
+        let ultra = plan(ReasoningLevel::Ultra);
+        assert_eq!(ultra.wire_effort, Some(CodexWireEffort::XHigh));
+        assert_eq!(ultra.multi_agent_mode, Some(CodexMultiAgentMode::Proactive));
+        assert!(validate_codex_level("gpt-6.3-astra", ReasoningLevel::Ultra, None).is_ok());
+        assert!(codex_effort_floor_is_low(qualified));
+        assert!(codex_effort_floor_is_low("gpt-6.3-astra"));
+        assert!(!is_gpt_6_2_model("gpt-6.3-astra"));
+        assert!(!is_gpt_6_2_model(qualified));
+        for other in ["gpt-6.3-astra-preview", "other/gpt-6.3-astra", "gpt-6.3-sol"] {
+            assert!(!codex_effort_floor_is_low(other), "{other}");
+        }
+    }
+
     #[test]
     fn static_catalog_is_current_safe_chatgpt_oauth_set() {
         let models = codex_static_catalog_models();
@@ -1983,6 +2082,7 @@ mod tests {
         assert_eq!(
             ids,
             vec![
+                "gpt-6.3-astra",
                 "gpt-6.2-sol",
                 "gpt-6.2-astra",
                 "gpt-6.1-sol",
