@@ -186,6 +186,35 @@ mod tests {
         assert_eq!((over.input, over.cache_read), (0, 100));
     }
 
+    /// OpenAI's input buckets are exclusive: ordinary input, cache reads and
+    /// cache writes add up to `input_tokens`. Writes leave ordinary input for
+    /// `cache_write` (no Anthropic TTL bucket); they are only recorded when
+    /// reported, and never exceed what the reported total leaves.
+    #[test]
+    fn cache_writes_leave_ordinary_input_bounded_by_the_reported_total() {
+        let with_writes = |input, output, cached, writes| UsageMeta {
+            cache_write_tokens: Some(writes),
+            ..reported(input, output, cached)
+        };
+        // The prompt-caching guide's second request: 15 000 = 12 000 + 3 000.
+        let u = usage_record(Some(&with_writes(15_000, 100, 12_000, 3_000)));
+        assert_eq!(
+            (u.input, u.cache_read, u.cache_write, u.output),
+            (0, 12_000, 3_000, 100)
+        );
+        assert_eq!((u.cache_write_5m, u.cache_write_1h), (None, None));
+        assert_eq!(u.hit_pct, 80.0);
+        let u = usage_record(Some(&with_writes(20_000, 1, 12_000, 3_000)));
+        assert_eq!((u.input, u.cache_read, u.cache_write), (5_000, 12_000, 3_000));
+        // Malformed (reads + writes above the total): reads first, writes get
+        // what is left, input none.
+        let u = usage_record(Some(&with_writes(1_000, 1, 900, 500)));
+        assert_eq!((u.input, u.cache_read, u.cache_write), (0, 900, 100));
+        // Absent: none invented.
+        let u = usage_record(Some(&reported(15_000, 100, 12_000)));
+        assert_eq!((u.input, u.cache_write), (3_000, 0));
+    }
+
     #[test]
     fn no_or_estimated_usage_records_zeros_and_no_cost() {
         let mut estimated = reported(1000, 20, 500);

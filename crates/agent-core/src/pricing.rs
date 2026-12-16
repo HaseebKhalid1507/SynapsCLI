@@ -1060,4 +1060,79 @@ mod tests {
         assert!((cost - (1.75 + 14.0 + 0.175)).abs() < 1e-9, "${cost}");
         assert_eq!(cache_read_multiplier(m), cache_read_multiplier(family));
     }
+
+    /// OpenAI's cache-write price (pricing page "Cache writes" column, read
+    /// 2026-12-16; prompt-caching guide): GPT-5.6 and later list it at 1.25x
+    /// the tier's input, for the default 30-minute lifetime. Earlier models
+    /// list none: a write is ordinary input. Anthropic's TTL buckets mean
+    /// nothing on these rows, so a write in either bills at OpenAI's price,
+    /// never at the 1h bucket's 2x.
+    #[test]
+    fn openai_cache_writes_bill_at_the_listed_write_price() {
+        let near = |got: f64, want: f64, what: &str| {
+            assert!((got - want).abs() < 1e-9, "{what}: ${got} != ${want}");
+        };
+        // 100K writes: $ = write price / 10.
+        for (m, write) in [
+            ("openai-codex/gpt-6.3-astra", 10.0),
+            ("openai-codex/gpt-6.2-astra", 10.0),
+            ("openai-codex/gpt-6-astra", 12.5),
+            ("openai-codex/gpt-6.2-sol", 2.5),
+            ("github-copilot/gpt-6.1-sol", 2.5),
+            ("openai-codex/gpt-6-sol", 2.5),
+            ("openai-codex/gpt-6.1-terra", 1.25),
+            ("openai-codex/gpt-6-luna", 0.125),
+            ("openai-codex/gpt-5.6-sol", 6.25),
+            ("openai-codex/gpt-5.6-terra", 2.5),
+            ("openai-codex/gpt-5.6-luna", 0.25),
+        ] {
+            near(calculate_cost(m, 0, 0, 0, 100_000), write / 10.0, m);
+        }
+        for (m, input) in [
+            ("openai-codex/gpt-5.5", 5.0),
+            ("github-copilot/gpt-5.4", 2.5),
+            ("openai-codex/gpt-5.4-mini", 0.75),
+            ("openai-codex/gpt-5.3-codex", 1.75),
+            ("openai-codex/gpt-5-mini", 0.25),
+        ] {
+            near(calculate_cost(m, 0, 0, 0, 100_000), input / 10.0, m);
+        }
+        // Writes count toward the prompt: 100K + 100K read + 72_001 written
+        // is 272_001, the long tier ($16 in, $0.80 read, $20 written).
+        near(
+            calculate_cost("openai-codex/gpt-6.3-astra", 100_000, 0, 100_000, 72_001),
+            1.6 + 0.08 + 0.072_001 * 20.0,
+            "long tier",
+        );
+        near(
+            calculate_cost_split("openai-codex/gpt-6.3-astra", 0, 0, 0, 0, 100_000),
+            1.0,
+            "a 1h bucket on an OpenAI row",
+        );
+        near(
+            calculate_cost_optional_split(
+                "openai-codex/gpt-5.5",
+                0,
+                0,
+                0,
+                100_000,
+                None,
+                Some(100_000),
+            ),
+            0.5,
+            "an optional split on an OpenAI row",
+        );
+        // Anthropic and the other providers' rows are unchanged.
+        near(
+            calculate_cost_split("claude-sonnet-5", 0, 0, 0, 100_000, 100_000),
+            0.1 * 2.0 * 1.25 + 0.1 * 2.0 * 2.0,
+            "anthropic",
+        );
+        // (100K prompt: the base tier; xAI's long tier starts at 200K.)
+        near(
+            calculate_cost_split("xai-auth/grok-4.7", 0, 0, 0, 50_000, 50_000),
+            0.05 * 2.0 * 1.25 + 0.05 * 2.0 * 2.0,
+            "xai",
+        );
+    }
 }

@@ -33,7 +33,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 /// chatgpt.com's request-id header and value shape (a UUID).
-const CODEX_REQUEST_ID: &str = "7f3c2a10-5b1e-4c3d-9e8f-0a1b2c3d4e5f";
+pub(super) const CODEX_REQUEST_ID: &str = "7f3c2a10-5b1e-4c3d-9e8f-0a1b2c3d4e5f";
 
 /// A Codex reply whose usage has a cached slice and reasoning tokens:
 /// `input_tokens` 1000 INCLUDES the 900 cached; `output_tokens` 17 INCLUDES
@@ -55,10 +55,10 @@ const CHAT_SSE_CACHED: &str = concat!(
 );
 
 /// One canned reply: status, extra headers, body.
-type Reply = (u16, &'static [(&'static str, &'static str)], &'static str);
+pub(super) type Reply = (u16, &'static [(&'static str, &'static str)], &'static str);
 
 /// Answers the `n`th POST to `path` with `replies[n]` (the last one repeats).
-async fn spawn_stub(path: &'static str, replies: Vec<Reply>) -> String {
+pub(super) async fn spawn_stub(path: &'static str, replies: Vec<Reply>) -> String {
     let hits = Arc::new(AtomicUsize::new(0));
     let app = Router::new().route(
         path,
@@ -98,15 +98,15 @@ async fn spawn_stub(path: &'static str, replies: Vec<Reply>) -> String {
 
 /// A session writer onto a temp `api-log.jsonl`, the trace sink the request
 /// trace goes to, and the session's trace context.
-struct Session {
+pub(super) struct Session {
     writer: TelemetryWriter,
     api_log: PathBuf,
-    sink: Arc<CollectingTraceSink>,
-    trace: TraceContext,
+    pub(super) sink: Arc<CollectingTraceSink>,
+    pub(super) trace: TraceContext,
     _tmp: tempfile::TempDir,
 }
 
-fn session() -> Session {
+pub(super) fn session() -> Session {
     let tmp = tempfile::TempDir::new().unwrap();
     let api_log = tmp.path().join("api-log.jsonl");
     let writer = TelemetryWriter::new(WriterOptions {
@@ -134,7 +134,7 @@ fn session() -> Session {
 impl Session {
     /// The per-request context the runtime routes an OpenAI-family request
     /// with when its telemetry is on.
-    fn request_trace(&self, model: &str) -> TraceContext {
+    pub(super) fn request_trace(&self, model: &str) -> TraceContext {
         self.trace
             .clone()
             .with_request_telemetry(Arc::new(OpenAiRequestTelemetry {
@@ -155,7 +155,7 @@ impl Session {
     }
 
     /// Flush the writer and return every api-log record written.
-    fn api_log_records(&self) -> Vec<Value> {
+    pub(super) fn api_log_records(&self) -> Vec<Value> {
         assert!(self.writer.shutdown(Duration::from_secs(5)).is_flushed());
         read_records(&self.api_log)
     }
@@ -169,7 +169,7 @@ fn read_records(path: &Path) -> Vec<Value> {
         .collect()
 }
 
-fn messages() -> Vec<crate::SharedMessage> {
+pub(super) fn messages() -> Vec<crate::SharedMessage> {
     vec![Arc::new(
         json!({"role": "user", "content": [{"type": "text", "text": "hi"}]}),
     )]
@@ -180,7 +180,7 @@ fn fake_codex_token() -> String {
     format!("h.{}.s", URL_SAFE_NO_PAD.encode(payload.to_string()))
 }
 
-struct TokenOnlyBroker;
+pub(super) struct TokenOnlyBroker;
 
 #[async_trait]
 impl CredentialBroker for TokenOnlyBroker {
