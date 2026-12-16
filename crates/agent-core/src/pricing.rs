@@ -931,7 +931,6 @@ mod tests {
     fn unlisted_or_misrouted_provider_ids_keep_the_fallback() {
         for m in [
             // Offered by Synaps but not on the provider's price page.
-            "openai-codex/gpt-5.3-codex-spark",
             "google-gemini/gemini-3.5-flash",
             "google-gemini/gemini-3-pro-preview",
             "xai-auth/grok-latest",
@@ -962,5 +961,68 @@ mod tests {
             assert!((cost - want).abs() < 1e-9, "{m}: ${cost}");
             assert_eq!(cache_read_multiplier(m), 0.1, "{m}");
         }
+    }
+
+    /// The Codex catalog's current models at the OpenAI page's Standard list
+    /// price: the short tier, and the long tier (> 272K input tokens) that
+    /// the whole request pays.
+    #[test]
+    fn current_openai_rows_at_list_price_with_their_long_tier() {
+        assert_rates(&[
+            ("openai-codex/gpt-6.3-astra", 8.0, 40.0, 0.4),
+            ("openai-codex/gpt-6.2-astra", 8.0, 40.0, 0.4),
+            ("openai-codex/gpt-6.2-sol", 2.0, 10.0, 0.1),
+            ("openai-codex/gpt-6.1-terra", 1.0, 5.0, 0.05),
+            ("openai-codex/gpt-6-sol", 2.0, 10.0, 0.2),
+            ("openai-codex/gpt-6-luna", 0.1, 0.5, 0.01),
+            ("openai-codex/gpt-5.6-sol", 5.0, 30.0, 0.5),
+        ]);
+        for (m, (i, o, c)) in [
+            ("openai-codex/gpt-6.3-astra", (16.0, 60.0, 0.8)),
+            ("openai-codex/gpt-6.2-astra", (16.0, 60.0, 0.8)),
+            ("openai-codex/gpt-6.2-sol", (4.0, 15.0, 0.2)),
+            ("openai-codex/gpt-6.1-terra", (2.0, 7.5, 0.1)),
+            ("openai-codex/gpt-6-sol", (4.0, 15.0, 0.4)),
+            ("openai-codex/gpt-6-luna", (0.2, 0.75, 0.02)),
+            ("openai-codex/gpt-5.6-sol", (10.0, 45.0, 1.0)),
+        ] {
+            // A 272,001-token prompt, half of it cached, and 1M output.
+            let (fresh, read) = (136_001, 136_000);
+            let want = fresh as f64 / 1e6 * i + read as f64 / 1e6 * c + o;
+            let cost = calculate_cost(m, fresh, 1_000_000, read, 0);
+            assert!((cost - want).abs() < 1e-9, "{m}: ${cost} != ${want}");
+            assert!(prompt_price_tier_differs(m, 272_000, 272_001), "{m}");
+        }
+    }
+
+    /// GPT-5.3-Codex-Spark has no API list price. It costs what its family's
+    /// listed row (gpt-5.3-codex) does, but that is an estimate, not a list
+    /// price: callers that must not guess still omit its cost.
+    #[test]
+    fn codex_spark_costs_like_its_family_row_but_is_not_listed() {
+        let (m, family) = (
+            "openai-codex/gpt-5.3-codex-spark",
+            "openai-codex/gpt-5.3-codex",
+        );
+        assert!(!has_list_price(m));
+        assert!(has_list_price(family));
+        for (i, o, r) in [
+            (1_000_000, 0, 0),
+            (0, 1_000_000, 0),
+            (0, 0, 1_000_000),
+            (123, 456, 789),
+        ] {
+            let (got, want) = (
+                calculate_cost(m, i, o, r, 0),
+                calculate_cost(family, i, o, r, 0),
+            );
+            assert!(
+                (got - want).abs() < 1e-12,
+                "{m} ({i}, {o}, {r}): ${got} != ${want}"
+            );
+        }
+        let cost = calculate_cost(m, 1_000_000, 1_000_000, 1_000_000, 0);
+        assert!((cost - (1.75 + 14.0 + 0.175)).abs() < 1e-9, "${cost}");
+        assert_eq!(cache_read_multiplier(m), cache_read_multiplier(family));
     }
 }

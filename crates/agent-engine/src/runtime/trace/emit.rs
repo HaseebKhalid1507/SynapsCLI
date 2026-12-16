@@ -169,6 +169,10 @@ pub struct TraceContext {
     /// (tool-loop continuation sharing the `ApiOptions`) is disabled.
     /// `None` (Basic/Full session contexts) never gates anything.
     one_shot_gate: Option<Arc<AtomicBool>>,
+    /// What an OpenAI-compatible request's telemetry records carry (see
+    /// `telemetry::openai`); `Some` only on the per-request context the
+    /// runtime routes such a request with, when its record may be written.
+    request_telemetry: Option<Arc<crate::runtime::telemetry::openai::OpenAiRequestTelemetry>>,
     /// Request-correlated execution events keyed by the request ID. The
     /// transport may emit before tool execution; the collecting/writer sinks
     /// receive an updated envelope snapshot when the stream records events.
@@ -278,6 +282,7 @@ impl TraceContext {
             cache_snapshots: Arc::new(super::diagnostics::CacheSnapshotStore::new()),
             content_capture: None,
             one_shot_gate: None,
+            request_telemetry: None,
             execution_events: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
         }
     }
@@ -300,6 +305,7 @@ impl TraceContext {
             cache_snapshots: Arc::clone(&self.cache_snapshots),
             content_capture: None,
             one_shot_gate: None,
+            request_telemetry: None,
             execution_events: Arc::clone(&self.execution_events),
         }
     }
@@ -308,6 +314,25 @@ impl TraceContext {
     pub fn with_content_capture(mut self, capture: Arc<super::controls::ContentCapture>) -> Self {
         self.content_capture = Some(capture);
         self
+    }
+
+    /// Attach what an OpenAI-compatible request's telemetry records carry
+    /// (`telemetry::openai`). Per request: the runtime attaches it to a clone
+    /// of the session context just before routing; forks never inherit it.
+    pub fn with_request_telemetry(
+        mut self,
+        telemetry: Arc<crate::runtime::telemetry::openai::OpenAiRequestTelemetry>,
+    ) -> Self {
+        self.request_telemetry = Some(telemetry);
+        self
+    }
+
+    /// See [`Self::with_request_telemetry`]; `None` when this request's
+    /// telemetry records must not be written.
+    pub fn request_telemetry(
+        &self,
+    ) -> Option<&Arc<crate::runtime::telemetry::openai::OpenAiRequestTelemetry>> {
+        self.request_telemetry.as_ref()
     }
 
     /// Arm the one-shot request gate: exactly one logical request
