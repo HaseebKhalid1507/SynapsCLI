@@ -428,7 +428,7 @@ pub(crate) async fn call_oai_stream_inner(
     if let Some(tracer) = &tracer {
         tr::capture_request_content(trace, tracer.request_id(), body_bytes.as_ref(), messages);
     }
-    let mut attempt = tr::StreamAttempt::new(tracer);
+    let mut attempt = tr::StreamAttempt::new(tracer).with_telemetry(trace);
 
     let mut stream_retry = 0u32;
     loop {
@@ -896,7 +896,7 @@ pub(crate) async fn call_codex_stream_with_router(
     // Whether this request holds a tracer (and, on a `/trace next` context,
     // the one-shot gate): only then may a web_search resend reopen it.
     let traced = tracer.is_some();
-    let mut attempt = tr::StreamAttempt::new(tracer);
+    let mut attempt = tr::StreamAttempt::new(tracer).with_telemetry(trace);
     let mut stream_retry = 0u32;
     // Account switches spent on this logical request. Bounded by
     // `MAX_CODEX_ACCOUNT_FAILOVERS`; independent of the transport retry
@@ -1014,7 +1014,8 @@ pub(crate) async fn call_codex_stream_with_router(
                             tr::renamed_tool_losses(&name_map),
                         )
                         .await,
-                    );
+                    )
+                    .with_telemetry(trace);
                     continue;
                 }
             },
@@ -3928,7 +3929,7 @@ async fn stream_broker_responses(
     if let Some(tracer) = &tracer {
         tr::capture_request_content(trace, tracer.request_id(), body_bytes.as_ref(), messages);
     }
-    let mut attempt = tr::StreamAttempt::new(tracer);
+    let mut attempt = tr::StreamAttempt::new(tracer).with_telemetry(trace);
     let mut stream_retry = 0u32;
 
     loop {

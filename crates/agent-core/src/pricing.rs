@@ -56,7 +56,9 @@
 //! ...), each with its own input, output and cached-input list price and, where
 //! the provider publishes one, a long-context tier. Subscription routes (Codex,
 //! Copilot, Gemini Code Assist) show the API list price of the same model ID.
-//! Any other model keeps the Sonnet fallback.
+//! A catalog model with no published price is billed at its nearest listed
+//! family row and marked as such ([`estimated_row`]; not a list price). Any
+//! other model keeps the Sonnet fallback.
 
 /// Haiku 5.5 bills a prompt of more than this many tokens at the higher tier
 /// (<https://platform.claude.com/docs/en/about-claude/pricing>, "Long context
@@ -102,15 +104,21 @@ const fn tiered(base: Rates, long_from: u64, long: Rates) -> ProviderRow {
 }
 
 // OpenAI, Standard tier: <https://developers.openai.com/api/docs/pricing>
-// (read 2026-11-23). "Long" is ">272K input tokens", so 272_001 and up.
-// gpt-5.6-sol is the page's current (promotional, to 2026-11-30) price;
-// gpt-5.3-codex and gpt-5-mini are listed as deprecated.
+// (read 2026-12-12). "Long" is ">272K input tokens", so 272_001 and up.
+// gpt-5.6-sol's promotional price ended 2026-11-30; gpt-5.3-codex and
+// gpt-5-mini are listed as deprecated.
 fn openai_row(id: &str) -> Option<ProviderRow> {
     const LONG: u64 = 272_001;
     Some(match id {
+        "gpt-6.3-astra" => tiered(rates(8.0, 40.0, 0.4), LONG, rates(16.0, 60.0, 0.8)),
+        "gpt-6.2-astra" => tiered(rates(8.0, 40.0, 0.4), LONG, rates(16.0, 60.0, 0.8)),
+        "gpt-6.2-sol" => tiered(rates(2.0, 10.0, 0.1), LONG, rates(4.0, 15.0, 0.2)),
         "gpt-6.1-sol" => tiered(rates(2.0, 10.0, 0.1), LONG, rates(4.0, 15.0, 0.2)),
+        "gpt-6.1-terra" => tiered(rates(1.0, 5.0, 0.05), LONG, rates(2.0, 7.5, 0.1)),
         "gpt-6-astra" => tiered(rates(10.0, 50.0, 1.0), LONG, rates(20.0, 75.0, 2.0)),
-        "gpt-5.6-sol" => tiered(rates(4.0, 20.0, 0.4), LONG, rates(8.0, 30.0, 0.8)),
+        "gpt-6-sol" => tiered(rates(2.0, 10.0, 0.2), LONG, rates(4.0, 15.0, 0.4)),
+        "gpt-6-luna" => tiered(rates(0.1, 0.5, 0.01), LONG, rates(0.2, 0.75, 0.02)),
+        "gpt-5.6-sol" => tiered(rates(5.0, 30.0, 0.5), LONG, rates(10.0, 45.0, 1.0)),
         "gpt-5.6-terra" => tiered(rates(2.0, 12.0, 0.2), LONG, rates(4.0, 18.0, 0.4)),
         "gpt-5.6-luna" => tiered(rates(0.2, 1.2, 0.02), LONG, rates(0.4, 1.8, 0.04)),
         "gpt-5.5" => tiered(rates(5.0, 30.0, 0.5), LONG, rates(10.0, 45.0, 1.0)),
@@ -200,6 +208,31 @@ fn provider_rates(model: &str, prompt_tokens: u64) -> Option<Rates> {
     Some(match row.long {
         Some((from, long)) if prompt_tokens >= from => long,
         _ => row.base,
+    })
+}
+
+/// Catalog models whose provider's price page lists no price, billed at the
+/// nearest listed family row so their cost is not the Sonnet fallback.
+/// **Estimates, not list prices:** [`has_list_price`] stays `false` for them,
+/// so a caller that must not guess still omits the cost.
+fn estimated_row(model: &str) -> Option<ProviderRow> {
+    match model {
+        // GPT-5.3-Codex-Spark is served by the Codex (ChatGPT) backend only;
+        // the OpenAI API price page (read 2026-12-16) lists no price for it.
+        // MAPPED to gpt-5.3-codex, its family's listed row.
+        "openai-codex/gpt-5.3-codex-spark" => openai_row("gpt-5.3-codex"),
+        _ => None,
+    }
+}
+
+/// [`provider_rates`], else an [`estimated_row`] at the same tier rule.
+fn priced_rates(model: &str, prompt_tokens: u64) -> Option<Rates> {
+    provider_rates(model, prompt_tokens).or_else(|| {
+        let row = estimated_row(model)?;
+        Some(match row.long {
+            Some((from, long)) if prompt_tokens >= from => long,
+            _ => row.base,
+        })
     })
 }
 
@@ -334,7 +367,9 @@ pub fn cache_read_multiplier(model: &str) -> f64 {
         }
         m if is_version(m, "opus-5-5") || is_version(m, "sonnet-5-5") => 0.05,
         m if anthropic_prices(m, 0).is_some() => 0.1,
-        m => provider_row(m).map_or(0.1, |r| r.base.cached / r.base.input),
+        m => provider_row(m)
+            .or_else(|| estimated_row(m))
+            .map_or(0.1, |r| r.base.cached / r.base.input),
     }
 }
 
@@ -391,7 +426,7 @@ pub fn calculate_cost_split(
         .saturating_add(cache_write_5m)
         .saturating_add(cache_write_1h);
     if anthropic_prices(model, prompt).is_none() {
-        if let Some(r) = provider_rates(model, prompt) {
+        if let Some(r) = priced_rates(model, prompt) {
             // Cached input at the row's own listed price for this tier.
             return (input_tokens as f64 / 1_000_000.0) * r.input
                 + (cache_read as f64 / 1_000_000.0) * r.cached

@@ -29,9 +29,11 @@ use super::types::{
     TranslationLoss, TransportKind, UsageMeta, UsageProvenance,
 };
 use crate::runtime::openai::translate::ToolNameMap;
+use crate::runtime::telemetry::openai::{AttemptOutcome, OpenAiRequestTelemetry};
 use agent_core::prompt::QualifiedModelId;
 use agent_core::TurnOutcome;
 use serde_json::Value;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Map an OpenAI-compatible HTTP failure status to a coarse retry class.
@@ -67,11 +69,20 @@ pub fn broker_error_status(message: &str) -> Option<u16> {
     digits.parse().ok().filter(|s| (100..=599).contains(s))
 }
 
+/// Response headers that carry the provider-assigned request ID on the
+/// OpenAI-compatible transports, in lookup order: `x-oai-request-id`
+/// (chatgpt.com, the Codex backend), `x-request-id` (api.openai.com and most
+/// OpenAI-compatible APIs), `request-id` (Anthropic-shaped gateways).
+const PROVIDER_REQUEST_ID_HEADERS: [&str; 3] = ["x-oai-request-id", "x-request-id", "request-id"];
+
 /// Validate a provider-assigned request ID from response headers into a
 /// bounded [`TraceId`]. Invalid or hostile values are omitted — never copied
-/// raw into a trace record.
+/// raw into a trace record. The same ID keys this attempt's telemetry record.
 pub fn provider_request_id_from_headers(headers: &reqwest::header::HeaderMap) -> Option<TraceId> {
-    crate::runtime::telemetry::request_id_from_headers(headers).and_then(|s| TraceId::new(s).ok())
+    PROVIDER_REQUEST_ID_HEADERS.iter().find_map(|name| {
+        let value = headers.get(*name)?.to_str().ok()?;
+        TraceId::new(value).ok()
+    })
 }
 
 /// Provider-reported usage for a trace record. `None` inputs stay absent —
@@ -263,11 +274,22 @@ fn openai_request_structure(
 }
 
 /// Per-attempt trace state for one OpenAI-compatible request: the optional
-/// tracer plus this attempt's monotonic clock. Every method is a no-op when
-/// tracing is disabled; nothing here can fail the request.
+/// tracer plus this attempt's monotonic clock, and the request's telemetry
+/// records (`telemetry::openai`) when it writes them. Every method is a no-op
+/// when tracing and telemetry are off; nothing here can fail the request.
 pub struct StreamAttempt {
     tracer: Option<RequestTracer>,
     clock: AttemptClock,
+    telemetry: Option<AttemptTelemetry>,
+}
+
+/// The telemetry side of a [`StreamAttempt`]: where records go, the trace
+/// correlation ids they carry, and the 1-based send number in flight.
+struct AttemptTelemetry {
+    request: Arc<OpenAiRequestTelemetry>,
+    session: TraceId,
+    ids: Option<(TraceId, TraceId, TraceId)>,
+    attempt: u32,
 }
 
 impl StreamAttempt {
@@ -276,7 +298,55 @@ impl StreamAttempt {
         Self {
             tracer,
             clock: AttemptClock::start(),
+            telemetry: None,
         }
+    }
+
+    /// Also write this request's telemetry records when `trace` carries a
+    /// request-telemetry handle (`TraceContext::with_request_telemetry`),
+    /// independently of whether the request is traced.
+    pub fn with_telemetry(mut self, trace: &TraceContext) -> Self {
+        self.telemetry = trace.request_telemetry().map(|request| AttemptTelemetry {
+            request: Arc::clone(request),
+            session: trace.session_id().clone(),
+            ids: self.tracer.as_ref().map(|t| {
+                let (session, turn, request) = t.correlation_ids();
+                (session.clone(), turn.clone(), request.clone())
+            }),
+            attempt: 1,
+        });
+        self
+    }
+
+    /// Write this attempt's telemetry record when it reached the model's
+    /// stream: `completed`, or a model event or usage arrived before it was
+    /// canceled or failed. Like the Anthropic transport, an attempt that
+    /// ended on an HTTP error status or before any response gets none.
+    fn write_telemetry(
+        &self,
+        completed: bool,
+        provider_request_id: Option<&TraceId>,
+        stop_reason: Option<StopReason>,
+        usage: Option<&UsageMeta>,
+    ) {
+        let Some(t) = &self.telemetry else {
+            return;
+        };
+        let ttft_ms = self.clock.first_model_event_ms();
+        if !completed && ttft_ms.is_none() && usage.is_none() {
+            return;
+        }
+        let mut record = t.request.record(AttemptOutcome {
+            attempt: t.attempt,
+            provider_request_id,
+            stop_reason,
+            usage,
+            ttft_ms,
+            total_ms: self.clock.stream_end_or_now_ms(),
+        });
+        record.set_correlation(&t.session, t.ids.as_ref().map(|(s, tu, r)| (s, tu, r)));
+        // Non-blocking, bounded: can never delay or fail the request.
+        t.request.writer.enqueue_telemetry(record);
     }
 
     /// Restart the per-attempt clock (retry loops call this right before
@@ -313,6 +383,10 @@ impl StreamAttempt {
         provider_request_id: Option<TraceId>,
         code: &str,
     ) {
+        self.write_telemetry(false, provider_request_id.as_ref(), None, None);
+        if let Some(t) = self.telemetry.as_mut() {
+            t.attempt += 1;
+        }
         if let Some(t) = self.tracer.as_mut() {
             t.attempt_failed(
                 self.clock,
@@ -335,6 +409,13 @@ impl StreamAttempt {
         usage: Option<UsageMeta>,
     ) {
         self.clock.mark_stream_end();
+        self.write_telemetry(
+            true,
+            provider_request_id.as_ref(),
+            stop_reason,
+            usage.as_ref(),
+        );
+        self.telemetry = None;
         if let Some(t) = self.tracer.take() {
             t.finish(
                 self.clock,
@@ -350,6 +431,8 @@ impl StreamAttempt {
     /// Final record: request canceled mid-attempt.
     pub fn finish_canceled(&mut self, http_status: Option<u16>, usage: Option<UsageMeta>) {
         self.clock.mark_stream_end();
+        self.write_telemetry(false, None, None, usage.as_ref());
+        self.telemetry = None;
         if let Some(t) = self.tracer.take() {
             t.finish(
                 self.clock,
@@ -371,6 +454,8 @@ impl StreamAttempt {
         provider_request_id: Option<TraceId>,
     ) {
         self.clock.mark_stream_end();
+        self.write_telemetry(false, provider_request_id.as_ref(), None, None);
+        self.telemetry = None;
         if let Some(t) = self.tracer.take() {
             let terminal = t.failed_terminal(code);
             t.finish(
@@ -407,5 +492,60 @@ mod attachment_capture_tests {
         );
         assert_eq!(trace.degraded_records(), 1);
         assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod provider_request_id_tests {
+    use super::provider_request_id_from_headers;
+    use reqwest::header::{HeaderMap, HeaderValue};
+
+    fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for &(name, value) in pairs {
+            map.insert(name, HeaderValue::from_static(value));
+        }
+        map
+    }
+
+    fn id(pairs: &[(&'static str, &'static str)]) -> Option<String> {
+        provider_request_id_from_headers(&headers(pairs)).map(|id| id.as_str().to_string())
+    }
+
+    #[test]
+    fn reads_chatgpt_openai_and_anthropic_shaped_request_ids() {
+        let uuid = "7f3c2a10-5b1e-4c3d-9e8f-0a1b2c3d4e5f";
+        assert_eq!(id(&[("x-oai-request-id", uuid)]).as_deref(), Some(uuid));
+        assert_eq!(
+            id(&[("x-request-id", "req_81fc6971e264431a")]).as_deref(),
+            Some("req_81fc6971e264431a")
+        );
+        assert_eq!(
+            id(&[("request-id", "req_011C")]).as_deref(),
+            Some("req_011C")
+        );
+        assert_eq!(id(&[]), None);
+    }
+
+    #[test]
+    fn the_first_valid_id_wins_and_hostile_values_are_dropped() {
+        assert_eq!(
+            id(&[
+                ("request-id", "c"),
+                ("x-request-id", "b"),
+                ("x-oai-request-id", "a")
+            ])
+            .as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            id(&[
+                ("x-oai-request-id", "bad id; rm -rf"),
+                ("x-request-id", "b")
+            ])
+            .as_deref(),
+            Some("b")
+        );
+        assert_eq!(id(&[("x-oai-request-id", "bad id")]), None);
     }
 }
