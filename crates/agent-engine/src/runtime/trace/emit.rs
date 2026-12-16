@@ -707,13 +707,37 @@ impl RequestTracer {
         provider_request_id: Option<TraceId>,
         code: &str,
     ) {
+        self.attempt_failed_with_usage(
+            clock,
+            class,
+            delay,
+            http_status,
+            provider_request_id,
+            code,
+            None,
+        );
+    }
+
+    /// [`Self::attempt_failed`] for an attempt the provider reported usage
+    /// for before it failed: a retried attempt was still billed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attempt_failed_with_usage(
+        &mut self,
+        clock: AttemptClock,
+        class: RetryClass,
+        delay: Duration,
+        http_status: Option<u16>,
+        provider_request_id: Option<TraceId>,
+        code: &str,
+        usage: Option<UsageMeta>,
+    ) {
         let outcome = TransportOutcome {
             timings: clock.stages(),
             retries: self.retries.clone(),
             provider_request_id,
             http_status,
             stop_reason: None,
-            usage: None,
+            usage,
             terminal: TurnOutcome::ProviderFailed {
                 code: code.to_string(),
                 correlation_id: self.request_id.as_str().to_string(),

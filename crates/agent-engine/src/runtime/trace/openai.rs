@@ -277,10 +277,38 @@ fn openai_request_structure(
 /// tracer plus this attempt's monotonic clock, and the request's telemetry
 /// records (`telemetry::openai`) when it writes them. Every method is a no-op
 /// when tracing and telemetry are off; nothing here can fail the request.
+///
+/// **One attempt is one send**, finalized exactly once ([`Phase`]):
+/// - an attempt that entered its response stream ([`Self::enter_stream`])
+///   gets exactly one telemetry record, however it ends: completed, failed,
+///   retried, cut short or canceled, before its first event included. One
+///   that never did (an HTTP error status, no response) gets none, like the
+///   Anthropic transport;
+/// - every finalizer carries the usage the provider reported, so a failed
+///   or retried attempt records what it was billed for;
+/// - a retried failure finalizes attempt N; N+1 is only active once it is
+///   sent ([`Self::restart_clock`]). A cancel in between finalizes nothing:
+///   no send was canceled (the Anthropic transport's rule).
 pub struct StreamAttempt {
     tracer: Option<RequestTracer>,
     clock: AttemptClock,
+    phase: Phase,
     telemetry: Option<AttemptTelemetry>,
+}
+
+/// Where the active attempt is in its life.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Sent, or about to be: no successful response stream yet.
+    Sent,
+    /// A successful response was accepted and its stream entered: this
+    /// attempt owes its telemetry record, however it ends.
+    Streaming,
+    /// Finalized as a failure that will be retried. The next attempt is not
+    /// active until it is sent; nothing more is written for this clock.
+    AwaitingRetry,
+    /// Final records written; every finalizer is a no-op.
+    Finished,
 }
 
 /// The telemetry side of a [`StreamAttempt`]: where records go, the trace
@@ -298,6 +326,7 @@ impl StreamAttempt {
         Self {
             tracer,
             clock: AttemptClock::start(),
+            phase: Phase::Sent,
             telemetry: None,
         }
     }
@@ -318,10 +347,24 @@ impl StreamAttempt {
         self
     }
 
-    /// Write this attempt's telemetry record when it reached the model's
-    /// stream: `completed`, or a model event or usage arrived before it was
-    /// canceled or failed. Like the Anthropic transport, an attempt that
-    /// ended on an HTTP error status or before any response gets none.
+    /// This attempt's response was accepted (a success status, or the
+    /// broker's stream opened) and its stream is being entered: it now owes
+    /// a telemetry record, however it ends. Marks the headers too.
+    pub fn enter_stream(&mut self) {
+        self.clock.mark_headers();
+        if self.phase == Phase::Sent {
+            self.phase = Phase::Streaming;
+        }
+    }
+
+    /// Whether this attempt's records are already written: retried (and the
+    /// next not yet sent) or finished.
+    fn settled(&self) -> bool {
+        matches!(self.phase, Phase::AwaitingRetry | Phase::Finished)
+    }
+
+    /// Write this attempt's telemetry record if it is owed: it entered its
+    /// response stream, or `completed`. Callers settle the phase after.
     fn write_telemetry(
         &self,
         completed: bool,
@@ -332,8 +375,7 @@ impl StreamAttempt {
         let Some(t) = &self.telemetry else {
             return;
         };
-        let ttft_ms = self.clock.first_model_event_ms();
-        if !completed && ttft_ms.is_none() && usage.is_none() {
+        if !completed && self.phase != Phase::Streaming {
             return;
         }
         let mut record = t.request.record(AttemptOutcome {
@@ -341,7 +383,7 @@ impl StreamAttempt {
             provider_request_id,
             stop_reason,
             usage,
-            ttft_ms,
+            ttft_ms: self.clock.first_model_event_ms(),
             total_ms: self.clock.stream_end_or_now_ms(),
         });
         record.set_correlation(&t.session, t.ids.as_ref().map(|(s, tu, r)| (s, tu, r)));
@@ -349,9 +391,17 @@ impl StreamAttempt {
         t.request.writer.enqueue_telemetry(record);
     }
 
-    /// Restart the per-attempt clock (retry loops call this right before
-    /// each re-send — retry clocks reset per attempt).
+    /// The next attempt is being sent now: retry loops call this right
+    /// before each re-send. After a retried failure it becomes the active
+    /// attempt, numbered one more; the clock restarts either way (retry
+    /// clocks reset per attempt). A finished request stays finished.
     pub fn restart_clock(&mut self) {
+        if self.phase == Phase::AwaitingRetry {
+            if let Some(t) = self.telemetry.as_mut() {
+                t.attempt += 1;
+            }
+            self.phase = Phase::Sent;
+        }
         self.clock = AttemptClock::start();
     }
 
@@ -374,7 +424,10 @@ impl StreamAttempt {
     }
 
     /// Record a failed attempt that WILL be retried (one record per actual
-    /// send). `code` must be a static literal or `http_<status>`.
+    /// send), with the usage the provider reported for it, if any. `code`
+    /// must be a static literal or `http_<status>`. The next attempt starts
+    /// at [`Self::restart_clock`], when it is sent.
+    #[allow(clippy::too_many_arguments)]
     pub fn attempt_failed(
         &mut self,
         class: RetryClass,
@@ -382,25 +435,28 @@ impl StreamAttempt {
         http_status: Option<u16>,
         provider_request_id: Option<TraceId>,
         code: &str,
+        usage: Option<UsageMeta>,
     ) {
-        self.write_telemetry(false, provider_request_id.as_ref(), None, None);
-        if let Some(t) = self.telemetry.as_mut() {
-            t.attempt += 1;
+        if self.settled() {
+            return;
         }
+        self.write_telemetry(false, provider_request_id.as_ref(), None, usage.as_ref());
         if let Some(t) = self.tracer.as_mut() {
-            t.attempt_failed(
+            t.attempt_failed_with_usage(
                 self.clock,
                 class,
                 delay,
                 http_status,
                 provider_request_id,
                 code,
+                usage,
             );
         }
+        self.phase = Phase::AwaitingRetry;
     }
 
-    /// Final record: request completed. Subsequent finish calls are no-ops
-    /// (the tracer is taken), so error paths can never double-emit.
+    /// Final record: request completed. Every finalizer is a no-op once the
+    /// attempt is settled, so error paths can never double-emit.
     pub fn finish_success(
         &mut self,
         http_status: Option<u16>,
@@ -408,6 +464,9 @@ impl StreamAttempt {
         stop_reason: Option<StopReason>,
         usage: Option<UsageMeta>,
     ) {
+        if self.settled() {
+            return;
+        }
         self.clock.mark_stream_end();
         self.write_telemetry(
             true,
@@ -415,7 +474,7 @@ impl StreamAttempt {
             stop_reason,
             usage.as_ref(),
         );
-        self.telemetry = None;
+        self.phase = Phase::Finished;
         if let Some(t) = self.tracer.take() {
             t.finish(
                 self.clock,
@@ -428,16 +487,28 @@ impl StreamAttempt {
         }
     }
 
-    /// Final record: request canceled mid-attempt.
-    pub fn finish_canceled(&mut self, http_status: Option<u16>, usage: Option<UsageMeta>) {
+    /// Final record: request canceled mid-attempt, with the provider request
+    /// id and usage observed before the cancel. Canceled during retry
+    /// backoff, no attempt is in flight (the retried one is already
+    /// recorded, the next was never sent): nothing more is written.
+    pub fn finish_canceled(
+        &mut self,
+        http_status: Option<u16>,
+        provider_request_id: Option<TraceId>,
+        usage: Option<UsageMeta>,
+    ) {
+        if self.settled() {
+            self.phase = Phase::Finished;
+            return;
+        }
         self.clock.mark_stream_end();
-        self.write_telemetry(false, None, None, usage.as_ref());
-        self.telemetry = None;
+        self.write_telemetry(false, provider_request_id.as_ref(), None, usage.as_ref());
+        self.phase = Phase::Finished;
         if let Some(t) = self.tracer.take() {
             t.finish(
                 self.clock,
                 http_status,
-                None,
+                provider_request_id,
                 None,
                 usage,
                 TurnOutcome::Canceled,
@@ -445,17 +516,22 @@ impl StreamAttempt {
         }
     }
 
-    /// Final record: terminal provider/transport failure. `code` must be a
-    /// static literal or `http_<status>` — never raw provider text.
+    /// Final record: terminal provider/transport failure, with the usage the
+    /// provider reported for it, if any. `code` must be a static literal or
+    /// `http_<status>` — never raw provider text.
     pub fn finish_failed(
         &mut self,
         code: &str,
         http_status: Option<u16>,
         provider_request_id: Option<TraceId>,
+        usage: Option<UsageMeta>,
     ) {
+        if self.settled() {
+            return;
+        }
         self.clock.mark_stream_end();
-        self.write_telemetry(false, provider_request_id.as_ref(), None, None);
-        self.telemetry = None;
+        self.write_telemetry(false, provider_request_id.as_ref(), None, usage.as_ref());
+        self.phase = Phase::Finished;
         if let Some(t) = self.tracer.take() {
             let terminal = t.failed_terminal(code);
             t.finish(
@@ -463,9 +539,22 @@ impl StreamAttempt {
                 http_status,
                 provider_request_id,
                 None,
-                None,
+                usage,
                 terminal,
             );
+        }
+    }
+}
+
+impl Drop for StreamAttempt {
+    /// A safety net, not a code path: an attempt that entered its response
+    /// stream owes its telemetry record even when an early return skipped
+    /// every finalizer. (Its trace record is left to the transport, as on
+    /// every route.)
+    fn drop(&mut self) {
+        if self.phase == Phase::Streaming {
+            self.clock.mark_stream_end();
+            self.write_telemetry(false, None, None, None);
         }
     }
 }

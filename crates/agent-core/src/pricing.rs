@@ -59,6 +59,10 @@
 //! A catalog model with no published price is billed at its nearest listed
 //! family row and marked as such ([`estimated_row`]; not a list price). Any
 //! other model keeps the Sonnet fallback.
+//!
+//! **OpenAI cache writes** bill at OpenAI's own write price
+//! ([`openai_write_multiplier`]), never at Anthropic's TTL multipliers: the
+//! 5m/1h buckets mean nothing on an OpenAI row.
 
 /// Haiku 5.5 bills a prompt of more than this many tokens at the higher tier
 /// (<https://platform.claude.com/docs/en/about-claude/pricing>, "Long context
@@ -225,6 +229,30 @@ fn estimated_row(model: &str) -> Option<ProviderRow> {
     }
 }
 
+/// OpenAI's prompt-cache write price, as a multiple of the request tier's
+/// input price, for a model priced from an OpenAI row ([`openai_row`], or
+/// its [`estimated_row`]); `None` for any other model.
+///
+/// The pricing page (read 2026-12-16) lists "Cache writes" at 1.25x input
+/// for GPT-5.6 and later, in both tiers (the long tier's 1.25x its long
+/// input); it lists none for earlier models, where the prompt-caching guide
+/// bills a write as ordinary input (1x). That is the default 30-minute
+/// lifetime. A 12-hour write (2.5x) is opt-in per request
+/// (`prompt_cache_options.ttl`), which Synaps never sets, so none is priced.
+fn openai_write_multiplier(model: &str) -> Option<f64> {
+    let (prefix, id) = model.split_once('/')?;
+    let openai = matches!(prefix, "openai-codex" | "github-copilot")
+        && (openai_row(id).is_some() || estimated_row(model).is_some());
+    if !openai {
+        return None;
+    }
+    // `gpt-<major>[.<minor>]-...`: GPT-5.6 and later list a write price.
+    let version = id.strip_prefix("gpt-")?.split('-').next()?;
+    let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
+    let listed = (major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?) >= (5, 6);
+    Some(if listed { 1.25 } else { 1.0 })
+}
+
 /// [`provider_rates`], else an [`estimated_row`] at the same tier rule.
 fn priced_rates(model: &str, prompt_tokens: u64) -> Option<Rates> {
     provider_rates(model, prompt_tokens).or_else(|| {
@@ -385,7 +413,8 @@ pub fn cache_read_multiplier(model: &str) -> f64 {
 /// * `input_tokens`    – Uncached input tokens billed at full input rate.
 /// * `output_tokens`   – Output / generated tokens (includes adaptive thinking).
 /// * `cache_read`      – Tokens served from the prompt cache (0.10× input rate).
-/// * `cache_creation`  – Tokens written to the prompt cache (1.25× input rate).
+/// * `cache_creation`  – Tokens written to the prompt cache (1.25× input rate;
+///   an OpenAI row's own write price, see [`openai_write_multiplier`]).
 ///
 /// # Returns
 /// Cost in USD for this turn.
@@ -427,11 +456,23 @@ pub fn calculate_cost_split(
         .saturating_add(cache_write_1h);
     if anthropic_prices(model, prompt).is_none() {
         if let Some(r) = priced_rates(model, prompt) {
+            let writes = match openai_write_multiplier(model) {
+                // One OpenAI write price, whichever bucket a write arrived
+                // in: Anthropic's 5m/1h lifetimes do not exist on its rows.
+                Some(multiplier) => {
+                    (cache_write_5m.saturating_add(cache_write_1h) as f64 / 1_000_000.0)
+                        * r.input
+                        * multiplier
+                }
+                None => {
+                    (cache_write_5m as f64 / 1_000_000.0) * r.input * 1.25
+                        + (cache_write_1h as f64 / 1_000_000.0) * r.input * 2.0
+                }
+            };
             // Cached input at the row's own listed price for this tier.
             return (input_tokens as f64 / 1_000_000.0) * r.input
                 + (cache_read as f64 / 1_000_000.0) * r.cached
-                + (cache_write_5m as f64 / 1_000_000.0) * r.input * 1.25
-                + (cache_write_1h as f64 / 1_000_000.0) * r.input * 2.0
+                + writes
                 + (output_tokens as f64 / 1_000_000.0) * r.output;
         }
     }

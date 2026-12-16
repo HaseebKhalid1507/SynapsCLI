@@ -8,18 +8,29 @@
 //! which writes the record through the same writer, behind the same level gate.
 //!
 //! **Which attempts.** Like the Anthropic transport: one record per attempt
-//! that reached the model's stream (it completed, or a model event or usage
-//! arrived before it was canceled or failed). An attempt that ended on an HTTP
-//! error status, or before any response, gets none.
+//! that entered its response stream, however it ended (completed, failed,
+//! retried, cut short, canceled; before its first event too). An attempt
+//! that ended on an HTTP error status, or before any response, gets none.
+//! A failed or retried attempt keeps the usage the provider reported for it.
 //!
 //! **Usage means what it means on an Anthropic record.** OpenAI's
-//! `input_tokens` / `prompt_tokens` *include* the cached slice; the record's
-//! `input` is uncached input only. So `input = input_tokens − cached`,
-//! `cache_read = cached`, `cache_write = 0` (these transports read no cache
-//! write count), and `output` is the provider's output count as reported,
-//! reasoning tokens included: OpenAI counts and bills them as output. It is
-//! the split the runtime's own `SessionEvent::Usage` makes for these
-//! transports; the request trace keeps the provider's raw totals.
+//! `input_tokens` / `prompt_tokens` *include* the cached slice and, on the
+//! Responses API for GPT-5.6 and later, the slice written to the cache
+//! (`input_tokens_details.cache_write_tokens`). The three are exclusive
+//! buckets, so `cache_read = cached`, `cache_write = written` (0 when not
+//! reported: never invented), `input = input_tokens − cached − written`,
+//! each bounded by what the reported total leaves. `cache_write` carries no
+//! Anthropic TTL split (`cache_write_5m` / `_1h` stay absent): it is OpenAI's
+//! default 30-minute write, the only lifetime Synaps requests, which
+//! `agent_core::pricing` bills at the model's own write price. `output` is
+//! the provider's count as reported, reasoning tokens included: OpenAI counts
+//! and bills them as output. The runtime's own `SessionEvent::Usage` makes
+//! the same split; the request trace keeps the provider's raw totals.
+//!
+//! **No guessed cost.** `cost_usd` is only recorded for a model
+//! `agent_core::pricing::has_list_price` prices; any other (a local model,
+//! an unlisted route) records its usage and no cost, never the Sonnet
+//! fallback.
 //!
 //! **Fields this transport does not observe stay absent**: `msg_id`,
 //! `effort` (each route derives its wire effort differently), `ratelimit`,
@@ -99,7 +110,9 @@ impl OpenAiRequestTelemetry {
             ttft_ms: outcome.ttft_ms,
             total_ms: outcome.total_ms,
             stop_reason: outcome.stop_reason.map(|r| stop_reason_name(r).to_string()),
-            cost_usd: usage.cost_usd(&self.model),
+            cost_usd: usage
+                .cost_usd(&self.model)
+                .filter(|_| agent_core::pricing::has_list_price(&self.model)),
             usage,
             context: self.context.clone(),
             keepwarm: self.keepwarm,
@@ -116,21 +129,27 @@ impl OpenAiRequestTelemetry {
 }
 
 /// Provider-reported OpenAI usage in the record's meaning (module docs):
-/// uncached input, cache reads, no cache writes, output as reported. Usage
-/// that was not provider-reported, or none at all, records zeros, and
-/// [`UsageRecord::cost_usd`] then reports no cost.
+/// ordinary input, cache reads and cache writes as exclusive buckets of the
+/// reported input, output as reported. Usage that was not provider-reported,
+/// or none at all, records zeros, and [`UsageRecord::cost_usd`] then reports
+/// no cost.
 pub(crate) fn usage_record(usage: Option<&UsageMeta>) -> UsageRecord {
     let Some(u) = usage.filter(|u| u.provenance == UsageProvenance::ProviderReported) else {
         return UsageRecord::default();
     };
     let reported_input = u.input_tokens.unwrap_or(0);
-    // A cached count above the input it is part of is malformed: clamp it.
+    // Counts above the input they are part of are malformed: reads are
+    // bounded by the total, writes by what the reads leave.
     let cached = u.cache_read_tokens.unwrap_or(0).min(reported_input);
+    let written = u
+        .cache_write_tokens
+        .unwrap_or(0)
+        .min(reported_input - cached);
     let mut record = UsageRecord {
-        input: reported_input - cached,
+        input: reported_input - cached - written,
         output: u.output_tokens.unwrap_or(0),
         cache_read: cached,
-        cache_write: 0,
+        cache_write: written,
         ..Default::default()
     };
     record.compute_hit_pct();
@@ -205,7 +224,10 @@ mod tests {
         assert_eq!((u.cache_write_5m, u.cache_write_1h), (None, None));
         assert_eq!(u.hit_pct, 80.0);
         let u = usage_record(Some(&with_writes(20_000, 1, 12_000, 3_000)));
-        assert_eq!((u.input, u.cache_read, u.cache_write), (5_000, 12_000, 3_000));
+        assert_eq!(
+            (u.input, u.cache_read, u.cache_write),
+            (5_000, 12_000, 3_000)
+        );
         // Malformed (reads + writes above the total): reads first, writes get
         // what is left, input none.
         let u = usage_record(Some(&with_writes(1_000, 1, 900, 500)));

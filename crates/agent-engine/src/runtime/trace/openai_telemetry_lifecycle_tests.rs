@@ -724,3 +724,131 @@ async fn an_unpriced_route_records_usage_but_no_cost() {
     assert_eq!(usage_of(&records[0]), (8, 2, 0, 3));
     assert!(records[0].get("cost_usd").is_none(), "{}", records[0]);
 }
+
+// ── The attempt state machine (`StreamAttempt`) ─────────────────────────────
+
+/// A traced, telemetry-writing attempt on a fresh session.
+async fn traced_attempt(
+    s: &super::openai_telemetry_tests::Session,
+) -> (super::openai::StreamAttempt, TraceContext) {
+    let trace = s.request_trace(CODEX_MODEL);
+    let tracer = super::openai::begin_openai_tracer(
+        &trace,
+        "openai-codex",
+        "gpt-5.6-sol",
+        super::TransportKind::OpenAiResponses,
+        "https://chatgpt.com/backend-api/codex/responses",
+        Some(b"{}".as_slice()),
+        &messages(),
+        Some("system"),
+        &[],
+        Vec::new(),
+    )
+    .await;
+    assert!(tracer.is_some(), "the fixture traces");
+    let attempt = super::openai::StreamAttempt::new(tracer).with_telemetry(&trace);
+    (attempt, trace)
+}
+
+fn attempts(records: &[Value]) -> Vec<u64> {
+    records
+        .iter()
+        .map(|r| r["attempt"].as_u64().unwrap())
+        .collect()
+}
+
+/// Finalizing attempt N settles it: a second finalizer of the same clock is
+/// a no-op, and N+1 exists only once `restart_clock` says it is being sent.
+#[tokio::test]
+async fn a_retried_attempt_is_finalized_once_and_the_next_only_when_sent() {
+    let s = session();
+    let (mut attempt, _trace) = traced_attempt(&s).await;
+    attempt.enter_stream();
+    attempt.mark_first_model_event();
+    let retry = |attempt: &mut super::openai::StreamAttempt| {
+        attempt.attempt_failed(
+            super::RetryClass::Network,
+            Duration::ZERO,
+            Some(200),
+            None,
+            "stream_error",
+            None,
+        )
+    };
+    retry(&mut attempt);
+    // Still attempt 1's clock: every finalizer is now a no-op.
+    retry(&mut attempt);
+    attempt.finish_failed("stream_error", Some(200), None, None);
+    attempt.finish_success(Some(200), None, None, None);
+    // Sent: attempt 2, which completes.
+    attempt.restart_clock();
+    attempt.enter_stream();
+    attempt.finish_success(Some(200), None, None, None);
+    attempt.finish_canceled(Some(200), None, None);
+
+    assert_eq!(attempts(&s.api_log_records()), vec![1, 2]);
+    let traces = s.sink.records();
+    assert_eq!(
+        traces.iter().map(|t| t.attempt).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert_eq!(traces[1].outcome.terminal, TurnOutcome::Completed);
+}
+
+/// Canceled during retry backoff: nothing in flight, nothing more written,
+/// and the request stays finished.
+#[tokio::test]
+async fn a_cancel_during_backoff_finishes_the_request_without_a_record() {
+    let s = session();
+    let (mut attempt, _trace) = traced_attempt(&s).await;
+    attempt.enter_stream();
+    attempt.attempt_failed(
+        super::RetryClass::Network,
+        Duration::ZERO,
+        Some(200),
+        None,
+        "stream_error",
+        None,
+    );
+    attempt.finish_canceled(None, None, None);
+    attempt.restart_clock();
+    attempt.enter_stream();
+    attempt.finish_success(Some(200), None, None, None);
+    drop(attempt);
+
+    assert_eq!(attempts(&s.api_log_records()), vec![1]);
+    assert_eq!(s.sink.records().len(), 1);
+}
+
+/// Only an attempt that entered its response stream owes a telemetry
+/// record; one that did is recorded even if no finalizer ever runs.
+#[tokio::test]
+async fn an_entered_stream_owes_exactly_one_record_even_when_dropped() {
+    // Never entered (an HTTP error status): traced, not recorded.
+    let s = session();
+    let (mut attempt, _trace) = traced_attempt(&s).await;
+    attempt.mark_headers();
+    attempt.finish_failed("http_503", Some(503), None, None);
+    assert!(s.api_log_records().is_empty());
+    assert_eq!(s.sink.records().len(), 1);
+
+    // Entered, then dropped by an early return: recorded once.
+    let s = session();
+    let (mut attempt, _trace) = traced_attempt(&s).await;
+    attempt.enter_stream();
+    drop(attempt);
+    let records = s.api_log_records();
+    assert_eq!(attempts(&records), vec![1]);
+    assert!(
+        records[0].get("cost_usd").is_none(),
+        "usage unknown, not free"
+    );
+
+    // Entered and finalized: the drop adds nothing.
+    let s = session();
+    let (mut attempt, _trace) = traced_attempt(&s).await;
+    attempt.enter_stream();
+    attempt.finish_canceled(Some(200), None, None);
+    drop(attempt);
+    assert_eq!(attempts(&s.api_log_records()), vec![1]);
+}
