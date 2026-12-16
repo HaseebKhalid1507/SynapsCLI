@@ -113,7 +113,7 @@ pub(super) async fn cloud_invoke_stream(
         Err(e) => {
             // Static code only — the broker/provider error text is
             // user-facing output, never trace content.
-            attempt.finish_failed("cloud_invoke_error", None, None);
+            attempt.finish_failed("cloud_invoke_error", None, None, None);
             return Err(RuntimeError::Config(e.to_string()));
         }
     };
@@ -122,7 +122,7 @@ pub(super) async fn cloud_invoke_stream(
     loop {
         let event = tokio::select! {
             _ = cancel.cancelled() => {
-                attempt.finish_canceled(None, trace_usage);
+                attempt.finish_canceled(None, None, trace_usage);
                 return Err(RuntimeError::Config("cloud invocation cancelled".into()));
             }
             event = stream.next() => event,
@@ -131,7 +131,7 @@ pub(super) async fn cloud_invoke_stream(
         let event = match event {
             Ok(event) => event,
             Err(e) => {
-                attempt.finish_failed("cloud_stream_error", None, None);
+                attempt.finish_failed("cloud_stream_error", None, None, trace_usage);
                 return Err(RuntimeError::Config(e.to_string()));
             }
         };

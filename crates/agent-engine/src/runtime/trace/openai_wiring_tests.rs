@@ -1151,6 +1151,7 @@ fn stream_attempt_without_tracer_is_inert() {
         Some(500),
         None,
         "http_500",
+        None,
     );
     attempt.finish_success(None, None, None, None);
 }

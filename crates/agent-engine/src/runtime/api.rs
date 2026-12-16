@@ -1397,6 +1397,33 @@ impl ApiMethods {
         if cancel.is_cancelled() {
             return Err(RuntimeError::Canceled);
         }
+        // OpenAI-compatible routes write their telemetry records where every
+        // attempt finishes (`trace::openai::StreamAttempt`); hand them what
+        // this request's record carries, behind the Anthropic record's gate.
+        let openai_trace =
+            telemetry::openai::writer_for(telemetry_level, options.telemetry.as_ref(), model).map(
+                |writer| {
+                    options.trace.clone().with_request_telemetry(Arc::new(
+                        telemetry::openai::OpenAiRequestTelemetry {
+                            writer,
+                            model: model.to_string(),
+                            thinking: Some(reasoning_level.as_str().to_string()),
+                            context: telemetry::ContextRecord {
+                                messages: messages.len(),
+                                tools: tools_schema.len(),
+                                system_bytes: system_prompt.as_ref().map_or(0, |s| s.len()),
+                                breakpoints: Vec::new(),
+                            },
+                            keepwarm: options.keepwarm.is_some(),
+                            compaction: options.compaction.is_some(),
+                            worker: options.codex_request_role
+                                == crate::runtime::openai::catalog::CodexRequestRole::Worker,
+                            rollover: options.context_rollover,
+                        },
+                    ))
+                },
+            );
+        let routed_trace = openai_trace.as_ref().unwrap_or(&options.trace);
         let routed = {
             let tools_schema = &tools_schema;
             // Native Anthropic models fall through to the transport below,
@@ -1425,7 +1452,7 @@ impl ApiMethods {
                     options.tool_session_id.as_ref(),
                     options.session_tool_set.as_ref(),
                     options.tool_context.as_ref(),
-                    &options.trace,
+                    routed_trace,
                     options.suppress_stream_deltas,
                 )
                 .await
