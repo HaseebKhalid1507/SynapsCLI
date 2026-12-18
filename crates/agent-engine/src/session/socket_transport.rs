@@ -1243,6 +1243,10 @@ impl ClientTransport for SocketTransport {
     fn addressed_replies(&self) -> bool {
         self.welcome.supports(FEATURE_ADDRESSED_REPLIES)
     }
+
+    fn interactive_plugin_commands(&self) -> bool {
+        self.welcome.supports(FEATURE_INTERACTIVE_PLUGIN_COMMANDS)
+    }
 }
 
 #[cfg(test)]

@@ -204,6 +204,44 @@ async fn driver_start_without_permission_refused() {
     actor.end().await;
 }
 
+/// `/auto` from a socket client arrives as `PluginCommand` (the client has
+/// no extension host to tell a driver plugin from another one): the actor
+/// routes a `session.drive` plugin to its driver, as the in-process TUI's
+/// `DriverStart` does, and its reply says so.
+#[tokio::test]
+async fn plugin_command_of_a_driver_plugin_arms_the_driver() {
+    hermetic_base_dir::pin();
+    let (host, _temp) = host_with_plugin().await;
+    let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/extensions");
+    let (mut plugins, _skills) = synaps_cli::skills::loader::load_all(&[examples]);
+    plugins.retain(|p| p.name == "autonomous");
+    assert_eq!(plugins.len(), 1);
+    host.command_registry().rebuild_with_plugins(Vec::new(), plugins);
+    let mut actor = session(&host).await;
+    actor
+        .send(SessionCommand::PluginCommand {
+            id: 7,
+            plugin: "autonomous".into(),
+            name: "auto".into(),
+            arg: "start -- test task".into(),
+        })
+        .await;
+    match actor
+        .until(|e| matches!(e, SessionEventWire::QueryResult { id: 7, .. }))
+        .await
+    {
+        SessionEventWire::QueryResult { value, .. } => assert_eq!(
+            value,
+            serde_json::json!({"kind": "interactive_output", "events": [], "driver": true})
+        ),
+        _ => unreachable!(),
+    }
+    actor
+        .until(|e| matches!(e, SessionEventWire::DriverArmed { .. }))
+        .await;
+    actor.end().await;
+}
+
 #[tokio::test]
 async fn driver_start_second_session_refused() {
     hermetic_base_dir::pin();

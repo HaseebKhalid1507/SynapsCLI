@@ -124,6 +124,14 @@ pub trait ClientTransport: Send {
     fn addressed_replies(&self) -> bool {
         true
     }
+    /// Whether the session runs interactive (extension-backed) plugin
+    /// commands sent as `PluginCommand` (`Welcome.features` lists
+    /// [`interactive_plugin_commands`](super::wire::FEATURE_INTERACTIVE_PLUGIN_COMMANDS)).
+    /// An older daemon answers them with an error. Always `true`
+    /// in-process (same build; the TUI runs them itself there).
+    fn interactive_plugin_commands(&self) -> bool {
+        true
+    }
 }
 
 /// Which binary a process runs: its version and build
