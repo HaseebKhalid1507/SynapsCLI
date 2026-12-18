@@ -265,24 +265,31 @@ pub async fn register(
     // The fs-walk (read_dir + read_to_string + canonicalize across multiple roots)
     // is fully synchronous std::fs; do it on a blocking pool so we don't park a
     // tokio worker during boot. Behavior is identical — same inputs, same output.
-    let (mut plugins, mut skills) =
+    let (plugins, skills) =
         tokio::task::spawn_blocking(|| loader::load_all(&loader::default_roots()))
             .await
             .expect("skills::loader::load_all panicked");
-    skills = config::filter_disabled(skills, &config.disabled_plugins, &config.disabled_skills);
+    register_loaded(tools, config, plugins, skills).await
+}
 
-    // Filter disabled plugins from commands, keybinds, and help too — not just skills
-    if !config.disabled_plugins.is_empty() {
-        plugins.retain(|p| !config.disabled_plugins.iter().any(|d| d == &p.name));
-    }
+/// [`register`] on plugins and skills already discovered.
+async fn register_loaded(
+    tools: &Arc<tokio::sync::RwLock<crate::ToolRegistry>>,
+    config: &crate::SynapsConfig,
+    plugins: Vec<Plugin>,
+    skills: Vec<LoadedSkill>,
+) -> (
+    Arc<CommandRegistry>,
+    Arc<std::sync::RwLock<keybinds::KeybindRegistry>>,
+) {
+    let skills = config::filter_disabled(skills, &config.disabled_plugins, &config.disabled_skills);
+    let (plugins, kb_registry) = enabled_plugins_and_keybinds(plugins, config);
 
     tracing::info!(
         plugins = plugins.len(),
         skills = skills.len(),
         "loaded plugins and skills"
     );
-
-    let kb_registry = build_keybind_registry(&plugins, &config.keybinds);
 
     let registry = Arc::new(CommandRegistry::new_with_plugins(
         BUILTIN_COMMANDS,
@@ -298,6 +305,56 @@ pub async fn register(
         tools.register(Arc::new(tool::SearchSkillsTool::new(registry.clone())));
     }
     (registry, Arc::new(std::sync::RwLock::new(kb_registry)))
+}
+
+/// The command and keybind registries of the daemon attach client: the
+/// builtins and the plugin manifests (commands, keybinds), with the skills
+/// index left out (client diet). The plugins and keys are the ones the
+/// in-process boot ([`register`]) would use. A plugin command the client
+/// runs goes to the daemon as `SessionCommand::PluginCommand`; the daemon
+/// resolves it in its own registry and runs it there.
+pub fn load_client_registries(
+    config: &crate::SynapsConfig,
+) -> (Arc<CommandRegistry>, keybinds::KeybindRegistry) {
+    let (plugins, _skills) = loader::load_all(&loader::default_roots());
+    client_registries(plugins, config)
+}
+
+/// [`load_client_registries`] on plugins already discovered.
+fn client_registries(
+    plugins: Vec<Plugin>,
+    config: &crate::SynapsConfig,
+) -> (Arc<CommandRegistry>, keybinds::KeybindRegistry) {
+    let (plugins, kb_registry) = enabled_plugins_and_keybinds(plugins, config);
+    tracing::info!(
+        plugins = plugins.len(),
+        "attach client: loaded plugin manifests"
+    );
+    let registry = Arc::new(CommandRegistry::new_with_plugins(
+        BUILTIN_COMMANDS,
+        Vec::new(),
+        plugins,
+    ));
+    (registry, kb_registry)
+}
+
+/// The plugins `disabled_plugins` leaves (their commands, keybinds and help
+/// go with them, not just their skills), and the keybinds they and the
+/// user's config bind. Shared by [`register`] and the attach client
+/// ([`load_client_registries`]) so both see the same commands and keys.
+fn enabled_plugins_and_keybinds(
+    mut plugins: Vec<Plugin>,
+    config: &crate::SynapsConfig,
+) -> (Vec<Plugin>, keybinds::KeybindRegistry) {
+    retain_enabled_plugins(&mut plugins, &config.disabled_plugins);
+    let kb_registry = build_keybind_registry(&plugins, &config.keybinds);
+    (plugins, kb_registry)
+}
+
+fn retain_enabled_plugins(plugins: &mut Vec<Plugin>, disabled_plugins: &[String]) {
+    if !disabled_plugins.is_empty() {
+        plugins.retain(|p| !disabled_plugins.iter().any(|d| d == &p.name));
+    }
 }
 
 /// Keybinds from plugin manifests, then the user's `keybinds` config on top.
@@ -330,9 +387,7 @@ fn build_keybind_registry(
 pub fn reload_registry(registry: &CommandRegistry, config: &crate::SynapsConfig) {
     let (mut plugins, mut skills) = loader::load_all(&loader::default_roots());
     skills = config::filter_disabled(skills, &config.disabled_plugins, &config.disabled_skills);
-    if !config.disabled_plugins.is_empty() {
-        plugins.retain(|p| !config.disabled_plugins.iter().any(|d| d == &p.name));
-    }
+    retain_enabled_plugins(&mut plugins, &config.disabled_plugins);
     tracing::info!(skills = skills.len(), "reloaded skills");
     registry.rebuild_with_plugins(skills, plugins);
 }
@@ -349,5 +404,146 @@ mod tests {
         let reg = build_keybind_registry(&[], &std::collections::HashMap::new());
         assert!(reg.match_key(KeyCode::F(8), KeyModifiers::NONE).is_none());
         assert!(reg.custom_binds().is_empty(), "core added a bind of its own");
+    }
+
+    /// Two plugins with commands and keybinds: `alpha` (an interactive and a
+    /// shell command, F5 and F6) and `beta` (F7), which the config disables.
+    /// The config also binds F6 itself.
+    fn two_plugins() -> (tempfile::TempDir, Vec<Plugin>, crate::SynapsConfig) {
+        let root = tempfile::tempdir().unwrap();
+        let manifests = [
+            (
+                "alpha",
+                r#"{
+                  "name": "alpha",
+                  "commands": [
+                    {"name": "talk", "interactive": true},
+                    {"name": "run", "command": "echo", "args": ["hi"]}
+                  ],
+                  "keybinds": [
+                    {"key": "F5", "action": "slash_command", "command": "talk now"},
+                    {"key": "F6", "action": "slash_command", "command": "run"}
+                  ]
+                }"#,
+            ),
+            (
+                "beta",
+                r#"{
+                  "name": "beta",
+                  "commands": [{"name": "go", "interactive": true}],
+                  "keybinds": [{"key": "F7", "action": "slash_command", "command": "go"}]
+                }"#,
+            ),
+        ];
+        for (name, json) in manifests {
+            let dir = root.path().join(name).join(".synaps-plugin");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("plugin.json"), json).unwrap();
+        }
+        let (plugins, _skills) = loader::load_all(&[root.path().to_path_buf()]);
+        assert_eq!(plugins.len(), 2, "both fixtures load");
+        let config = crate::SynapsConfig {
+            disabled_plugins: vec!["beta".to_string()],
+            keybinds: [("F6".to_string(), "/help".to_string())].into(),
+            ..Default::default()
+        };
+        (root, plugins, config)
+    }
+
+    /// `(key, source, action)` of every non-core bind, in order.
+    fn binds(reg: &keybinds::KeybindRegistry) -> Vec<String> {
+        reg.custom_binds()
+            .iter()
+            .map(|b| {
+                format!(
+                    "{} {:?} {:?}",
+                    keybinds::format_key(&b.key),
+                    b.source,
+                    b.action
+                )
+            })
+            .collect()
+    }
+
+    /// The attach client gets the enabled plugins' commands and keys, with
+    /// the user's config over the manifests, and no skills index.
+    #[test]
+    fn the_attach_client_loads_enabled_plugin_commands_and_keys() {
+        use registry::{RegisteredPluginCommandBackend, Resolution};
+        let (_root, plugins, config) = two_plugins();
+        let (registry, keys) = client_registries(plugins, &config);
+
+        match registry.resolve("alpha:talk") {
+            Resolution::PluginCommand(c) => assert!(matches!(
+                &c.backend,
+                RegisteredPluginCommandBackend::Interactive { plugin_extension_id } if plugin_extension_id == "alpha"
+            )),
+            _ => panic!("alpha:talk is a plugin command"),
+        }
+        assert!(matches!(
+            registry.resolve("alpha:run"),
+            Resolution::PluginCommand(_)
+        ));
+        assert!(
+            matches!(registry.resolve("beta:go"), Resolution::Unknown),
+            "beta is disabled"
+        );
+        assert!(matches!(registry.resolve("help"), Resolution::Builtin));
+        assert!(
+            registry.all_skills().is_empty(),
+            "no skills index in the client"
+        );
+
+        let f5 = keys
+            .match_key(KeyCode::F(5), KeyModifiers::NONE)
+            .expect("alpha's F5");
+        assert_eq!(f5.source, keybinds::KeybindSource::Plugin("alpha".into()));
+        assert!(matches!(&f5.action, keybinds::KeybindAction::SlashCommand(c) if c == "talk now"));
+        let f6 = keys
+            .match_key(KeyCode::F(6), KeyModifiers::NONE)
+            .expect("F6");
+        assert_eq!(
+            f6.source,
+            keybinds::KeybindSource::User,
+            "the user's bind wins"
+        );
+        assert!(matches!(&f6.action, keybinds::KeybindAction::SlashCommand(c) if c == "help"));
+        assert!(
+            keys.match_key(KeyCode::F(7), KeyModifiers::NONE).is_none(),
+            "a disabled plugin binds no key"
+        );
+    }
+
+    /// The in-process boot and the attach client see the same plugin
+    /// commands and the same keys for the same plugins and config.
+    #[tokio::test]
+    async fn the_attach_client_and_the_in_process_boot_agree() {
+        let (_root, plugins, config) = two_plugins();
+        let (tools, _changes) = crate::ToolRegistry::new().into_shared();
+        let (in_process, in_process_keys) =
+            register_loaded(&tools, &config, plugins.clone(), Vec::new()).await;
+        let (client, client_keys) = client_registries(plugins, &config);
+
+        let in_process_keys = in_process_keys.read().unwrap();
+        assert_eq!(binds(&in_process_keys), binds(&client_keys));
+        assert_eq!(binds(&client_keys).len(), 2, "{:?}", binds(&client_keys));
+        let names = |r: &CommandRegistry| {
+            r.plugin_help_entries()
+                .into_iter()
+                .map(|e| e.command)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&in_process), names(&client));
+        let resolve = |r: &CommandRegistry, cmd: &str| match r.resolve(cmd) {
+            registry::Resolution::PluginCommand(c) => {
+                format!("{}:{} {:?}", c.plugin, c.name, c.backend)
+            }
+            registry::Resolution::Unknown => "unknown".to_string(),
+            _ => "other".to_string(),
+        };
+        for cmd in ["alpha:talk", "alpha:run", "beta:go", "talk", "go"] {
+            assert_eq!(resolve(&in_process, cmd), resolve(&client, cmd), "{cmd}");
+        }
+        assert_eq!(resolve(&client, "talk"), resolve(&client, "alpha:talk"));
     }
 }

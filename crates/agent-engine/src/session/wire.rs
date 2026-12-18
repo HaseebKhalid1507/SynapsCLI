@@ -99,6 +99,13 @@ pub const FEATURE_PROMPT_OUTCOME: &str = "prompt_outcome";
 /// `DaemonTooOld`).
 pub const FEATURE_CACHE_EXPIRY: &str = "cache_expiry";
 
+/// `Welcome.features` entry: `PluginCommand` also runs an interactive
+/// (extension-backed) plugin command, on the daemon's extension, and
+/// answers `{kind: "interactive_output", events, notice?, error?}`. An
+/// older daemon decodes the frame but answers such a command with an
+/// error, so a client checks this first and asks for a reload instead.
+pub const FEATURE_INTERACTIVE_PLUGIN_COMMANDS: &str = "interactive_plugin_commands";
+
 /// `CatalogPage.limit` when absent, and its ceiling.
 pub const CATALOG_PAGE_DEFAULT_LIMIT: u32 = 50;
 pub const CATALOG_PAGE_MAX_LIMIT: u32 = 200;
@@ -121,6 +128,7 @@ pub fn daemon_features() -> Vec<String> {
         FEATURE_ADDRESSED_REPLIES.to_string(),
         FEATURE_PROMPT_OUTCOME.to_string(),
         FEATURE_CACHE_EXPIRY.to_string(),
+        FEATURE_INTERACTIVE_PLUGIN_COMMANDS.to_string(),
     ]
 }
 /// Exact-match policy today (`min == max == PROTOCOL_VERSION`).

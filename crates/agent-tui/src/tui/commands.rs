@@ -253,6 +253,98 @@ pub(crate) fn apply_interactive_command_result(
     }
 }
 
+/// A socket client's interactive plugin command. This process has no
+/// extension host, so the command runs on the daemon's (`PluginCommand`,
+/// `actor_cmds::plugin_command`), and its reply is rendered as
+/// [`apply_interactive_command_result`] renders the same command
+/// in-process. A daemon without the `interactive_plugin_commands` feature
+/// would answer with an error, so it is not asked: the user is told to
+/// reload it.
+pub(super) async fn execute_socket_interactive_plugin_command(
+    command: &synaps_cli::skills::registry::RegisteredPluginCommand,
+    arg: &str,
+    app: &mut App,
+    link: &mut super::session_link::SessionLink,
+) {
+    let synaps_cli::skills::registry::RegisteredPluginCommandBackend::Interactive {
+        plugin_extension_id,
+    } = &command.backend
+    else {
+        app.push_msg(ChatMessage::Error(
+            "plugin command is not interactive".to_string(),
+        ));
+        return;
+    };
+    if !link.transport().interactive_plugin_commands() {
+        let too_old = agent_engine::session::TransportError::DaemonTooOld {
+            daemon_version: link
+                .transport()
+                .daemon_binary()
+                .map(|b| b.version)
+                .unwrap_or_else(|| "?".to_string()),
+            request: "interactive plugin commands",
+        };
+        app.push_msg(ChatMessage::Error(format!(
+            "/{}:{}: {too_old}",
+            command.plugin, command.name
+        )));
+        return;
+    }
+    let reply = link
+        .plugin_command(&command.plugin, &command.name, arg)
+        .await;
+    render_interactive_plugin_reply(plugin_extension_id, &command.name, reply, app);
+}
+
+/// Render the daemon's reply to an interactive plugin command
+/// (`{kind:"interactive_output", events, notice?, error?, driver?}` or
+/// `{kind:"error", text}`), message for message as
+/// [`apply_interactive_command_result`] renders the in-process run: the
+/// output events, the budget notice, then the error. An event kind this
+/// build doesn't know (a newer daemon's) is skipped. `driver: true` means
+/// the daemon armed the plugin's session driver; it reports on that itself.
+pub(crate) fn render_interactive_plugin_reply(
+    plugin_extension_id: &str,
+    command_name: &str,
+    reply: Result<serde_json::Value, String>,
+    app: &mut App,
+) {
+    let error = match reply {
+        Ok(value) if value["kind"] == "interactive_output" => {
+            let events = value["events"].as_array().cloned().unwrap_or_default();
+            for event in events {
+                let Ok(event) = serde_json::from_value::<CommandOutputEvent>(event) else {
+                    continue;
+                };
+                if let Some(msg) = command_output_event_to_chat_message(event) {
+                    app.push_msg(msg);
+                }
+            }
+            if let Some(message) = value["notice"]["message"].as_str() {
+                if value["notice"]["error"].as_bool() == Some(true) {
+                    app.push_msg(ChatMessage::Error(message.to_string()));
+                } else {
+                    app.push_msg(ChatMessage::System(message.to_string()));
+                }
+            }
+            value["error"].as_str().map(str::to_string)
+        }
+        Ok(value) => Some(
+            value["text"]
+                .as_str()
+                .unwrap_or("unknown error")
+                .to_string(),
+        ),
+        Err(e) => Some(e),
+    };
+    if let Some(err) = error {
+        app.push_msg(ChatMessage::Error(format!(
+            "interactive plugin command {}:{} failed: {}",
+            plugin_extension_id, command_name, err
+        )));
+    }
+}
+
 pub(crate) fn command_output_event_to_chat_message(
     event: CommandOutputEvent,
 ) -> Option<ChatMessage> {
@@ -2322,6 +2414,202 @@ mod tests {
         assert!(app.active_tasks.get("demo-task").is_some());
         assert!(app.active_tasks.get("demo-task").unwrap().done);
         manager.shutdown_all().await;
+    }
+
+    // -- interactive plugin commands over the socket --
+
+    fn interactive_command(plugin: &str) -> RegisteredPluginCommand {
+        RegisteredPluginCommand {
+            plugin: plugin.to_string(),
+            name: "demo".to_string(),
+            description: None,
+            backend: RegisteredPluginCommandBackend::Interactive {
+                plugin_extension_id: plugin.to_string(),
+            },
+            plugin_root: PathBuf::from("/tmp/demo"),
+        }
+    }
+
+    /// The transcript's text, system and error lines.
+    fn shown(app: &crate::tui::app::App) -> Vec<String> {
+        app.transcript
+            .messages()
+            .iter()
+            .filter_map(|m| match &m.msg {
+                ChatMessage::Text(t) => Some(format!("text: {t}")),
+                ChatMessage::System(t) => Some(format!("system: {t}")),
+                ChatMessage::Error(t) => Some(format!("error: {t}")),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn new_app() -> crate::tui::app::App {
+        crate::tui::app::App::new(synaps_cli::Session::new("test", "medium", None))
+    }
+
+    /// The daemon's reply, built as the actor builds it from the same
+    /// command output, renders message for message as the in-process run
+    /// does: the events, the budget notice, then the error.
+    #[test]
+    fn a_daemon_reply_renders_like_the_in_process_run() {
+        use synaps_cli::extensions::invoke_output::{InvokeOutputCounters, InvokeOutputReport};
+        use synaps_cli::extensions::runtime::InvokeCommandEvent;
+        let output = vec![
+            CommandOutputEvent::Text {
+                content: "hello".into(),
+            },
+            CommandOutputEvent::System {
+                content: "note".into(),
+            },
+            CommandOutputEvent::Error {
+                content: "bad".into(),
+            },
+            CommandOutputEvent::Table {
+                headers: vec!["a".into(), "b".into()],
+                rows: vec![vec!["1".into(), "2".into()]],
+            },
+            CommandOutputEvent::Done,
+        ];
+        let report = InvokeOutputReport {
+            events: output
+                .iter()
+                .cloned()
+                .map(InvokeCommandEvent::Output)
+                .collect(),
+            counters: InvokeOutputCounters {
+                dropped_events: 1,
+                dropped_error_events: 1,
+                ..Default::default()
+            },
+        };
+        let notice = report.limit_notice().expect("limited");
+        let reply = serde_json::json!({
+            "kind": "interactive_output",
+            "events": output,
+            "notice": {"message": notice.message, "error": notice.severity_error},
+            "error": "boom",
+        });
+
+        let mut local = new_app();
+        super::apply_interactive_command_result(
+            "demo-plugin",
+            "demo",
+            Err("boom".to_string()),
+            report,
+            &mut local,
+        );
+        let mut socket = new_app();
+        super::render_interactive_plugin_reply("demo-plugin", "demo", Ok(reply), &mut socket);
+
+        assert_eq!(shown(&socket), shown(&local));
+        let lines = shown(&socket);
+        let tail = &lines[lines.len() - 6..];
+        assert_eq!(tail[0], "text: hello");
+        assert_eq!(tail[1], "system: note");
+        assert_eq!(tail[2], "error: bad");
+        assert_eq!(tail[3], "system: a  b\n1  2");
+        assert!(
+            tail[4].starts_with("error: command output limited"),
+            "{}",
+            tail[4]
+        );
+        assert_eq!(
+            tail[5],
+            "error: interactive plugin command demo-plugin:demo failed: boom"
+        );
+    }
+
+    /// An error reply, a failed round trip and an armed driver; an event
+    /// kind from a newer daemon is skipped.
+    #[test]
+    fn daemon_error_replies_and_driver_starts_render() {
+        let render = |reply: Result<Value, String>| {
+            let mut app = new_app();
+            let before = shown(&app).len();
+            super::render_interactive_plugin_reply("demo-plugin", "demo", reply, &mut app);
+            shown(&app)[before..].to_vec()
+        };
+        assert_eq!(
+            render(Ok(serde_json::json!({"kind": "error", "text": "unknown plugin command /demo-plugin:demo"}))),
+            ["error: interactive plugin command demo-plugin:demo failed: unknown plugin command /demo-plugin:demo"]
+        );
+        assert_eq!(
+            render(Err("session did not reply in time".into())),
+            ["error: interactive plugin command demo-plugin:demo failed: session did not reply in time"]
+        );
+        assert!(render(Ok(
+            serde_json::json!({"kind": "interactive_output", "events": [], "driver": true})
+        ))
+        .is_empty());
+        assert_eq!(
+            render(Ok(serde_json::json!({
+                "kind": "interactive_output",
+                "events": [{"kind": "hologram", "content": "?"}, {"kind": "text", "content": "ok"}],
+            }))),
+            ["text: ok"]
+        );
+    }
+
+    /// A socket client sends the command to the daemon and renders what
+    /// comes back.
+    #[tokio::test]
+    async fn a_socket_interactive_command_runs_on_the_daemon() {
+        let command = Arc::new(interactive_command("socket-demo"));
+        crate::tui::testing::scripted::register_plugin_command(Arc::clone(&command));
+        let transport = crate::tui::testing::scripted::ScriptedTransport::new(
+            synaps_cli::Runtime::new().await.unwrap(),
+        )
+        .with_daemon_pid(4242)
+        .with_interactive_reply(serde_json::json!({
+            "kind": "interactive_output",
+            "events": [{"kind": "text", "content": "hello from demo"}, {"kind": "done"}],
+        }));
+        let log = Arc::clone(&transport.log);
+        let mut link = crate::tui::session_link::SessionLink::new(Box::new(transport));
+        let mut app = new_app();
+
+        super::execute_socket_interactive_plugin_command(&command, "one two", &mut app, &mut link)
+            .await;
+
+        let sent = log.lock().unwrap().sent.clone();
+        assert!(
+            sent.iter().any(|c| c.starts_with("PluginCommand")
+                && c.contains(r#"plugin: "socket-demo""#)
+                && c.contains(r#"name: "demo""#)
+                && c.contains(r#"arg: "one two""#)),
+            "{sent:?}"
+        );
+        assert_eq!(
+            shown(&app).last().map(String::as_str),
+            Some("text: hello from demo")
+        );
+    }
+
+    /// A daemon without the feature would answer with an error: it is not
+    /// asked, and the user is told to reload it.
+    #[tokio::test]
+    async fn an_older_daemon_is_not_asked() {
+        let command = interactive_command("socket-demo-old");
+        let transport = crate::tui::testing::scripted::ScriptedTransport::new(
+            synaps_cli::Runtime::new().await.unwrap(),
+        )
+        .with_daemon_pid(4242);
+        let log = Arc::clone(&transport.log);
+        let mut link = crate::tui::session_link::SessionLink::new(Box::new(transport));
+        let mut app = new_app();
+
+        super::execute_socket_interactive_plugin_command(&command, "", &mut app, &mut link).await;
+
+        assert!(log.lock().unwrap().sent.is_empty(), "nothing sent");
+        let last = shown(&app).pop().unwrap_or_default();
+        assert!(
+            last.starts_with("error: /socket-demo-old:demo: daemon ")
+                && last.ends_with(
+                    "predates `interactive plugin commands`; run `synaps daemon reload`"
+                ),
+            "{last}"
+        );
     }
 
     // -- edit_distance tests --
