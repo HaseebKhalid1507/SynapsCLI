@@ -2,6 +2,24 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- **Plugin commands and keybinds work in the daemon TUI.** The TUI on the
+  daemon socket (`synaps`, `synaps --attach`) now reads the plugin
+  manifests when it attaches, so plugin slash commands and plugin
+  keybinds exist there as they do in-process. `disabled_plugins` applies,
+  and a key in the `keybinds` config wins over a plugin's. The commands
+  run on the daemon: an interactive one (`"interactive": true`) on the
+  daemon's extension, whose output the TUI shows as before; one from a
+  `session.drive` plugin arms its driver. `PluginCommand` answers
+  `{kind: "interactive_output", events, notice?, error?}` for these;
+  feature `interactive_plugin_commands`. Against an older daemon the TUI
+  does not send them and says to run `synaps daemon reload`.
+  `SYNAPS_ATTACH_PLUGINS=0` keeps the old client (builtin commands and
+  your keybinds only).
+
 ## [0.13.0] — 2026-11-27
 
 Several clients can share a daemon session safely: a reply reaches only the
