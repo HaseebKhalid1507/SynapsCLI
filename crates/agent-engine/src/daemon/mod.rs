@@ -182,6 +182,10 @@ pub struct DaemonOpts {
     pub runtime_dir: Option<PathBuf>,
     /// Test seam / A1 hook: how `Attach::Create` builds a session.
     pub factory: Option<SessionFactory>,
+    /// `--disable-plugin NAME` (repeatable): plugins this launch does not
+    /// load ([`crate::extensions::launch_disabled`]). Forwarded to a
+    /// detached child; a reload keeps it.
+    pub disabled_plugins: Vec<String>,
 }
 
 impl DaemonOpts {
@@ -243,6 +247,16 @@ pub struct DaemonState {
 }
 
 impl DaemonState {
+    /// The reply to `Ping` and `Purge`.
+    pub fn pong(&self) -> crate::session::wire::DaemonFrame {
+        crate::session::wire::DaemonFrame::Pong {
+            pid: std::process::id(),
+            uptime_s: self.uptime_s(),
+            sessions: self.live_sessions().len(),
+            disabled_plugins: crate::extensions::launch_disabled::names(),
+        }
+    }
+
     pub fn uptime_s(&self) -> u64 {
         self.started.elapsed().as_secs()
     }
@@ -745,6 +759,7 @@ pub fn spawn_detached(opts: &DaemonOpts) -> anyhow::Result<u32> {
     if opts.allow_legacy_mcp {
         cmd_args.push("--allow-legacy-mcp".into());
     }
+    cmd_args.extend(disable_plugin_args(&opts.disabled_plugins));
     // Scope wrapping execs in place: PID, ready FD and stdio remain intact.
     // Separate scopes do not protect against ancestor/global OOM.
     let mut effective_env = crate::process_scope::inherited_env();
@@ -888,6 +903,7 @@ pub fn spawn_detached(opts: &DaemonOpts) -> anyhow::Result<u32> {
     if opts.allow_legacy_mcp {
         cmd_args.push("--allow-legacy-mcp".into());
     }
+    cmd_args.extend(disable_plugin_args(&opts.disabled_plugins));
     let mut effective_env = crate::process_scope::inherited_env();
     crate::process_scope::set_env(&mut effective_env, "SYNAPS_DAEMON", "1");
     effective_env.retain(|(k, _)| k != READY_FD_ENV && k != READY_EVENT_ENV);
@@ -1038,6 +1054,10 @@ fn autospawn_idle_exit_from(v: Option<&str>, cfg_secs: u64) -> Option<Duration> 
 /// Default idle grace for auto-spawned daemons.
 pub const AUTOSPAWN_IDLE_EXIT: Duration = Duration::from_secs(10);
 
+/// `--disable-plugin NAME` per name, for a child or successor daemon's argv.
+pub fn disable_plugin_args(names: &[String]) -> Vec<std::ffi::OsString> {
+    names.iter().flat_map(|n| ["--disable-plugin".into(), n.into()]).collect()
+}
 
 /// `synaps daemon --foreground` body: gate → boot host (cached MCP
 /// descriptors only) → extension discovery once → start → background MCP
@@ -1051,6 +1071,9 @@ pub async fn run_foreground(opts: DaemonOpts) -> anyhow::Result<()> {
     // replaced it, so nothing below ever runs beside it.
     #[cfg(windows)]
     reload::take_over_from_env(&opts.paths())?;
+    // --disable-plugin: set before the host boot below registers skills or
+    // discovers extensions.
+    crate::extensions::launch_disabled::set(&opts.disabled_plugins);
     // Background MCP discovery: a hung/dead MCP server must never delay the
     // ready byte (the spawner waits only SPAWN_READY_TIMEOUT).
     let host = EngineHost::boot_and_install(crate::HostOpts {

@@ -300,12 +300,37 @@ pub fn validate_exe(exe: &Path) -> Result<PathBuf, String> {
     exe.canonicalize().map_err(|e| format!("--exe {}: {e}", exe.display()))
 }
 
-/// Run `<exe> daemon --print-version` (5 s) and parse it.
+/// The reloaded image's argv: this image's own when it names `daemon`, else
+/// `daemon --foreground`; either way with this launch's `--disable-plugin`
+/// names, so a reload keeps them.
+fn successor_args(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    let mut out: Vec<std::ffi::OsString> = Vec::with_capacity(args.len());
+    if args.is_empty() || args.iter().all(|a| a != "daemon") {
+        out.extend(["daemon".into(), "--foreground".into()]);
+    } else {
+        // Re-added below from the list this image runs with.
+        let mut it = args.into_iter();
+        while let Some(a) = it.next() {
+            if a == "--disable-plugin" {
+                it.next();
+            } else if !a.to_str().is_some_and(|s| s.starts_with("--disable-plugin=")) {
+                out.push(a);
+            }
+        }
+    }
+    out.extend(super::disable_plugin_args(&crate::extensions::launch_disabled::names()));
+    out
+}
+
+/// Run `<exe> daemon --print-version` (5 s) and parse it. With this launch's
+/// `--disable-plugin` names too: a binary that does not accept them fails
+/// here and is refused, instead of failing after the exec.
 pub async fn probe_version(exe: &Path) -> Result<PrintVersion, String> {
     let out = tokio::time::timeout(
         VERSION_PROBE_TIMEOUT,
         tokio::process::Command::new(exe)
             .args(["daemon", "--print-version"])
+            .args(super::disable_plugin_args(&crate::extensions::launch_disabled::names()))
             .env("SYNAPS_DAEMON", "1")
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
@@ -638,10 +663,7 @@ fn exec_self(exe: &Path, rs_path: &Path, state: &DaemonState) -> String {
             libc::fcntl(lock_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
         }
     }
-    let mut args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    if args.is_empty() || args.iter().all(|a| a != "daemon") {
-        args = vec!["daemon".into(), "--foreground".into()];
-    }
+    let args = successor_args(std::env::args_os().skip(1).collect());
     let mut cmd = std::process::Command::new(exe);
     cmd.args(&args)
         .env("SYNAPS_DAEMON", "1")
@@ -673,10 +695,7 @@ async fn exec_successor(exe: &Path, rs_path: &Path, state: &DaemonState) -> Stri
         Ok(e) => e,
         Err(e) => return format!("hand-off event: {e}"),
     };
-    let mut args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    if args.is_empty() || args.iter().all(|a| a != "daemon") {
-        args = vec!["daemon".into(), "--foreground".into()];
-    }
+    let args = successor_args(std::env::args_os().skip(1).collect());
     let mut env = crate::process_scope::inherited_env();
     env.retain(|(k, _)| k != super::READY_EVENT_ENV);
     crate::process_scope::set_env(&mut env, "SYNAPS_DAEMON", "1");
@@ -1116,6 +1135,37 @@ pub async fn rehydrate(state: &Arc<DaemonState>, rs: &ReloadState) {
             }
             Err(e) => tracing::warn!(session = %s.id, error = %e, "daemon: session could not be rehydrated"),
         }
+    }
+}
+
+#[cfg(test)]
+mod successor_args_tests {
+    use super::successor_args;
+    use crate::extensions::launch_disabled::LaunchDisabledForTest;
+
+    fn os(v: &[&str]) -> Vec<std::ffi::OsString> {
+        v.iter().map(|s| (*s).into()).collect()
+    }
+
+    /// Without --disable-plugin the argv is as before; with it, the names
+    /// this image runs with are kept once each, also from the fallback argv.
+    #[test]
+    #[serial_test::serial(synaps_base_dir)]
+    fn a_reload_keeps_the_disabled_plugins_and_adds_nothing_without_them() {
+        let _none = LaunchDisabledForTest::set(&[]);
+        let plain = os(&["--profile", "p", "daemon", "--foreground", "--idle-exit", "5"]);
+        assert_eq!(successor_args(plain.clone()), plain);
+        assert_eq!(successor_args(os(&["x"])), os(&["daemon", "--foreground"]));
+        assert_eq!(successor_args(Vec::new()), os(&["daemon", "--foreground"]));
+        let _on = LaunchDisabledForTest::set(&["a", "b"]);
+        assert_eq!(
+            successor_args(os(&["daemon", "--foreground", "--disable-plugin", "a", "--disable-plugin=b", "--idle-exit", "5"])),
+            os(&["daemon", "--foreground", "--idle-exit", "5", "--disable-plugin", "a", "--disable-plugin", "b"])
+        );
+        assert_eq!(
+            successor_args(os(&["x"])),
+            os(&["daemon", "--foreground", "--disable-plugin", "a", "--disable-plugin", "b"])
+        );
     }
 }
 

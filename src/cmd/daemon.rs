@@ -38,6 +38,11 @@ pub(crate) struct StartArgs {
     /// clients can still spawn this daemon.
     #[arg(long, hide = true)]
     pub allow_legacy_mcp: bool,
+    /// Do not load this plugin for the life of this daemon (repeatable), as
+    /// if it were in `disabled_plugins`, without changing the config. A
+    /// reload keeps it; the next launch without the flag loads the plugin.
+    #[arg(long = "disable-plugin", value_name = "NAME", value_parser = parse_plugin_name)]
+    pub disable_plugin: Vec<String>,
     /// Print `{"binary_version","protocol_version"}` and exit 0 (the reload
     /// version gate probes the NEW binary with this).
     #[arg(long, hide = true)]
@@ -161,7 +166,12 @@ fn opts_from(profile: Option<String>, a: &StartArgs) -> DaemonOpts {
         allow_legacy_mcp: a.allow_legacy_mcp,
         runtime_dir: None,
         factory: None,
+        disabled_plugins: a.disable_plugin.clone(),
     }
+}
+
+fn parse_plugin_name(s: &str) -> Result<String, String> {
+    agent_engine::extensions::launch_disabled::parse_name(s)
 }
 
 /// Exit code 3 + one-line reason when `SYNAPS_DAEMON=0`.
@@ -690,20 +700,23 @@ async fn status(profile: Option<String>, json: bool) -> anyhow::Result<()> {
         (false, false, _) => "not running (auto-starts on first --attach)",
     };
     if json {
-        println!(
-            "{}",
-            serde_json::json!({
-                "state": state,
-                "ok": pong.is_some(),
-                "socket": paths.sock,
-                "pid": pong.as_ref().map(|p| p.pid).or(info.as_ref().map(|i| i.pid)),
-                "uptime_s": pong.as_ref().map(|p| p.uptime_s),
-                "sessions": pong.as_ref().map(|p| p.sessions),
-                "daemon_version": info.as_ref().map(|i| i.daemon_version.clone()),
-                "protocol_version": info.as_ref().map(|i| i.protocol_version),
-                "profile": info.as_ref().and_then(|i| i.profile.clone()),
-            })
-        );
+        let mut out = serde_json::json!({
+            "state": state,
+            "ok": pong.is_some(),
+            "socket": paths.sock,
+            "pid": pong.as_ref().map(|p| p.pid).or(info.as_ref().map(|i| i.pid)),
+            "uptime_s": pong.as_ref().map(|p| p.uptime_s),
+            "sessions": pong.as_ref().map(|p| p.sessions),
+            "daemon_version": info.as_ref().map(|i| i.daemon_version.clone()),
+            "protocol_version": info.as_ref().map(|i| i.protocol_version),
+            "profile": info.as_ref().and_then(|i| i.profile.clone()),
+        });
+        // `disabled_plugins` only when the daemon reports some, so the output
+        // of a daemon started without --disable-plugin is unchanged.
+        if let Some(names) = pong.as_ref().map(|p| &p.disabled_plugins).filter(|n| !n.is_empty()) {
+            out["disabled_plugins"] = serde_json::json!(names);
+        }
+        println!("{out}");
     } else {
         println!("daemon: {state}");
         println!("socket: {}", paths.sock.display());
@@ -712,6 +725,9 @@ async fn status(profile: Option<String>, json: bool) -> anyhow::Result<()> {
         }
         if let Some(p) = &pong {
             println!("uptime: {}s  sessions: {}", p.uptime_s, p.sessions);
+            if !p.disabled_plugins.is_empty() {
+                println!("disabled for this launch (--disable-plugin): {}", p.disabled_plugins.join(", "));
+            }
         }
     }
     if pong.is_none() {
@@ -1064,5 +1080,31 @@ mod rename_cli_tests {
         let (outcome, text) = resolve_error_text("2026", ResolveError::TooShort { min: 8 });
         assert_eq!(outcome, "too_short");
         assert!(text.contains("at least 8"), "{text}");
+    }
+
+    /// --disable-plugin parses on bare `daemon` and on `daemon start`, is
+    /// repeatable, reaches DaemonOpts, refuses a non-name, and is empty by
+    /// default.
+    #[test]
+    fn disable_plugin_parses_and_reaches_the_daemon_opts() {
+        #[derive(Parser)]
+        struct Top {
+            #[command(flatten)]
+            daemon: DaemonArgs,
+        }
+        let top = |args: &[&str]| Top::try_parse_from(std::iter::once("daemon").chain(args.iter().copied()));
+        let none = top(&["--foreground"]).unwrap().daemon;
+        assert!(none.start.disable_plugin.is_empty());
+        assert!(opts_from(None, &none.start).disabled_plugins.is_empty());
+        let bare = top(&["--foreground", "--disable-plugin", "a", "--disable-plugin=b"]).unwrap().daemon;
+        assert!(bare.action.is_none());
+        assert_eq!(opts_from(None, &bare.start).disabled_plugins, vec!["a".to_string(), "b".to_string()]);
+        match top(&["start", "--disable-plugin", "a"]).unwrap().daemon.action {
+            Some(DaemonAction::Start(a)) => assert_eq!(a.disable_plugin, vec!["a".to_string()]),
+            other => panic!("{other:?}"),
+        }
+        for bad in ["", "a/b", "p:s", ".."] {
+            assert!(top(&["--disable-plugin", bad]).is_err(), "{bad:?}");
+        }
     }
 }

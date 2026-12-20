@@ -1518,6 +1518,12 @@ impl ExtensionManager {
                 "Remove it from disabled_plugins first",
             ));
         }
+        if super::launch_disabled::contains(id) {
+            return Err(refuse(
+                format!("'{id}' is disabled for this daemon launch (--disable-plugin)"),
+                "Start the daemon without --disable-plugin to load it",
+            ));
+        }
         let plugins_state = {
             let state_path = crate::skills::state::PluginsState::default_path();
             crate::skills::state::PluginsState::load_from(&state_path).unwrap_or_default()
@@ -2189,7 +2195,7 @@ impl ExtensionManager {
         plugin_dirs.sort_by(|a, b| a.0.cmp(&b.0));
 
         let mut loaded = Vec::new();
-        let disabled_plugins = crate::config::load_config().disabled_plugins;
+        let configured_disabled = crate::config::load_config().disabled_plugins;
         // Hoist plugins.json read out of the per-plugin loop — was N reads + parses
         // of the same file (one per discovered plugin). Read it once here.
         let plugins_state = {
@@ -2197,8 +2203,12 @@ impl ExtensionManager {
             crate::skills::state::PluginsState::load_from(&state_path).unwrap_or_default()
         };
         for (plugin_name, plugin_dir) in plugin_dirs {
-            if disabled_plugins.iter().any(|d| d == &plugin_name) {
+            if configured_disabled.iter().any(|d| d == &plugin_name) {
                 tracing::debug!(plugin = %plugin_name, "Extension disabled via disabled_plugins config");
+                continue;
+            }
+            if super::launch_disabled::contains(&plugin_name) {
+                tracing::info!(plugin = %plugin_name, "Extension disabled for this daemon launch (--disable-plugin)");
                 continue;
             }
             if let Some(message) = installed_plugin_setup_failure_in(&plugins_state, &plugin_name) {
@@ -2998,6 +3008,47 @@ mod tests {
         // Deferred lifecycle + no backup load ⇒ zero live extension
         // processes were started by discovery.
         assert_eq!(mgr.count(), 0, "discovery must spawn nothing");
+    }
+
+    /// `daemon --disable-plugin NAME`: discovery skips that plugin and
+    /// `reload-extension` refuses it with its own reason; other plugins load
+    /// as before, and with the list cleared it loads again.
+    #[tokio::test]
+    #[serial_test::serial(synaps_base_dir)]
+    async fn a_launch_disabled_plugin_is_not_discovered_and_reload_refuses_it() {
+        let base = crate::test_env::BaseDirGuard::new();
+        let _no_project_plugins =
+            crate::test_env::EnvVarGuard::set("SYNAPS_DISABLE_PROJECT_PLUGINS", "1");
+        let plugins_root = base.path().join("plugins");
+        write_installed_plugin(&plugins_root, "guard-plugin");
+        write_installed_plugin(&plugins_root, "other-plugin");
+
+        let new_mgr = || {
+            let registry = Arc::new(tokio::sync::RwLock::new(crate::ToolRegistry::without_subagent()));
+            let mut mgr = ExtensionManager::new_with_tools(Arc::new(HookBus::new()), registry.clone());
+            mgr.set_progressive_deferral(true);
+            (mgr, registry)
+        };
+
+        {
+            let _off = crate::extensions::launch_disabled::LaunchDisabledForTest::set(&["guard-plugin"]);
+            let (mut mgr, registry) = new_mgr();
+            let (loaded, failed) = mgr.discover_and_load().await;
+            assert!(failed.is_empty(), "{failed:?}");
+            assert_eq!(loaded, vec!["other-plugin".to_string()]);
+            assert!(registry.read().await.get("guard-plugin:memory_fetch").is_none());
+            assert!(registry.read().await.get("other-plugin:memory_fetch").is_some());
+
+            let err = mgr.reload_from_disk("guard-plugin").await.unwrap_err();
+            assert_eq!(err.reason, "'guard-plugin' is disabled for this daemon launch (--disable-plugin)");
+            assert!(!mgr.is_loaded("guard-plugin"));
+        }
+
+        let (mut mgr, _registry) = new_mgr();
+        let (mut loaded, failed) = mgr.discover_and_load().await;
+        loaded.sort();
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(loaded, vec!["guard-plugin".to_string(), "other-plugin".to_string()], "a launch without the flag loads it");
     }
 
     // ── a manifest that declares only a context provider (B-4) ──────────────

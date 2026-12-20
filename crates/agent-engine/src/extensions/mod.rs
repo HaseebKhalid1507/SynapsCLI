@@ -24,6 +24,7 @@ pub mod feedback;
 pub mod hooks;
 pub mod info;
 pub mod invoke_output;
+pub mod launch_disabled;
 pub mod lease;
 pub mod lifecycle;
 pub mod loader;

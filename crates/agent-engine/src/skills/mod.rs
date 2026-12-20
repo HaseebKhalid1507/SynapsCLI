@@ -269,11 +269,13 @@ pub async fn register(
         tokio::task::spawn_blocking(|| loader::load_all(&loader::default_roots()))
             .await
             .expect("skills::loader::load_all panicked");
-    skills = config::filter_disabled(skills, &config.disabled_plugins, &config.disabled_skills);
+    // `disabled_plugins` plus the daemon's `--disable-plugin` names.
+    let disabled_plugins = crate::extensions::launch_disabled::merged(&config.disabled_plugins);
+    skills = config::filter_disabled(skills, &disabled_plugins, &config.disabled_skills);
 
     // Filter disabled plugins from commands, keybinds, and help too — not just skills
-    if !config.disabled_plugins.is_empty() {
-        plugins.retain(|p| !config.disabled_plugins.iter().any(|d| d == &p.name));
+    if !disabled_plugins.is_empty() {
+        plugins.retain(|p| !disabled_plugins.iter().any(|d| d == &p.name));
     }
 
     tracing::info!(
@@ -329,9 +331,10 @@ fn build_keybind_registry(
 /// Built-ins and the existing `load_skill` tool registration are unchanged.
 pub fn reload_registry(registry: &CommandRegistry, config: &crate::SynapsConfig) {
     let (mut plugins, mut skills) = loader::load_all(&loader::default_roots());
-    skills = config::filter_disabled(skills, &config.disabled_plugins, &config.disabled_skills);
-    if !config.disabled_plugins.is_empty() {
-        plugins.retain(|p| !config.disabled_plugins.iter().any(|d| d == &p.name));
+    let disabled_plugins = crate::extensions::launch_disabled::merged(&config.disabled_plugins);
+    skills = config::filter_disabled(skills, &disabled_plugins, &config.disabled_skills);
+    if !disabled_plugins.is_empty() {
+        plugins.retain(|p| !disabled_plugins.iter().any(|d| d == &p.name));
     }
     tracing::info!(skills = skills.len(), "reloaded skills");
     registry.rebuild_with_plugins(skills, plugins);
