@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- `synaps rpc`: a `role_context` command lets a lead client bind a small,
+  validated record of a job's recent revisions (project, role, goal,
+  revision, 1–3 edges) to the session. It is delivered once, as a text
+  block marked as data — not instructions, not permission — after the
+  next user message; it is never journaled and `new_session` clears it.
+  `prompt` gains an optional `scope` that is refused as unrelated or stale
+  against a bound context before any model call, and `get_state` reports
+  `role_context`. Frames without these fields are unchanged. See
+  [docs/rpc-protocol.md](docs/rpc-protocol.md#role_context--bound-context-for-the-next-turn).
+
 ## [0.13.0] — 2026-11-27
 
 Several clients can share a daemon session safely: a reply reaches only the

@@ -10,7 +10,8 @@
 //!   * At least one golden-string test per category (exact byte-sequence check)
 
 use synaps_cli::core::rpc_protocol::{
-    AssistantEvent, RpcAttachment, RpcCommand, RpcEvent, TurnUsage, RPC_PROTOCOL_VERSION,
+    AssistantEvent, RoleEdge, RoleScope, RpcAttachment, RpcCommand, RpcEvent, TurnUsage,
+    RPC_PROTOCOL_VERSION,
 };
 
 // ---------------------------------------------------------------------------
@@ -60,6 +61,7 @@ mod rpc_command {
                 name: Some("file.txt".into()),
                 mime: Some("text/plain".into()),
             }],
+            scope: None,
         };
         assert_eq!(round_trip_cmd(&cmd), cmd);
     }
@@ -151,12 +153,92 @@ mod rpc_command {
             id: "x".into(),
             message: "hi".into(),
             attachments: vec![],
+            scope: None,
         };
         let got = serde_json::to_string(&cmd).unwrap();
         assert_eq!(
             got, r#"{"type":"prompt","id":"x","message":"hi","attachments":[]}"#,
             "RpcCommand::Prompt golden JSON mismatch"
         );
+    }
+
+    // --- role_context (synaps.rpc.role_context/1) ----------------------------
+
+    const ROLE_CONTEXT_FRAME: &str = r#"{"type":"role_context","id":"rc-1","project":"example-app","role":"builder","goal":"release-notes","revision":"r3","edges":[{"from":"r2","to":"r3","paths":["src/a.rs","tests/a.rs"],"tests":12},{"from":"r1","to":"r2","paths":["src/b.rs"],"tests":4}]}"#;
+
+    #[test]
+    fn role_context_contract_frame_parses_and_round_trips() {
+        let cmd: RpcCommand = serde_json::from_str(ROLE_CONTEXT_FRAME).expect("parse");
+        let expected = RpcCommand::RoleContext {
+            id: "rc-1".into(),
+            project: "example-app".into(),
+            role: "builder".into(),
+            goal: "release-notes".into(),
+            revision: "r3".into(),
+            edges: vec![
+                RoleEdge {
+                    from: "r2".into(),
+                    to: "r3".into(),
+                    paths: vec!["src/a.rs".into(), "tests/a.rs".into()],
+                    tests: 12,
+                },
+                RoleEdge {
+                    from: "r1".into(),
+                    to: "r2".into(),
+                    paths: vec!["src/b.rs".into()],
+                    tests: 4,
+                },
+            ],
+        };
+        assert_eq!(cmd, expected);
+        assert_eq!(round_trip_cmd(&expected), expected);
+        assert_eq!(serde_json::to_string(&expected).unwrap(), ROLE_CONTEXT_FRAME);
+    }
+
+    #[test]
+    fn role_context_unknown_edge_field_rejected() {
+        let bad = ROLE_CONTEXT_FRAME.replace(r#""tests":4}"#, r#""tests":4,"note":"x"}"#);
+        assert_ne!(bad, ROLE_CONTEXT_FRAME);
+        let err = serde_json::from_str::<RpcCommand>(&bad).unwrap_err();
+        assert!(err.to_string().contains("note"), "{err}");
+    }
+
+    #[test]
+    fn role_context_non_integer_tests_rejected() {
+        for v in ["-1", "1.5", "\"12\""] {
+            let bad = ROLE_CONTEXT_FRAME.replace(r#""tests":4}"#, &format!(r#""tests":{v}}}"#));
+            assert_ne!(bad, ROLE_CONTEXT_FRAME);
+            assert!(serde_json::from_str::<RpcCommand>(&bad).is_err(), "{v}");
+        }
+    }
+
+    #[test]
+    fn prompt_with_scope_parses_and_round_trips() {
+        let json = r#"{"type":"prompt","id":"lead-1","message":"task text","scope":{"project":"example-app","role":"builder","goal":"release-notes","revision":"r3"}}"#;
+        let cmd: RpcCommand = serde_json::from_str(json).expect("parse");
+        let expected = RpcCommand::Prompt {
+            id: "lead-1".into(),
+            message: "task text".into(),
+            attachments: vec![],
+            scope: Some(RoleScope {
+                project: "example-app".into(),
+                role: "builder".into(),
+                goal: "release-notes".into(),
+                revision: "r3".into(),
+            }),
+        };
+        assert_eq!(cmd, expected);
+        assert_eq!(round_trip_cmd(&expected), expected);
+    }
+
+    #[test]
+    fn prompt_without_scope_defaults_none() {
+        let cmd: RpcCommand =
+            serde_json::from_str(r#"{"type":"prompt","id":"y","message":"hi"}"#).unwrap();
+        match cmd {
+            RpcCommand::Prompt { scope, .. } => assert!(scope.is_none()),
+            _ => panic!("wrong variant"),
+        }
     }
 
     #[test]

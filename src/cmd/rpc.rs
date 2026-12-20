@@ -31,7 +31,9 @@ use synaps_cli::{
         accumulate_usage, build_tools_list_body, map_stream_event, parse_frame,
         MAX_FRAME_BYTES,
     },
-    core::rpc_protocol::{RpcAttachment, RpcCommand, RpcEvent, TurnUsage, RPC_PROTOCOL_VERSION},
+    core::rpc_protocol::{
+        RoleEdge, RoleScope, RpcAttachment, RpcCommand, RpcEvent, TurnUsage, RPC_PROTOCOL_VERSION,
+    },
     engine::reactor::{
         auto_turn_cap_reached, claim_auto_turn_with_cap, drain_event_queue,
         event_payload_from_drained, spawn_prompt_registration_check, wake_action_with_cap,
@@ -97,6 +99,8 @@ struct RpcState {
     /// id (`new_session`); `None` = proceeding unlocked (best-effort).
     #[allow(dead_code)] // held for RAII
     session_lock: Option<synaps_cli::core::session_lock::SessionLock>,
+    /// `role_context` binding (process memory only; never journaled).
+    role_context: super::rpc_role_context::RoleContextState,
 }
 
 impl RpcState {
@@ -706,6 +710,7 @@ async fn handle_prompt(
     id: String,
     message: String,
     attachments: Vec<RpcAttachment>,
+    scope: Option<RoleScope>,
     state: Arc<Mutex<RpcState>>,
     writer_tx: mpsc::Sender<RpcEvent>,
     auto_turn_tx: mpsc::UnboundedSender<String>,
@@ -719,6 +724,18 @@ async fn handle_prompt(
                 .send(RpcEvent::Error {
                     id: Some(id),
                     message: "another prompt is in flight; abort first".to_string(),
+                })
+                .await;
+            return;
+        }
+        // A scope that mismatches the bound role context: one error frame,
+        // no push, no model call. The stdin loop awaits this handler, so no
+        // role_context frame can rebind before the push below.
+        if let Err(message) = st.role_context.check_prompt(scope.as_ref()) {
+            let _ = writer_tx
+                .send(RpcEvent::Error {
+                    id: Some(id),
+                    message: message.to_string(),
                 })
                 .await;
             return;
@@ -779,6 +796,11 @@ async fn handle_prompt(
     {
         let mut st = state.lock().await;
         st.consecutive_auto_turns = 0;
+        // Deliver a pending role-context block once, after the message.
+        let content = match st.role_context.take_block() {
+            Some(block) => super::rpc_role_context::with_block(content, block),
+            None => content,
+        };
         st.api_messages.push(std::sync::Arc::new(
             serde_json::json!({"role": "user", "content": content}),
         ));
@@ -953,6 +975,7 @@ async fn handle_new_session(
         st.session = new_sess;
         st.context_head = Default::default();
         st.api_messages.clear();
+        st.role_context.clear();
         st.runtime.reset_context_continuation(&sid, &[]);
         st.total_input_tokens = 0;
         st.total_output_tokens = 0;
@@ -1100,12 +1123,40 @@ async fn handle_get_state(
             "model":         st.runtime.model(),
             "session_id":    st.session.id,
             "message_count": st.api_messages.len(),
+            "role_context":  st.role_context.state_json(),
         })
     };
     let _ = writer_tx
         .send(RpcEvent::Response {
             id,
             command: "get_state".to_string(),
+            body,
+        })
+        .await;
+}
+
+/// Handle the `RoleContext` command: bind, replace or refuse (see
+/// `rpc_role_context`). Always answers with one `role_context` Response.
+async fn handle_role_context(
+    id: String,
+    project: String,
+    role: String,
+    goal: String,
+    revision: String,
+    edges: Vec<RoleEdge>,
+    state: Arc<Mutex<RpcState>>,
+    writer_tx: mpsc::Sender<RpcEvent>,
+) {
+    let body = {
+        let mut st = state.lock().await;
+        let busy = st.is_busy();
+        st.role_context
+            .respond(busy, &project, &role, &goal, &revision, &edges)
+    };
+    let _ = writer_tx
+        .send(RpcEvent::Response {
+            id,
+            command: "role_context".to_string(),
             body,
         })
         .await;
@@ -1257,6 +1308,7 @@ pub async fn run(
         turn_budgets: boot_config.turn_budgets.clone(),
         save_owed: false,
         session_lock,
+        role_context: Default::default(),
     }));
 
     // 5. Spawn the writer task that owns stdout.
@@ -1483,11 +1535,13 @@ pub async fn run(
                         id,
                         message,
                         attachments,
+                        scope,
                     } => {
                         handle_prompt(
                             id,
                             message,
                             attachments,
+                            scope,
                             state.clone(),
                             writer_tx.clone(),
                             auto_turn_tx.clone(),
@@ -1500,6 +1554,7 @@ pub async fn run(
                             id,
                             message,
                             Vec::new(),
+                            None,
                             state.clone(),
                             writer_tx.clone(),
                             auto_turn_tx.clone(),
@@ -1532,6 +1587,26 @@ pub async fn run(
                     }
                     RpcCommand::ToolsList { id } => {
                         handle_tools_list(id, state.clone(), writer_tx.clone()).await;
+                    }
+                    RpcCommand::RoleContext {
+                        id,
+                        project,
+                        role,
+                        goal,
+                        revision,
+                        edges,
+                    } => {
+                        handle_role_context(
+                            id,
+                            project,
+                            role,
+                            goal,
+                            revision,
+                            edges,
+                            state.clone(),
+                            writer_tx.clone(),
+                        )
+                        .await;
                     }
                     RpcCommand::Shutdown => {
                         tracing::info!("Shutdown received; draining and exiting");
@@ -1675,6 +1750,7 @@ mod context_head_tests {
             turn_budgets: Default::default(),
             save_owed: false,
             session_lock: None,
+            role_context: Default::default(),
         };
         let (receipt, acknowledged) = synaps_cli::core::context_head::ContextHeadReceipt::channel();
         receipt.complete(st.persist_context_head("wrong-session", Vec::new()).await);
@@ -1724,6 +1800,7 @@ mod compaction_spend_tests {
             turn_budgets: Default::default(),
             save_owed: false,
             session_lock: None,
+            role_context: Default::default(),
         };
         let spend = CompactionSpend::default();
         let usage = |input_tokens, output_tokens| KeepWarmUsage {
@@ -1800,6 +1877,7 @@ mod compaction_spend_tests {
             turn_budgets: Default::default(),
             save_owed: false,
             session_lock: None,
+            role_context: Default::default(),
         };
         let (writer, mut frames) = mpsc::channel(8);
         handle_compact("compact-test".into(), Arc::new(Mutex::new(st)), writer).await;
