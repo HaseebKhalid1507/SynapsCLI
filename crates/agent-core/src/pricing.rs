@@ -14,10 +14,10 @@
 //! | Fable 5.2 / Mythos 5.2        | $8.00  | $40.00 | 0.025×     |
 //! | Fable 5.1 / Mythos 5.1        | $10.00 | $50.00 | 0.025×     |
 //! | Fable 5 / Mythos 5            | $10.00 | $50.00 | 0.10×      |
-//! | Opus 5.5                      | $4.00  | $20.00 | 0.05×      |
+//! | Opus 5.5 / 5.6                | $4.00  | $20.00 | 0.05×      |
 //! | Opus 4.5 – 5                  | $5.00  | $25.00 | 0.10×      |
 //! | Opus 4 / 4.1 (and Opus 3)     | $15.00 | $75.00 | 0.10×      |
-//! | Sonnet 5.5                    | $2.00  | $10.00 | 0.05×      |
+//! | Sonnet 5.5 / 5.6              | $2.00  | $10.00 | 0.05×      |
 //! | Sonnet 5                      | $2.00  | $10.00 | 0.10×      |
 //! | Sonnet (other)                | $3.00  | $15.00 | 0.10×      |
 //! | Haiku 5.5, prompt ≤ 100k      | $0.10  | $0.50  | 0.10×      |
@@ -351,10 +351,14 @@ fn anthropic_prices(model: &str, prompt_tokens: u64) -> Option<(f64, f64)> {
         // 2026-11-12: <https://platform.claude.com/docs/en/models/fable-5-2/overview>).
         m if is_version(m, "fable-5-2") || is_version(m, "mythos-5-2") => (8.0, 40.0),
         m if m.contains("fable") || m.contains("mythos") => (10.0, 50.0),
-        m if is_version(m, "opus-5-5") => (4.0, 20.0),
+        // Opus 5.6: $4 / $20, the same as Opus 5.5 (model overview, read
+        // 2026-12-21: <https://platform.claude.com/docs/en/models/opus-5-6/overview>).
+        m if is_version(m, "opus-5-5") || is_version(m, "opus-5-6") => (4.0, 20.0),
         m if is_legacy_opus(m) => (15.0, 75.0),
         m if m.contains("opus") => (5.0, 25.0),
-        m if is_version(m, "sonnet-5-5") => (2.0, 10.0),
+        // Sonnet 5.6: $2 / $10, the same as Sonnet 5.5 (model overview, read
+        // 2026-12-21: <https://platform.claude.com/docs/en/models/sonnet-5-6/overview>).
+        m if is_version(m, "sonnet-5-5") || is_version(m, "sonnet-5-6") => (2.0, 10.0),
         // Sonnet 5: explicit base rates in the model overview (module docs).
         m if is_sonnet_5(m) => (2.0, 10.0),
         m if m.contains("sonnet") => (3.0, 15.0),
@@ -380,7 +384,8 @@ fn anthropic_prices(model: &str, prompt_tokens: u64) -> Option<(f64, f64)> {
 /// Cache-read price as a multiple of the input price
 /// (<https://platform.claude.com/docs/en/about-claude/pricing>, "Prompt
 /// caching"). The docs list 0.025×
-/// for Fable 5.1 / 5.2 and Mythos 5.1 / 5.2 and 0.05× for Opus 5.5 / Sonnet 5.5; every
+/// for Fable 5.1 / 5.2 and Mythos 5.1 / 5.2 and 0.05× for Opus 5.5 / 5.6 and
+/// Sonnet 5.5 / 5.6; every
 /// other Anthropic model uses the standard 0.1× (also the conservative default
 /// for models this table does not know). Other providers' rows use their own
 /// cached-input price over their input price (base tier).
@@ -393,7 +398,13 @@ pub fn cache_read_multiplier(model: &str) -> f64 {
         {
             0.025
         }
-        m if is_version(m, "opus-5-5") || is_version(m, "sonnet-5-5") => 0.05,
+        m if is_version(m, "opus-5-5")
+            || is_version(m, "sonnet-5-5")
+            || is_version(m, "opus-5-6")
+            || is_version(m, "sonnet-5-6") =>
+        {
+            0.05
+        }
         m if anthropic_prices(m, 0).is_some() => 0.1,
         m => provider_row(m)
             .or_else(|| estimated_row(m))
@@ -634,6 +645,8 @@ mod tests {
         for (dotted, dashed) in [
             ("opus-5.5", "opus-5-5"),
             ("sonnet-5.5", "sonnet-5-5"),
+            ("opus-5.6", "opus-5-6"),
+            ("sonnet-5.6", "sonnet-5-6"),
             ("haiku-5.5", "haiku-5-5"),
             ("fable-5.1", "fable-5-1"),
             ("fable-5.2", "fable-5-2"),
@@ -817,6 +830,8 @@ mod tests {
             ("claude-fable-5-2-20261109", 0.20),
             ("claude-opus-5-5", 0.20),
             ("claude-sonnet-5-5", 0.10),
+            ("claude-opus-5-6", 0.20),
+            ("claude-sonnet-5-6", 0.10),
             ("claude-opus-4-7", 0.50),
             ("claude-fable-5", 1.0),
             ("gpt-99-turbo", 0.30),
@@ -824,6 +839,33 @@ mod tests {
             let cost = calculate_cost(m, 0, 0, 1_000_000, 0);
             assert!((cost - want).abs() < 1e-9, "{m}: ${cost} != ${want}");
         }
+    }
+
+    /// The model overviews' price cells (read 2026-12-21): Opus 5.6 $4 / $20,
+    /// 5m write $5, 1h write $8, read $0.20; Sonnet 5.6 $2 / $10, $2.50, $4,
+    /// $0.10. Before these rows Opus 5.6 priced as generic Opus ($5 / $25,
+    /// 0.1× reads) and Sonnet 5.6 as generic Sonnet ($3 / $15).
+    #[test]
+    fn opus_5_6_and_sonnet_5_6_use_their_documented_prices() {
+        for (m, base, w5, w1, read) in [
+            ("claude-opus-5-6", 24.0, 5.0, 8.0, 0.20),
+            ("anthropic/claude-opus-5-6", 24.0, 5.0, 8.0, 0.20),
+            ("claude-sonnet-5-6", 12.0, 2.5, 4.0, 0.10),
+            ("anthropic/claude-sonnet-5-6", 12.0, 2.5, 4.0, 0.10),
+        ] {
+            let c = calculate_cost(m, 1_000_000, 1_000_000, 0, 0);
+            assert!((c - base).abs() < 1e-9, "{m}: ${c}");
+            let r = calculate_cost(m, 0, 0, 1_000_000, 0);
+            assert!((r - read).abs() < 1e-9, "{m}: read ${r}");
+            let x = calculate_cost_split(m, 0, 0, 0, 1_000_000, 0);
+            assert!((x - w5).abs() < 1e-9, "{m}: 5m ${x}");
+            let y = calculate_cost_split(m, 0, 0, 0, 0, 1_000_000);
+            assert!((y - w1).abs() < 1e-9, "{m}: 1h ${y}");
+            assert!(has_list_price(m), "{m}");
+        }
+        // A longer version is not 5.6: it keeps the family default.
+        let o = calculate_cost("claude-opus-5-60", 1_000_000, 1_000_000, 0, 0);
+        assert!((o - 30.0).abs() < 1e-9, "opus-5-60: ${o}");
     }
 
     #[test]

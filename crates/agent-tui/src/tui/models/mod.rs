@@ -1699,6 +1699,29 @@ mod tests {
         assert!(all_ids.contains(&"openrouter/google/gemma-3-27b-it"));
     }
 
+    /// The Anthropic seed rows (the Favorites view's static source) list
+    /// Opus 5.6 and Sonnet 5.6, and adding them re-tiers no existing row.
+    #[test]
+    fn anthropic_static_models_list_claude_5_6_without_retiering() {
+        let provider = dev_model_providers()
+            .into_iter()
+            .find(|provider| provider.key == "anthropic")
+            .expect("Anthropic provider");
+        let seeds = provider_static_model_seeds(&provider);
+        let tier = |id: &str| {
+            seeds
+                .iter()
+                .find(|(model_id, _, _)| model_id == id)
+                .map(|(_, _, tier)| tier.as_str())
+        };
+        assert_eq!(tier("claude-sonnet-5-5"), Some("S+"));
+        assert_eq!(tier("claude-fable-5-2"), Some("S"));
+        assert_eq!(tier("claude-fable-5-1"), Some("S"));
+        assert_eq!(tier("claude-opus-5-6"), Some("A"));
+        assert_eq!(tier("claude-sonnet-5-6"), Some("A"));
+        assert_eq!(tier("claude-opus-5-5"), Some("A"));
+    }
+
     #[test]
     fn openai_codex_static_models_have_exact_tier_labels() {
         let provider = dev_model_providers()
