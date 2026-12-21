@@ -33,7 +33,7 @@ brew install HaseebKhalid1507/tap/synaps
 synaps --version    # check it worked
 ```
 
-On Windows:
+On Windows (upgrading a running daemon? [Use the old executable for the hand-off first](docs/daemon-mode.md#upgrading-a-windows-daemon-without-a-pipe-label)):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -c "irm https://github.com/HaseebKhalid1507/SynapsCLI/releases/latest/download/synaps-installer.ps1 | iex"

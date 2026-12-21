@@ -6,6 +6,11 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **Windows daemon and session pipes check both peers** (#400). A new
+  client refuses a pipe without an integrity label, even for `daemon reload`.
+  Use the previous executable to request a graceful hand-off or stop before
+  switching binaries. See the [Windows upgrade instructions](docs/daemon-mode.md#upgrading-a-windows-daemon-without-a-pipe-label).
+  Ctrl+Break now requests a clean daemon shutdown.
 - **Two clients attaching to the same session at the same moment no longer
   get mixed up** (#457). Each attach now gets the answer to its own request.
   Before, both could be told the same client id, or each the other's, with a

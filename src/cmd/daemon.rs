@@ -690,7 +690,21 @@ async fn start(profile: Option<String>, a: StartArgs) -> anyhow::Result<()> {
 async fn status(profile: Option<String>, json: bool) -> anyhow::Result<()> {
     let paths = registry::daemon_paths(profile.as_deref());
     let alive = registry::is_alive(&paths);
-    let pong = if alive { SocketTransport::ping(&paths.sock).await.ok() } else { None };
+    let mut denied = None;
+    let pong = if alive {
+        match SocketTransport::ping(&paths.sock).await {
+            Ok(p) => Some(p),
+            // Preserve a local permission diagnostic (not an untrusted frame),
+            // notably the upgrade hint for a legacy Windows pipe.
+            Err(TransportError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                denied = Some(e.to_string());
+                None
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
     // After the Ping: the daemon puts a lost daemon.json back first.
     let info = registry::read_daemon_json(&paths);
     let state = match (info.is_some(), alive, pong.is_some()) {
@@ -711,6 +725,9 @@ async fn status(profile: Option<String>, json: bool) -> anyhow::Result<()> {
             "protocol_version": info.as_ref().map(|i| i.protocol_version),
             "profile": info.as_ref().and_then(|i| i.profile.clone()),
         });
+        if let Some(reason) = denied {
+            out["error"] = reason.into();
+        }
         // `disabled_plugins` only when the daemon reports some, so the output
         // of a daemon started without --disable-plugin is unchanged.
         if let Some(names) = pong.as_ref().map(|p| &p.disabled_plugins).filter(|n| !n.is_empty()) {
@@ -719,6 +736,9 @@ async fn status(profile: Option<String>, json: bool) -> anyhow::Result<()> {
         println!("{out}");
     } else {
         println!("daemon: {state}");
+        if let Some(reason) = denied {
+            eprintln!("daemon: {reason}");
+        }
         println!("socket: {}", paths.sock.display());
         if let Some(i) = &info {
             println!("pid: {}  version: {}  protocol: {}  started: {}", i.pid, i.daemon_version, i.protocol_version, i.started_at);

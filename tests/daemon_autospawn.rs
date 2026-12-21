@@ -499,3 +499,38 @@ fn status_without_daemon_says_auto_start() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("daemon not running"));
 }
+
+/// A live lock alone is not proof that a pipe is safe. Keep the
+/// permission diagnostic in both CLI modes rather than just "not answering".
+#[cfg(windows)]
+#[tokio::test]
+async fn status_explains_an_unlabelled_pipe() {
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    for json in [false, true] {
+        // A fresh name per invocation: a client can close its unverified
+        // pipe before the server has even issued ConnectNamedPipe.
+        let env = Env::new();
+        let paths = env.paths();
+        let _lock = registry::DaemonLock::try_acquire(&paths).unwrap().unwrap();
+        let _pipe = ServerOptions::new()
+            .first_pipe_instance(true)
+            .reject_remote_clients(true)
+            .create(agent_engine::ipc::pipe_name(&paths.sock))
+            .unwrap();
+        let mut cmd = env.cmd(&["daemon", "status"]);
+        if json {
+            cmd.arg("--json");
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let error = if json {
+            let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(value["ok"], false);
+            value["error"].as_str().unwrap().to_owned()
+        } else {
+            String::from_utf8(out.stderr).unwrap()
+        };
+        assert!(error.contains("no integrity label") && error.contains("daemon reload --exe"), "{error}");
+    }
+}

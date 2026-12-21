@@ -22,7 +22,7 @@ use serial_test::serial;
 use synaps_cli::{LlmEvent, StreamEvent};
 
 /// Prompts through the stream's `SecretPromptHandle`; reports the length
-/// only (copy of `session_actor_differential.rs::PromptFixtureTool`).
+/// only (copy of `session_actor_driver.rs::PromptFixtureTool`).
 struct PromptFixtureTool;
 
 #[async_trait::async_trait]
@@ -41,15 +41,14 @@ impl agent_engine::Tool for PromptFixtureTool {
     }
     async fn execute(&self, _params: agent_engine::Value, ctx: agent_engine::ToolContext) -> agent_engine::Result<String> {
         let handle = ctx.capabilities.secret_prompt.expect("the actor passes its SecretPromptHandle to the stream");
-        Ok(match handle.prompt("Secret".into(), "enter secret".into()).await {
+        Ok(match handle.secret("Secret".into(), "enter secret".into()).await {
             Some(v) => format!("answered:{}", v.len()),
             None => "cancelled".to_string(),
         })
     }
 }
 
-/// One Anthropic SSE reply that calls tool `name` (copy of
-/// `session_actor_differential.rs::sse_tool_call`).
+/// One Anthropic SSE reply that calls tool `name` with no arguments.
 fn sse_tool_call(name: &str, id: &str) -> &'static str {
     Box::leak(
         format!(
@@ -132,17 +131,36 @@ async fn a_pending_prompt_survives_reattach_and_is_answered_over_the_endpoint() 
         unreachable!()
     };
     assert_eq!(req.title, "Secret");
+    assert_eq!(req.kind, PromptKind::Secret);
 
     // The only client leaves; the prompt stays pending (abandon window: 1 h by default).
     a.send_from_self(SessionCommand::Detach { client: a.client_id() }).await.unwrap();
     drop(a);
 
+    // Sending Detach only queues a frame. Observe the actor with no clients
+    // before reconnecting, not two overlapping connections racing for input.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let meta = d.state.session_metas().into_iter().find(|m| m.id == sid).expect("session still live");
+            if meta.clients == 0 {
+                assert_eq!(meta.input_owner, None);
+                assert_eq!(meta.awaiting_input, 1, "prompt pending without a client");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the first client never detached");
+
     let conn = SocketTransport::connect(&paths.sock, Hello::new(ClientKind::Attach)).await.unwrap();
     let (mut b, snap) =
         SocketTransport::attach(conn, Attach::Existing { session_id: sid, mode: AttachMode::Mirror }).await.unwrap();
+    assert_eq!(snap.input_owner, Some(b.client_id()), "new client owns exclusive input");
     assert_eq!(snap.pending_prompts.len(), 1, "the prompt survives the detach");
     assert_eq!(snap.pending_prompts[0].id, req.id);
     assert_eq!(snap.pending_prompts[0].title, "Secret");
+    assert_eq!(snap.pending_prompts[0].kind, PromptKind::Secret);
 
     b.send_from_self(SessionCommand::Answer { prompt_id: req.id, value: Some("s3cret".into()) }).await.unwrap();
     let SessionEventWire::Stream(StreamEvent::Llm(LlmEvent::ToolResult { result, .. })) =

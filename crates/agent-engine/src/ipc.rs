@@ -9,9 +9,9 @@
 //!   the path. The pipe carries what the socket's file mode carries on Unix:
 //!   - the server instances get an owner-only DACL (this user and SYSTEM)
 //!     and refuse remote clients — the 0600 analogue; and
-//!   - a client refuses a server process that does not run as this user —
-//!     the 0700-dir analogue: no other account can squat the name while no
-//!     daemon is serving it.
+//!   - both peers check the user and reject confined tokens. The server
+//!     checks the writer's integrity; the client requires a mandatory
+//!     integrity label on the pipe before sending anything.
 //!
 //! Read halves report a peer that went away as EOF on both platforms (named
 //! pipes surface it as `BrokenPipe`), so frame readers keep one EOF path.
@@ -437,6 +437,10 @@ mod imp {
             /// pipe as a lower-integrity squatter would.
             pub fn labelled(sid: &str, integrity: u32) -> io::Result<Self> {
                 let sddl = format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})S:(ML;;NWNR;;;S-1-16-{integrity})");
+                Self::from_sddl(&sddl)
+            }
+
+            pub(super) fn from_sddl(sddl: &str) -> io::Result<Self> {
                 let sddl: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
                 let mut sd: PSECURITY_DESCRIPTOR = null_mut();
                 // SAFETY: NUL-terminated SDDL; sd receives a LocalAlloc'd descriptor.
@@ -569,7 +573,12 @@ mod imp {
             };
             match pipe_label(pipe as HANDLE) {
                 Err(e) => Err(refuse(format!("has an integrity label that cannot be read ({e})"))),
-                Ok(None) => Err(refuse("carries no integrity label (not a pipe this daemon created)".into())),
+                Ok(None) => Err(refuse(
+                    "carries no integrity label. If upgrading a known older daemon, use the previous \
+                     executable for `daemon reload --exe <new-path>` or `daemon stop` first; \
+                     otherwise verify the server before proceeding"
+                        .into(),
+                )),
                 Ok(Some(rid)) if rid < min => {
                     Err(refuse(format!("was created at integrity {rid:#x}, below the {min:#x} this client requires")))
                 }
@@ -639,6 +648,38 @@ mod imp {
                 return Err(io::Error::last_os_error());
             }
             Ok(buf)
+        }
+
+        /// A restricted child must pass a second access check on startup,
+        /// including the runner's window station and desktop. Their ACLs may
+        /// grant the logon SID, not the account or any fixed well-known SID.
+        #[cfg(test)]
+        pub(super) fn startup_groups(token: HANDLE) -> io::Result<Vec<String>> {
+            use windows_sys::Win32::Security::{TokenGroups, SID_AND_ATTRIBUTES, TOKEN_GROUPS};
+            const ENABLED: u32 = 0x04; // SE_GROUP_ENABLED (winnt.h)
+            let buf = token_info(token, TokenGroups)?;
+            let size = std::mem::size_of_val(buf.as_slice());
+            let offset = std::mem::offset_of!(TOKEN_GROUPS, Groups);
+            if size < offset {
+                return Err(io::Error::other("missing token group count"));
+            }
+            let groups = buf.as_ptr().cast::<TOKEN_GROUPS>();
+            // SAFETY: the aligned token buffer contains the fixed header.
+            let count = unsafe { (*groups).GroupCount } as usize;
+            if count > (size - offset) / std::mem::size_of::<SID_AND_ATTRIBUTES>() {
+                return Err(io::Error::other("invalid token group count"));
+            }
+            // SAFETY: TokenGroups returns `count` entries in this variable-size
+            // array. Both the entries and their SIDs live in `buf` until copied.
+            let entries = unsafe {
+                let first = buf.as_ptr().cast::<u8>().add(offset).cast::<SID_AND_ATTRIBUTES>();
+                std::slice::from_raw_parts(first, count)
+            };
+            entries
+                .iter()
+                .filter(|g| g.Attributes & ENABLED != 0)
+                .map(|g| sid_string(g.Sid))
+                .collect()
         }
 
         /// A token's user SID, integrity RID, and whether it is confined.
@@ -1193,13 +1234,10 @@ mod imp {
             })
         }
 
-        /// A primary token made from this process's own, restricted to this
-        /// user's SID and `groups` (restricting SIDs): same user, same
-        /// integrity, and every access check it faces is also run against
-        /// those SIDs, so with the user's SID among them it passes the pipe's
-        /// DACL and label. What `CreateRestrictedToken` sandboxes (browsers,
-        /// Chrome-style launchers) build, and needs no privilege.
-        fn restricted_primary(groups: &[&str]) -> io::Result<OwnedHandle> {
+        /// Same user and integrity. The thread fixture needs only the user's
+        /// SID for the pipe DACL. The child process also needs its startup
+        /// groups; these are *restricting* SIDs, not new group memberships.
+        fn restricted_primary(for_child: bool) -> io::Result<OwnedHandle> {
             let mut process_token: HANDLE = null_mut();
             // SAFETY: the pseudo-handle and an out-pointer. The new token's handle has the access
             // this one has, and `CreateProcessAsUserW` wants TOKEN_ASSIGN_PRIMARY on it.
@@ -1208,13 +1246,23 @@ mod imp {
             }
             // SAFETY: a token handle we own.
             let process_token = unsafe { OwnedHandle::from_raw_handle(process_token) };
-            let user = win::current_user_sid()?;
-            let sids: Vec<Sid> = std::iter::once(user.as_str()).chain(groups.iter().copied()).map(Sid::parse).collect();
+            let mut sids = vec![Sid::parse(&win::current_user_sid()?)];
+            if for_child {
+                let groups = win::startup_groups(process_token.as_raw_handle() as HANDLE)?;
+                sids.extend(groups.iter().map(|sid| Sid::parse(sid)));
+                // Allow resources explicitly granted to Restricted Code.
+                sids.push(Sid::parse("S-1-5-12"));
+            }
             let restrict: Vec<SID_AND_ATTRIBUTES> = sids.iter().map(|s| SID_AND_ATTRIBUTES { Sid: s.0, Attributes: 0 }).collect();
             let mut restricted: HANDLE = null_mut();
+            // Keep the child least-privileged even when the runner is elevated.
+            let flags = if for_child { windows_sys::Win32::Security::DISABLE_MAX_PRIVILEGE } else { 0 };
             // SAFETY: a valid token with TOKEN_DUPLICATE; the restricting SIDs outlive the call.
             if unsafe {
-                CreateRestrictedToken(process_token.as_raw_handle() as HANDLE, 0, 0, null(), 0, null(), restrict.len() as u32, restrict.as_ptr(), &mut restricted)
+                CreateRestrictedToken(
+                    process_token.as_raw_handle() as HANDLE, flags, 0, null(), 0, null(),
+                    restrict.len() as u32, restrict.as_ptr(), &mut restricted,
+                )
             } == 0
             {
                 return Err(io::Error::last_os_error());
@@ -1226,7 +1274,7 @@ mod imp {
         /// [`restricted_primary`] with only the user's SID, duplicated for
         /// impersonation: what a thread wears to act as such a client.
         pub(crate) fn restricted_token() -> io::Result<OwnedHandle> {
-            let restricted = restricted_primary(&[])?;
+            let restricted = restricted_primary(false)?;
             let mut dup: HANDLE = null_mut();
             // SAFETY: a valid token; dup receives an impersonation token a thread can wear.
             if unsafe { DuplicateTokenEx(restricted.as_raw_handle() as HANDLE, TOKEN_QUERY | TOKEN_IMPERSONATE, null(), SecurityImpersonation, TokenImpersonation, &mut dup) } == 0 {
@@ -1325,15 +1373,32 @@ mod imp {
         async fn an_unlabelled_server_is_refused() {
             let (_d, path) = endpoint();
             let name = pipe_name(&path);
-            let _plain = ServerOptions::new().first_pipe_instance(true).create(&name).unwrap();
-            let client = ClientOptions::new().open(&name).unwrap();
-            match win::pipe_label(client.as_raw_handle() as HANDLE).unwrap() {
-                None => {
-                    let e = win::verify_server_integrity(client.as_raw_handle(), 0x2000).unwrap_err();
-                    assert!(e.to_string().contains("no integrity label"), "{e}");
+            // The previous daemon's exact owner-only descriptor, not the
+            // system default. Exercise the real client path, before Hello.
+            let sid = win::current_user_sid().unwrap();
+            let legacy = win::PipeSecurity::from_sddl(&format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})"))
+                .unwrap()
+                .create(ServerOptions::new().first_pipe_instance(true).reject_remote_clients(true), &name)
+                .unwrap();
+            let e = connect(&path).await.expect_err("unlabelled legacy pipe must be refused");
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+            let message = e.to_string();
+            assert!(message.contains("no integrity label") && message.contains("daemon reload --exe"), "{message}");
+            // An upgrade hint is not a fallback to the old security policy.
+            // Once the old endpoint is gone a labelled replacement works.
+            drop(legacy);
+            // Windows can keep the name until pending IO closes out.
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let _new = loop {
+                match Listener::bind(&path) {
+                    Ok(listener) => break listener,
+                    Err(e) if e.kind() == io::ErrorKind::PermissionDenied && Instant::now() < deadline => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(e) => panic!("replace legacy pipe: {e}"),
                 }
-                Some(rid) => skipped(&format!("a default pipe of this process carries the label {rid:#x}: nothing to test")),
-            }
+            };
+            connect(&path).await.expect("labelled replacement");
         }
 
         /// The label ACE parse trusts nothing it can check: it takes only a
@@ -1444,16 +1509,8 @@ mod imp {
         async fn a_server_process_with_a_restricted_token_is_refused() {
             let (_d, path) = endpoint();
             let me = win::current_process_identity().unwrap();
-            // The user, and the groups system files are readable by: a
-            // restricted process starts only if its restricting SIDs pass the
-            // file checks too.
-            let token = match restricted_primary(&["S-1-1-0", "S-1-5-32-545", "S-1-5-11", "S-1-5-12"]) {
-                Ok(t) => t,
-                Err(e) => {
-                    skipped(&format!("CreateRestrictedToken: {e}"));
-                    return;
-                }
-            };
+            let token = restricted_primary(true).expect("create restricted server token");
+            assert!(win::token_is_restricted(token.as_raw_handle() as HANDLE).unwrap());
             let exe = std::env::current_exe().unwrap();
             let mut cmd: Vec<u16> = format!(
                 "\"{}\" --exact ipc::imp::security_tests::restricted_token_server_child --nocapture \"SERVER_ENDPOINT:{}\" SERVER_SID:{} SERVER_IL:{}",
@@ -1472,10 +1529,7 @@ mod imp {
             let started = unsafe {
                 CreateProcessAsUserW(token.as_raw_handle() as HANDLE, null(), cmd.as_mut_ptr(), null(), null(), 0, CREATE_NO_WINDOW, null(), null(), &si, &mut pi)
             };
-            if started == 0 {
-                skipped(&format!("cannot start a process with a restricted token: {}", io::Error::last_os_error()));
-                return;
-            }
+            assert_ne!(started, 0, "start restricted server: {}", io::Error::last_os_error());
             // SAFETY: the handles CreateProcessAsUserW returned, which we own.
             let (child, _thread) = unsafe { (OwnedHandle::from_raw_handle(pi.hProcess), OwnedHandle::from_raw_handle(pi.hThread)) };
             let child = KillOnDrop(child);
@@ -1487,10 +1541,8 @@ mod imp {
                         // SAFETY: a process handle we own.
                         let known = unsafe { GetExitCodeProcess(child.0.as_raw_handle() as HANDLE, &mut code) };
                         // 259 = STILL_ACTIVE.
-                        if known != 0 && code != 259 {
-                            skipped(&format!("the restricted-token process exited with {code:#x} before it served the pipe"));
-                            return;
-                        }
+                        assert_ne!(known, 0, "query restricted server exit: {}", io::Error::last_os_error());
+                        assert_eq!(code, 259, "restricted server exited with {code:#x} before serving the pipe");
                         assert!(Instant::now() < deadline, "the restricted-token process never bound the pipe");
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
@@ -1499,6 +1551,7 @@ mod imp {
             };
             let e = result.expect_err("a server with a restricted token must be refused");
             assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+            assert!(e.to_string().contains(&format!("served by pid {},", pi.dwProcessId)), "{e}");
             assert!(e.to_string().contains("restricted or AppContainer"), "{e}");
         }
     }

@@ -1013,18 +1013,56 @@ never runs `lapse_by_secs` as a timer. It asks again on `Done`, `SettingChanged`
 The daemon runs natively on Windows 10/11. The protocol, sessions, pins and
 reload-state are the same; the operating-system pieces differ:
 
+### Upgrading a Windows daemon without a pipe label
+
+Clients now refuse unlabelled pipes **before sending Hello**, including for
+`daemon status`, `daemon stop`, `daemon reload` and session events. A protocol
+version of 3 on both binaries is not enough. `daemon status` prints the
+permission error on stderr (`error` with `--json`, exit 1). If the server is
+unexpected, verify who started it before doing anything else. Never trust a
+path from the error or run an unfamiliar executable.
+
+For a known older daemon, keep its **previous, trusted executable** and put
+the new executable alongside it. Use the same Windows account, elevation,
+profile (`--profile` if set) and runtime directory. Let active turns and
+workers finish and resolve prompts first. For example, in PowerShell:
+
+```powershell
+.\synaps-old.exe daemon sessions --json
+.\synaps-old.exe daemon reload --exe (Resolve-Path .\synaps-new.exe).Path --drain-secs 90 --json
+.\synaps-new.exe daemon status --json
+.\synaps-new.exe daemon sessions --json
+```
+
+The **old** client requests the checkpoint and hand-off. Wait for it to
+finish. Check `ok`, the new PID, incremented generation in the reload result,
+and the saved journal IDs before switching clients. Reattach with the new
+client; session events use the new pipes too. If the hand-off fails, check
+which daemon is answering before retrying. Do not use `stop --force` as a
+migration shortcut: it can kill the process tree without a checkpoint.
+
+Alternatively, use the **old** executable's `daemon stop` and wait for it to
+exit before installing the new one. Start it with `daemon --detach` and
+resume saved sessions with `attach --continue <id>`; stop/start is not a live
+reload. To roll back, drain and gracefully stop with the **running** version,
+then start the trusted previous version against compatible saved data. Reload
+refuses downgrades. Keep a backup of your saved sessions before upgrading.
+
+### Windows transport and lifecycle
+
 - **Endpoint.** `daemon.sock` is a named pipe, `\\.\pipe\synaps-daemon-<hash>`,
   the hash taken from the path's canonical, lower-cased form
   (`crates/agent-engine/src/ipc.rs`). Nothing is created on disk at the path.
   Its instances get a protected DACL granting this user and SYSTEM only, and
-  refuse remote clients. A client refuses a pipe whose server process runs
-  as another user, so no other account can squat the name while no daemon
-  serves it. This is what the 0600 socket, the 0700 dir and the peer-uid
-  check do on Unix; the file modes under Files above are Unix-only.
+  refuse remote clients. Each end checks the user SID and rejects restricted
+  and AppContainer tokens. The server checks the writer after the first read,
+  before replying, and refuses lower-integrity clients. The client requires
+  a readable mandatory label at least as high as its own integrity, capped
+  at Medium (so an elevated client can use its user's Medium daemon).
+  These checks are in addition to the DACL. The file modes above are Unix-only.
   Per-session event endpoints (`synaps send --session`) are pipes too,
   `\\.\pipe\synaps-session-<hash>` of the card's `socket_path`, with the
-  same owner-only DACL and remote refusal, and `synaps send` refuses one
-  served by another user.
+  same DACL, label and peer checks.
 - **Spawn.** `--detach` and auto-spawn start `daemon --foreground` with a
   hidden console (so tool commands never pop a window), in its own process
   group (Ctrl+C in the terminal never reaches it), outside the caller's job
@@ -1044,7 +1082,9 @@ reload-state are the same; the operating-system pieces differ:
   serving, as after a failed exec. `--exe` is canonicalised but not checked
   for owner or mode.
 - **Stop.** There is no SIGTERM: the `Shutdown` frame is the graceful path,
-  and the daemon stops on Ctrl+C in a foreground console. `daemon stop
+  and Ctrl+C and Ctrl+Break initiate shutdown. For console close, logoff and
+  system shutdown, the daemon removes its registration early; Windows may
+  end the process before all sessions have finished saving. `daemon stop
   --force` runs `taskkill /PID <pid> /T /F` (the daemon and its children:
   MCP servers, shells) when the daemon is still alive after 10 s, then waits
   up to 5 s more.
