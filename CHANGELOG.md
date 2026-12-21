@@ -6,6 +6,10 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **Codex retries an overloaded server before output starts.** If an accepted
+  request fails in the response stream, Synaps retries that request with the
+  same account and backoff budget, without rerunning completed tools. If the
+  model already produced output, Synaps reports the overload instead.
 - **Windows daemon and session pipes check both peers** (#400). A new
   client refuses a pipe without an integrity label, even for `daemon reload`.
   Use the previous executable to request a graceful hand-off or stop before
