@@ -54,6 +54,10 @@ pub struct ScriptedTransport {
     client_input: agent_engine::session::ClientInput,
     /// `addressed_replies()`; `true` unless a test plays an older daemon.
     addressed_replies: bool,
+    /// `interactive_plugin_commands()` and the reply an interactive plugin
+    /// command gets ([`Self::with_interactive_reply`]); `None` plays a
+    /// daemon without the feature.
+    interactive_reply: Option<serde_json::Value>,
 }
 
 impl ScriptedTransport {
@@ -112,6 +116,7 @@ impl ScriptedTransport {
             input_owner: Some(ClientId(1)),
             client_input: agent_engine::session::ClientInput::wire_default(),
             addressed_replies: true,
+            interactive_reply: None,
         }
     }
 
@@ -124,6 +129,13 @@ impl ScriptedTransport {
     }
 
     /// Who may drive (`client_input()`), as the attach snapshot says.
+    /// Play a daemon with `interactive_plugin_commands`: an interactive
+    /// plugin command is answered `reply`.
+    pub fn with_interactive_reply(mut self, reply: serde_json::Value) -> Self {
+        self.interactive_reply = Some(reply);
+        self
+    }
+
     /// Play a daemon without `addressed_replies` (it broadcasts replies).
     pub fn with_addressed_replies(mut self, on: bool) -> Self {
         self.addressed_replies = on;
@@ -367,6 +379,14 @@ impl ScriptedTransport {
                 // Test seam: the command is looked up in the scripted
                 // registry the test installed via `plugin_commands`.
                 let value = match self.plugin_command(&plugin, &name) {
+                    Some(command)
+                        if matches!(
+                            command.backend,
+                            synaps_cli::skills::registry::RegisteredPluginCommandBackend::Interactive { .. }
+                        ) && self.interactive_reply.is_some() =>
+                    {
+                        self.interactive_reply.clone().unwrap_or_default()
+                    }
                     Some(command) => {
                         match synaps_cli::skills::commands::execute_plugin_command_with_tools(
                             &command,
@@ -551,5 +571,8 @@ impl ClientTransport for ScriptedTransport {
     }
     fn addressed_replies(&self) -> bool {
         self.addressed_replies
+    }
+    fn interactive_plugin_commands(&self) -> bool {
+        self.interactive_reply.is_some()
     }
 }
