@@ -147,17 +147,33 @@ pub fn self_snapshot() -> SelfMem {
 }
 
 /// Ask jemalloc to purge every arena's dirty/muzzy pages back to the OS —
-/// the manual `malloc_trim` equivalent. No-op on builds without jemalloc.
-pub fn purge_arenas() {
+/// the manual `malloc_trim` equivalent. No-op `Ok` on builds without jemalloc.
+pub fn purge_arenas() -> MallctlResult {
     #[cfg(all(unix, not(target_env = "musl")))]
     {
-        // MALLCTL_ARENAS_ALL = 4096; `arena.<i>.purge` is a void mallctl
-        // (jemalloc rejects a non-null newp), so issue it as a zero-length read.
-        let _ = unsafe { tikv_jemalloc_ctl::raw::read::<()>(b"arena.4096.purge\0") };
+        // MALLCTL_ARENAS_ALL = 4096. `arena.<i>.purge` neither reads nor
+        // writes: jemalloc answers EPERM unless all four pointers are null
+        // and `newlen` is 0, which `tikv_jemalloc_ctl::raw` cannot express.
+        // SAFETY: the name is a NUL-terminated C string that outlives the
+        // call, and with null `oldp`/`oldlenp`/`newp` and `newlen` 0 jemalloc
+        // dereferences nothing else.
+        let rc = unsafe {
+            tikv_jemalloc_sys::mallctl(
+                c"arena.4096.purge".as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 {
+            return Err(mallctl_err("arena.4096.purge", std::io::Error::from_raw_os_error(rc)));
+        }
     }
+    Ok(())
 }
 
-/// Outcome of one mallctl write, for the ladder line (never fatal).
+/// Outcome of one mallctl call, for the ladder line (never fatal).
 pub type MallctlResult = std::result::Result<(), String>;
 
 #[cfg(all(unix, not(target_env = "musl")))]
@@ -844,7 +860,57 @@ mod tests {
         assert!(s.rss_kb > 0);
         assert!(s.rss_anon_kb > 0);
         assert!(s.threads >= 1);
-        // The value must not panic; jemalloc fields are zero on non-jemalloc builds.
-        purge_arenas();
+        // Builds without jemalloc still call the purge: it must be a no-op `Ok`.
+        #[cfg(not(all(unix, not(target_env = "musl"))))]
+        assert_eq!(purge_arenas(), Ok(()));
+    }
+
+    /// Reads one `size_t` jemalloc statistic after refreshing the stats epoch.
+    #[cfg(all(unix, not(target_env = "musl")))]
+    fn jemalloc_stat(name: &[u8]) -> usize {
+        tikv_jemalloc_ctl::epoch::advance().unwrap();
+        unsafe { tikv_jemalloc_ctl::raw::read(name) }.unwrap()
+    }
+
+    /// The purge must drain the dirty pages, not merely return 0. The test binary's
+    /// global allocator is the system one, so this allocates through jemalloc
+    /// by hand: nothing else in the process dirties its arenas, and this is
+    /// the only test that purges them.
+    #[cfg(all(unix, not(target_env = "musl")))]
+    #[test]
+    fn purge_arenas_runs_and_drains_dirty_pages() {
+        // 1 MiB blocks: too big for the thread cache, too small for the
+        // oversize arena (which purges on free), so freeing leaves them dirty.
+        const BLOCK: usize = 1 << 20;
+        const BLOCKS: usize = 64;
+        let page: usize = unsafe { tikv_jemalloc_ctl::raw::read(b"arenas.page\0") }.unwrap();
+        let freed_pages = BLOCK * BLOCKS / page;
+
+        let blocks: Vec<*mut u8> = (0..BLOCKS)
+            .map(|_| {
+                let p = unsafe { tikv_jemalloc_sys::malloc(BLOCK) }.cast::<u8>();
+                assert!(!p.is_null());
+                // Touch every page so it is resident, hence dirty once freed.
+                unsafe { p.write_bytes(0xA5, BLOCK) };
+                p
+            })
+            .collect();
+        for p in blocks {
+            unsafe { tikv_jemalloc_sys::free(p.cast()) };
+        }
+
+        let dirty_before = jemalloc_stat(b"stats.arenas.4096.pdirty\0");
+        assert!(
+            dirty_before >= freed_pages / 2,
+            "setup: expected about {freed_pages} dirty pages before the purge, got {dirty_before}"
+        );
+
+        assert_eq!(purge_arenas(), Ok(()));
+
+        let dirty_after = jemalloc_stat(b"stats.arenas.4096.pdirty\0");
+        assert!(
+            dirty_after < freed_pages / 8,
+            "purge left {dirty_after} of {dirty_before} dirty pages"
+        );
     }
 }

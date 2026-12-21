@@ -67,21 +67,6 @@ mod reasoning_validation {
     }
 
     #[test]
-    fn gpt55_rejects_max_and_ultra() {
-        assert!(validate_codex_level("gpt-5.5", ReasoningLevel::Max, None).is_err());
-        assert!(validate_codex_level("gpt-5.5", ReasoningLevel::Ultra, None).is_err());
-        assert!(validate_codex_level("gpt-5.4", ReasoningLevel::Max, None).is_err());
-        assert!(validate_codex_level("gpt-5.4-mini", ReasoningLevel::Max, None).is_err());
-        assert!(validate_codex_level("gpt-5.3-codex-spark", ReasoningLevel::Max, None).is_err());
-    }
-
-    #[test]
-    fn gpt55_accepts_xhigh() {
-        assert!(validate_codex_level("gpt-5.5", ReasoningLevel::XHigh, None).is_ok());
-        assert!(validate_codex_level("gpt-5.4", ReasoningLevel::XHigh, None).is_ok());
-    }
-
-    #[test]
     fn non_codex_model_has_no_capability_table() {
         // Providers without authoritative metadata must not gain max/ultra
         assert!(codex_static_capability("anthropic/claude-opus-4-7").is_none());

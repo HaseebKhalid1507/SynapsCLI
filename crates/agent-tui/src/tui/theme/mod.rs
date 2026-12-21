@@ -674,6 +674,9 @@ pub(crate) fn clear_ext_theme_tokens(ext_id: &str) {
 /// that doesn't match — malformed entries should be skipped, not crash.
 fn parse_hex_color(s: &str) -> Option<Color> {
     let s = s.trim().trim_start_matches('#');
+    if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     match s.len() {
         6 => {
             let r = u8::from_str_radix(&s[0..2], 16).ok()?;
@@ -928,6 +931,33 @@ pub(crate) fn set_theme(theme: Theme) {
 #[cfg(test)]
 mod theme_tests {
     use super::*;
+
+    /// A theme-file value of 6 or 3 bytes that are not ASCII hex digits is
+    /// skipped instead of crashing the TUI.
+    #[test]
+    fn theme_hex_color_with_non_ascii_bytes_is_skipped() {
+        assert_eq!(parse_hex_color("#1\u{e9}345"), None, "6 bytes");
+        assert_eq!(parse_hex_color("#\u{e9}1"), None, "3 bytes");
+    }
+
+    /// `from_str_radix` takes a leading `+`; a hex colour must not.
+    #[test]
+    fn theme_hex_color_rejects_a_sign() {
+        assert_eq!(parse_hex_color("+f+f+f"), None);
+    }
+
+    /// The forgiving forms a theme file has always accepted still parse the same.
+    #[test]
+    fn theme_hex_color_accepts_long_short_bare_and_padded_forms() {
+        let red = Some(Color::Rgb(255, 0, 0));
+        for ok in ["#ff0000", "ff0000", "#f00", "f00", "  #F00 ", "#FF0000"] {
+            assert_eq!(parse_hex_color(ok), red, "{ok:?}");
+        }
+        assert_eq!(parse_hex_color("#a1b"), Some(Color::Rgb(0xaa, 0x11, 0xbb)));
+        for bad in ["", "#", "#ff00", "#gg0000", "red"] {
+            assert_eq!(parse_hex_color(bad), None, "{bad:?}");
+        }
+    }
 
     /// `SYNAPS_THEME=<name>` picks a theme (trimmed); unset, empty or an
     /// unknown name gives `None`, so `load_theme_from_config` falls through

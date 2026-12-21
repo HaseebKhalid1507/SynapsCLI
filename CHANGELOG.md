@@ -2,6 +2,118 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- **Two clients attaching to the same session at the same moment no longer
+  get mixed up** (#457). Each attach now gets the answer to its own request.
+  Before, both could be told the same client id, or each the other's, with a
+  snapshot built for the other client. Disconnecting one could then detach
+  the other and take its input, and a refused attach could be reported to a
+  client whose attach had worked. This was most likely when several clients
+  reconnected to a parked session at once, for example after a daemon
+  reload. Nothing changes on the socket: no new field and no new protocol
+  version.
+- **An attach that times out or loses its answer no longer leaves a client
+  attached with nobody using it.** If the daemon gives up waiting for a
+  session to load, the session attaches nobody for that request when it gets
+  to it. If the session had already attached the client but the answer never
+  reached the waiting connection, that client is detached. If the session is too
+  busy to take the detach, the daemon keeps trying for half a second; only
+  if the session is still too busy after that does the client stay attached.
+- **A connection can no longer wait forever for the answer to its attach.**
+  Once its time is up it waits at most 2 more seconds for an answer the
+  session had already started, and it fails at once when it can tell the
+  answer was dropped from a backed-up event stream.
+- **An owned session whose creator gave up on the attach ends at once**
+  instead of waiting out the re-bind grace for a creator that is not coming.
+- **Request trace: a retried request keeps the record of its failed
+  attempt.** The trace writer saved the newest record of a request in place
+  of each one waiting in its queue, so when it was behind by one record
+  (storage a few milliseconds slower than the retry) the failed first
+  attempt was written as a second copy of the attempt that followed it:
+  `request-trace.jsonl` and `synaps trace export` showed the retry twice and
+  the failure, with its HTTP status, not at all. Each attempt now writes its
+  own record.
+- **An extension widget or theme file with a non-ASCII colour value no
+  longer crashes the TUI.** A colour such as `#1é345` closed the TUI at
+  once. It is now skipped like any other invalid colour.
+- **A Bedrock reply that included one very large piece of output, such as a
+  big tool call, no longer fails partway through with an upstream error.**
+- `/sessions` and the other `synaps chat` / `synaps attach` lines that show a
+  short session id no longer crash when the id is short or not plain ASCII.
+- Tab-completing a slash command no longer crashes the TUI when the matching
+  commands differ at an accented or other non-ASCII letter.
+- **Freeing memory back to the system now actually happens.** When a session
+  parked, when you ran `synaps daemon purge`, and when an attached TUI went
+  idle, Synaps asked its allocator to hand unused memory back, and the request
+  was silently refused every time. Memory came back only on the allocator's
+  own schedule, about a second or two later in the daemon. Now it is returned
+  on the spot, and the daemon logs a refusal instead of hiding it.
+- **`forget` context from `before_message` is shown once, not on every
+  request of the turn.** Since 0.13.0 a `"forget": true` part (Axel's
+  recall, the agent-comms peers line) was appended to the newest message of
+  every request of a turn. After the first tool call that message is the
+  tool results, so the model read the block as a new user message with no
+  words in it, said so ("the user's message came through empty"), and
+  started its work over, round after round. A `forget` part is now shown
+  once, with the message the hook ran for: in the request that first
+  carries that message, and that request's retries. It is not repeated on
+  later requests of the turn, is never stored, and the marker is saved as
+  before. A steer's request shows the steer's own `forget` parts only.
+  Requests after a tool call carry no `forget` content, which also stops
+  the block being re-sent as uncached input on every round. Saved parts
+  are unchanged: they stay on the message and visible for the whole turn.
+
+### Changed
+
+- **For crates that use `synaps-engine`:** `SessionCommand::Attach` has a
+  new `ticket` field (write `ticket: None` in struct literals), and
+  `Audience` has a new `Attach` variant.
+
+### Upgrade notes
+
+- **Extensions that use `"forget": true`:** the model now reads that
+  content before its first reply to the message and not again in the tool
+  rounds that follow. Send what it must still see many tool calls later as
+  a saved part (the default). Nothing changes on the wire: the
+  `inject.forget` feature, the result shape and the marker text are the
+  same.
+### Added
+
+- **GPT-6.3 Astra, GPT-6.1 Terra and GPT-6 Sol join the Codex models.**
+  Their reasoning levels, defaults and image input follow the live Codex
+  catalog (GPT-6.3 Astra also takes audio). GPT-6.3 Astra is handled like
+  GPT-6.2: Off is sent as `low`, the system prompt is the first developer
+  message, and its window is 1,050,000 tokens. The Codex catalog is now
+  requested as client 0.177.1, the first version that lists GPT-6.3 Astra.
+  GPT-6.3 Astra, GPT-6.2 Astra, GPT-6.2 Sol, GPT-6.1 Terra, GPT-6 Sol and
+  GPT-6 Luna are priced at OpenAI's list price.
+
+### Changed
+
+- **Claude Sonnet 5.5 is the default model** (was Sonnet 4.6) and joins the
+  Anthropic models: adaptive thinking, image and PDF input, and a 1M window
+  with `context_window = 1m`. A chat with a `model` set is unchanged; one
+  with no `model` set moves from budgeted thinking to adaptive thinking.
+
+- **GPT-6.2 Astra defaults to low reasoning**, as the live Codex catalog
+  says (was medium). GPT-5.6 Sol is priced at $5 / $30 now that its
+  promotional price has ended.
+
+### Removed
+
+- **GPT-5.5, GPT-5.4, GPT-5.4 Mini and GPT-5.3-Codex-Spark are no longer
+  offered for `openai-codex`.** The Codex backend rejects them for ChatGPT
+  accounts (`model_not_found`). Their GitHub Copilot rows are unchanged.
+  A config, `subagent_model` or saved session that names one of them now
+  fails before sending at any named reasoning level ("no capability
+  metadata"); switch it to another Codex model. A quota-keeper set up with
+  the previously documented `--model gpt-5.4-mini` now fails at startup and,
+  under systemd's `Restart=on-failure`, restarts every 30 seconds: change the
+  drop-in to `--model gpt-6-luna`.
+
 ## [0.13.0] — 2026-11-27
 
 Several clients can share a daemon session safely: a reply reaches only the

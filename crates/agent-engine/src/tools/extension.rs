@@ -302,6 +302,7 @@ done"#,
             None,
             None,
             &Default::default(),
+            None,
         );
         worker.memory_backend_for_test()
     }
