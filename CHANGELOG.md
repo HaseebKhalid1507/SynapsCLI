@@ -82,6 +82,12 @@ All notable changes to this project will be documented in this file.
   same.
 ### Added
 
+- `synaps daemon --disable-plugin NAME` (repeatable) starts the daemon
+  without one plugin for this launch only, as if it were in
+  `disabled_plugins`, without changing the config. `--detach` and
+  `daemon reload` keep it; `daemon status` and `pong` report it when set.
+  See [docs/daemon-mode.md](docs/daemon-mode.md#starting-without-a-plugin---disable-plugin).
+
 - **Plugin commands and keybinds work in the daemon TUI.** The TUI on the
   daemon socket (`synaps`, `synaps --attach`) now reads the plugin
   manifests when it attaches, so plugin slash commands and plugin

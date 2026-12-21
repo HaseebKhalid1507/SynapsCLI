@@ -282,8 +282,9 @@ async fn register_loaded(
     Arc<CommandRegistry>,
     Arc<std::sync::RwLock<keybinds::KeybindRegistry>>,
 ) {
-    let skills = config::filter_disabled(skills, &config.disabled_plugins, &config.disabled_skills);
-    let (plugins, kb_registry) = enabled_plugins_and_keybinds(plugins, config);
+    let disabled = crate::extensions::launch_disabled::merged(&config.disabled_plugins);
+    let skills = config::filter_disabled(skills, &disabled, &config.disabled_skills);
+    let (plugins, kb_registry) = enabled_plugins_and_keybinds(plugins, config, &disabled);
 
     tracing::info!(
         plugins = plugins.len(),
@@ -325,7 +326,8 @@ fn client_registries(
     plugins: Vec<Plugin>,
     config: &crate::SynapsConfig,
 ) -> (Arc<CommandRegistry>, keybinds::KeybindRegistry) {
-    let (plugins, kb_registry) = enabled_plugins_and_keybinds(plugins, config);
+    let (plugins, kb_registry) =
+        enabled_plugins_and_keybinds(plugins, config, &config.disabled_plugins);
     tracing::info!(
         plugins = plugins.len(),
         "attach client: loaded plugin manifests"
@@ -345,8 +347,9 @@ fn client_registries(
 fn enabled_plugins_and_keybinds(
     mut plugins: Vec<Plugin>,
     config: &crate::SynapsConfig,
+    disabled: &[String],
 ) -> (Vec<Plugin>, keybinds::KeybindRegistry) {
-    retain_enabled_plugins(&mut plugins, &config.disabled_plugins);
+    retain_enabled_plugins(&mut plugins, disabled);
     let kb_registry = build_keybind_registry(&plugins, &config.keybinds);
     (plugins, kb_registry)
 }
@@ -386,8 +389,9 @@ fn build_keybind_registry(
 /// Built-ins and the existing `load_skill` tool registration are unchanged.
 pub fn reload_registry(registry: &CommandRegistry, config: &crate::SynapsConfig) {
     let (mut plugins, mut skills) = loader::load_all(&loader::default_roots());
-    skills = config::filter_disabled(skills, &config.disabled_plugins, &config.disabled_skills);
-    retain_enabled_plugins(&mut plugins, &config.disabled_plugins);
+    let disabled = crate::extensions::launch_disabled::merged(&config.disabled_plugins);
+    skills = config::filter_disabled(skills, &disabled, &config.disabled_skills);
+    retain_enabled_plugins(&mut plugins, &disabled);
     tracing::info!(skills = skills.len(), "reloaded skills");
     registry.rebuild_with_plugins(skills, plugins);
 }

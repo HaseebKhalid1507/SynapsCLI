@@ -127,7 +127,7 @@ scopes unavailable, and one WARN per slice name says so: `scope probe failed
 ## CLI
 
 ```
-synaps daemon [--foreground|--detach] [--socket PATH] [--idle-exit SECS] [--profile P]
+synaps daemon [--foreground|--detach] [--socket PATH] [--idle-exit SECS] [--profile P] [--disable-plugin NAME]...   # §Starting without a plugin
 synaps daemon status [--json]        # daemon.json + flock probe + Ping → state/pid/uptime/sessions (exit 1 if not answering)
 synaps daemon stop [--force]         # Shutdown{force} over the socket, wait for the flock; --force escalates SIGTERM (10 s) → SIGKILL (+5 s); Windows: taskkill /T /F (10 s)
 synaps daemon sessions [--json]
@@ -500,7 +500,8 @@ checkpoints every session and cancels the turns in flight.
   process that is in flight when it stops fails, as it would if it crashed.
 - Anything that can be checked first is: a name discovery would never load
   (a path, `foo.disabled`/`.bak`/…), a plugin that is not installed, disabled
-  (`disabled_plugins`), whose setup failed, without an `extension` block, or
+  (`disabled_plugins`, or `--disable-plugin` for this launch), whose setup
+  failed, without an `extension` block, or
   whose manifest does not parse or validate is refused **with the running
   instance untouched**. Only a new version that fails to *start* leaves the
   extension unloaded; the error says so, and running the command again after
@@ -555,6 +556,32 @@ nothing until the first real turn. The restore holds the daemon's idle exit.
   journal.
 - At boot: `deploy/synaps-daemon.service` (systemd user unit, with
   `loginctl enable-linger`) starts the daemon, and with it every pin.
+
+## Starting without a plugin (`--disable-plugin`)
+
+`synaps daemon --disable-plugin NAME` (repeatable; also `daemon start`)
+starts the daemon as if `NAME` were in `disabled_plugins`, for this launch
+only. Use it to run without a plugin's hooks (a policy plugin, say) for one
+launch and get it back by starting again without the flag, without editing
+the config.
+
+- `NAME` is the plugin's directory name, as for `disabled_plugins` and
+  `reload-extension`. A path, an empty name, `.`/`..` or a name with `:`
+  is refused at parse time.
+- The plugin is not discovered (no process, no tools, no hooks) and its
+  skills are not registered; `daemon reload-extension NAME` is refused with
+  the running set untouched. Nothing is written to the config, and the flag
+  only removes plugins: it never loads or enables one.
+- Only the operator sets it, on the command line at start. No socket frame,
+  session or extension can set or clear it.
+- It lasts for the daemon: `--detach` forwards it to the child, and
+  `synaps daemon reload` keeps it (the reload's version probe is started
+  with the same flags, so a binary that does not know the flag is refused
+  before the swap). The next launch without the flag loads the plugin.
+- `daemon status` reports it (`disabled for this launch (--disable-plugin):
+  a, b`; `--json` adds `disabled_plugins`), and `pong` carries
+  `disabled_plugins` when it is non-empty. A daemon started without the
+  flag reports exactly what it did before.
 
 ## Files (under `registry_dir()`, one set per profile: `daemon-<P>.*`)
 
@@ -746,7 +773,7 @@ first's turns (last-writer-wins).
 C: {"type":"hello", protocol_version, client:{kind,terminal,instance}, cwd, client_version}   ← MUST be first
 D: {"type":"welcome", protocol_version, daemon_version, pid, profile, sessions:[SessionMeta], progressive_tool_disclosure, generation, daemon_build, features?:["owned_sessions","session_workers","session_page","addressed_replies","prompt_outcome","cache_expiry","interactive_plugin_commands"], boot_id?}
    | {"type":"refused", reason:{reason:"version",daemon_version,min,max}|"protocol"|…, message}   → daemon closes
-C: ping | sessions | shutdown{force}          → D: pong{pid,uptime_s,sessions} | session_list{sessions} | bye   (no session allocated)
+C: ping | sessions | shutdown{force}          → D: pong{pid,uptime_s,sessions,disabled_plugins?} | session_list{sessions} | bye   (no session allocated)
 C: close{session_id, force, attached}         → D: closed{session_id, text} | refused{busy|unknown_session} (→ daemon closes) | error
 C: pin{session_id, on}                        → D: pinned{session_id, on} | refused{busy|unknown_session} (→ daemon closes) | error
 C: rename{session_id, name?, expect?}         → D: renamed{session_id, name, in_memory_only?} | rename_failed{session_id, reason, message, taken_by?, current_name?} | refused{unknown_session} (→ daemon closes)

@@ -519,6 +519,11 @@ pub enum DaemonFrame {
         pid: u32,
         uptime_s: u64,
         sessions: usize,
+        /// Plugins this daemon was started without (`--disable-plugin`).
+        /// Additive: omitted when empty, and a frame without it (an older
+        /// daemon's too) reads empty.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        disabled_plugins: Vec<String>,
     },
     SessionList {
         sessions: Vec<SessionMeta>,
@@ -2269,7 +2274,8 @@ mod tests {
             }),
             DaemonFrame::Refused { reason: RefuseReason::Version { daemon_version: 2, min: 2, max: 2 }, message: "no".into() },
             DaemonFrame::Refused { reason: RefuseReason::ReloadRefused { why: "older".into() }, message: "no".into() },
-            DaemonFrame::Pong { pid: 1, uptime_s: 2, sessions: 0 },
+            DaemonFrame::Pong { pid: 1, uptime_s: 2, sessions: 0, disabled_plugins: Vec::new() },
+            DaemonFrame::Pong { pid: 1, uptime_s: 2, sessions: 0, disabled_plugins: vec!["p".into()] },
             DaemonFrame::SessionList { sessions: vec![meta()] },
             DaemonFrame::Attached(AttachedWire::new(
                 ClientId(1),
@@ -2336,6 +2342,19 @@ mod tests {
             let back: DaemonFrame = decode_line(line.trim_end()).unwrap();
             assert_eq!(serde_json::to_string(&back).unwrap(), line.trim_end());
         }
+    }
+
+    /// `--disable-plugin`: `disabled_plugins` is sent only when set, and a
+    /// Pong without it (an older daemon's) reads empty.
+    #[test]
+    fn pong_disabled_plugins_is_additive() {
+        let pong = |disabled_plugins: Vec<String>| DaemonFrame::Pong { pid: 7, uptime_s: 9, sessions: 3, disabled_plugins };
+        let old = r#"{"type":"pong","pid":7,"uptime_s":9,"sessions":3}"#;
+        assert_eq!(encode_line(&pong(Vec::new())).unwrap().trim_end(), old);
+        let on = encode_line(&pong(vec!["a".into(), "b".into()])).unwrap();
+        assert_eq!(on.trim_end(), r#"{"type":"pong","pid":7,"uptime_s":9,"sessions":3,"disabled_plugins":["a","b"]}"#);
+        assert!(matches!(decode_line::<DaemonFrame>(old).unwrap(), DaemonFrame::Pong { disabled_plugins, .. } if disabled_plugins.is_empty()));
+        assert!(matches!(decode_line::<DaemonFrame>(on.trim_end()).unwrap(), DaemonFrame::Pong { disabled_plugins, .. } if disabled_plugins == ["a", "b"]));
     }
 
     #[test]

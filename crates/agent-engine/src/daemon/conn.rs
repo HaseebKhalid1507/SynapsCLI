@@ -284,7 +284,7 @@ pub async fn serve(state: Arc<DaemonState>, stream: ServerStream, shutdown: Canc
                 // `daemon status` and `daemon reload` read daemon.json after a Ping.
                 state.heal_daemon_json();
                 let _ = tx
-                    .send(DaemonFrame::Pong { pid: std::process::id(), uptime_s: state.uptime_s(), sessions: state.live_sessions().len() })
+                    .send(state.pong())
                     .await;
             }
             Ok(Read::Frame(ClientFrame::Sessions)) => {
@@ -376,7 +376,7 @@ pub async fn serve(state: Arc<DaemonState>, stream: ServerStream, shutdown: Canc
                     tracing::warn!(error = %e, "daemon: jemalloc purge failed");
                 }
                 let _ = tx
-                    .send(DaemonFrame::Pong { pid: std::process::id(), uptime_s: state.uptime_s(), sessions: state.live_sessions().len() })
+                    .send(state.pong())
                     .await;
             }
             // `synaps auth state`: the host broker's in-memory account state.
@@ -756,7 +756,7 @@ pub async fn serve(state: Arc<DaemonState>, stream: ServerStream, shutdown: Canc
                 // `daemon status` and `daemon reload` read daemon.json after a Ping.
                 state.heal_daemon_json();
                 let _ = tx
-                    .send(DaemonFrame::Pong { pid: std::process::id(), uptime_s: state.uptime_s(), sessions: state.live_sessions().len() })
+                    .send(state.pong())
                     .await;
             }
             Ok(Read::Frame(ClientFrame::Sessions)) => {
