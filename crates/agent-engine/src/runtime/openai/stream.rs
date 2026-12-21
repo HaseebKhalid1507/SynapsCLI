@@ -154,12 +154,12 @@ async fn send_with_retries(
         }
         let sent = tokio::select! {
             biased;
-            _ = cancel.cancelled() => { trace_attempt.finish_canceled(None, None); return Err("request canceled".into()); }
+            _ = cancel.cancelled() => { trace_attempt.finish_canceled(None, None, None); return Err("request canceled".into()); }
             sent = build().send() => sent,
         };
         match sent {
             Ok(resp) if resp.status().is_success() => {
-                trace_attempt.mark_headers();
+                trace_attempt.enter_stream();
                 return Ok(resp);
             }
             Ok(resp) => {
@@ -183,7 +183,7 @@ async fn send_with_retries(
                     let body = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => {
-                            trace_attempt.finish_canceled(Some(429), None);
+                            trace_attempt.finish_canceled(Some(429), trace_rid, None);
                             return Err("request canceled".into());
                         }
                         body = read_body_for_classification(resp, QUOTA_PROBE_BODY_CAP) => body,
@@ -215,7 +215,7 @@ async fn send_with_retries(
                     let body = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => {
-                            trace_attempt.finish_canceled(Some(status.as_u16()), None);
+                            trace_attempt.finish_canceled(Some(status.as_u16()), trace_rid, None);
                             return Err("request canceled".into());
                         }
                         body = read_body_for_classification(resp, super::codex_wire::CODEX_ERROR_BODY_CAP) => body,
@@ -227,6 +227,7 @@ async fn send_with_retries(
                         &detail.trace_code(status.as_u16()),
                         Some(status.as_u16()),
                         trace_rid,
+                        None,
                     );
                     return Err(Box::new(super::codex_wire::CodexRequestRejected {
                         message,
@@ -243,7 +244,7 @@ async fn send_with_retries(
                 }
                 let code = format!("http_{}", status.as_u16());
                 if !retryable || *retries_used >= max_retries {
-                    trace_attempt.finish_failed(&code, Some(status.as_u16()), trace_rid);
+                    trace_attempt.finish_failed(&code, Some(status.as_u16()), trace_rid, None);
                     return Err(format!("{label} request failed: {status}").into());
                 }
                 *retries_used += 1;
@@ -254,6 +255,7 @@ async fn send_with_retries(
                     Some(status.as_u16()),
                     trace_rid,
                     &code,
+                    None,
                 );
                 tracing::warn!(
                     "{label} API retry {retries_used}/{max_retries} after {delay:?}: {status}"
@@ -261,7 +263,7 @@ async fn send_with_retries(
                 tokio::select! {
                     _ = tokio::time::sleep(delay) => {}
                     _ = cancel.cancelled() => {
-                        trace_attempt.finish_canceled(None, None);
+                        trace_attempt.finish_canceled(None, None, None);
                         return Err("request canceled".into());
                     }
                 }
@@ -276,7 +278,7 @@ async fn send_with_retries(
                         "{label} request failed (no retry): {}",
                         crate::core::error::error_chain_string(&e)
                     );
-                    trace_attempt.finish_failed("transport_error", None, None);
+                    trace_attempt.finish_failed("transport_error", None, None, None);
                     return Err(e.into());
                 }
                 *retries_used += 1;
@@ -291,6 +293,7 @@ async fn send_with_retries(
                     None,
                     None,
                     "transport_error",
+                    None,
                 );
                 tracing::warn!(
                     "{label} transport retry {retries_used}/{max_retries} after {delay:?}: {}",
@@ -299,7 +302,7 @@ async fn send_with_retries(
                 tokio::select! {
                     _ = tokio::time::sleep(delay) => {}
                     _ = cancel.cancelled() => {
-                        trace_attempt.finish_canceled(None, None);
+                        trace_attempt.finish_canceled(None, None, None);
                         return Err("request canceled".into());
                     }
                 }
@@ -428,7 +431,7 @@ pub(crate) async fn call_oai_stream_inner(
     if let Some(tracer) = &tracer {
         tr::capture_request_content(trace, tracer.request_id(), body_bytes.as_ref(), messages);
     }
-    let mut attempt = tr::StreamAttempt::new(tracer);
+    let mut attempt = tr::StreamAttempt::new(tracer).with_telemetry(trace);
 
     let mut stream_retry = 0u32;
     loop {
@@ -453,7 +456,7 @@ pub(crate) async fn call_oai_stream_inner(
         });
         let mut stream = match stream {
             Ok(stream) => {
-                attempt.mark_headers();
+                attempt.enter_stream();
                 stream
             }
             Err(msg) => {
@@ -462,7 +465,7 @@ pub(crate) async fn call_oai_stream_inner(
                 let status = tr::broker_error_status(&msg);
                 let code =
                     status.map_or_else(|| "broker_error".to_string(), |s| format!("http_{s}"));
-                attempt.finish_failed(&code, status, None);
+                attempt.finish_failed(&code, status, None, None);
                 return Err(msg.into());
             }
         };
@@ -482,7 +485,7 @@ pub(crate) async fn call_oai_stream_inner(
         while let Some(chunk) = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                attempt.finish_canceled(None, trace_usage);
+                attempt.finish_canceled(None, None, trace_usage);
                 return Err("request canceled".into());
             }
             chunk = stream.next() => chunk,
@@ -494,7 +497,7 @@ pub(crate) async fn call_oai_stream_inner(
                 }
                 Err(e) => {
                     if !matches!(e, crate::auth::BrokerError::Transport(_)) {
-                        attempt.finish_failed("broker_error", None, None);
+                        attempt.finish_failed("broker_error", None, None, trace_usage);
                         return Err(e.into());
                     }
                     interrupted = !saw_done && decoder.finish_reason.is_none();
@@ -541,7 +544,7 @@ pub(crate) async fn call_oai_stream_inner(
         }
         if interrupted || (!saw_done && decoder.finish_reason.is_none()) {
             if stream_retry >= max_retries {
-                attempt.finish_failed("stream_error", None, None);
+                attempt.finish_failed("stream_error", None, None, trace_usage);
                 return Err(STREAM_INTERRUPTED.into());
             }
             stream_retry += 1;
@@ -551,6 +554,7 @@ pub(crate) async fn call_oai_stream_inner(
                 None,
                 None,
                 "stream_error",
+                trace_usage,
             );
             wait_stream_retry(
                 tx,
@@ -561,7 +565,7 @@ pub(crate) async fn call_oai_stream_inner(
             )
             .await
             .inspect_err(|_| {
-                attempt.finish_canceled(None, None);
+                attempt.finish_canceled(None, None, None);
             })?;
             attempt.restart_clock();
             continue;
@@ -896,7 +900,7 @@ pub(crate) async fn call_codex_stream_with_router(
     // Whether this request holds a tracer (and, on a `/trace next` context,
     // the one-shot gate): only then may a web_search resend reopen it.
     let traced = tracer.is_some();
-    let mut attempt = tr::StreamAttempt::new(tracer);
+    let mut attempt = tr::StreamAttempt::new(tracer).with_telemetry(trace);
     let mut stream_retry = 0u32;
     // Account switches spent on this logical request. Bounded by
     // `MAX_CODEX_ACCOUNT_FAILOVERS`; independent of the transport retry
@@ -970,6 +974,7 @@ pub(crate) async fn call_codex_stream_with_router(
                                 Some(429),
                                 quota.request_id.clone(),
                                 "account_failover",
+                                None,
                             );
                             account_id = codex_account_id_for(&next)?;
                             pinned = next;
@@ -979,7 +984,12 @@ pub(crate) async fn call_codex_stream_with_router(
                         }
                         None => {
                             let message = quota.to_string();
-                            attempt.finish_failed("quota_exhausted", Some(429), quota.request_id);
+                            attempt.finish_failed(
+                                "quota_exhausted",
+                                Some(429),
+                                quota.request_id,
+                                None,
+                            );
                             return Err(message.into());
                         }
                     }
@@ -1014,7 +1024,8 @@ pub(crate) async fn call_codex_stream_with_router(
                             tr::renamed_tool_losses(&name_map),
                         )
                         .await,
-                    );
+                    )
+                    .with_telemetry(trace);
                     continue;
                 }
             },
@@ -1033,7 +1044,7 @@ pub(crate) async fn call_codex_stream_with_router(
         while let Some(chunk) = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                attempt.finish_canceled(http_status, parser.trace_usage());
+                attempt.finish_canceled(http_status, trace_rid.clone(), parser.trace_usage());
                 return Err("request canceled".into());
             }
             chunk = stream.next() => chunk,
@@ -1064,7 +1075,7 @@ pub(crate) async fn call_codex_stream_with_router(
         }
         if interrupted || (!parser.terminal_success && parser.terminal_failure.is_none()) {
             if stream_retry >= max_retries {
-                attempt.finish_failed("stream_error", http_status, trace_rid);
+                attempt.finish_failed("stream_error", http_status, trace_rid, parser.trace_usage());
                 return Err(format!("Codex{RESPONSES_MISSING_TERMINAL_SUFFIX}").into());
             }
             stream_retry += 1;
@@ -1074,11 +1085,12 @@ pub(crate) async fn call_codex_stream_with_router(
                 http_status,
                 trace_rid,
                 "stream_error",
+                parser.trace_usage(),
             );
             wait_stream_retry(tx, cancel, stream_retry, max_retries, false)
                 .await
                 .inspect_err(|_| {
-                    attempt.finish_canceled(None, None);
+                    attempt.finish_canceled(None, None, None);
                 })?;
             attempt.restart_clock();
             continue;
@@ -1114,8 +1126,10 @@ pub(crate) async fn call_codex_stream_with_router(
                     tx,
                     cancel,
                 )
-                .await?
-                {
+                .await
+                .inspect_err(|_| {
+                    attempt.finish_canceled(http_status, trace_rid.clone(), parser.trace_usage());
+                })? {
                     Some(next) => {
                         attempt.attempt_failed(
                             crate::runtime::trace::RetryClass::RateLimited,
@@ -1123,6 +1137,7 @@ pub(crate) async fn call_codex_stream_with_router(
                             http_status,
                             trace_rid,
                             "account_failover",
+                            parser.trace_usage(),
                         );
                         account_id = codex_account_id_for(&next)?;
                         pinned = next;
@@ -1131,7 +1146,12 @@ pub(crate) async fn call_codex_stream_with_router(
                         continue;
                     }
                     None => {
-                        attempt.finish_failed(failure.code, http_status, trace_rid);
+                        attempt.finish_failed(
+                            failure.code,
+                            http_status,
+                            trace_rid,
+                            parser.trace_usage(),
+                        );
                         return Err(failure.message.into());
                     }
                 }
@@ -1145,6 +1165,7 @@ pub(crate) async fn call_codex_stream_with_router(
                     http_status,
                     trace_rid,
                     failure.code,
+                    parser.trace_usage(),
                 );
                 tracing::warn!(
                     "codex stream retry {stream_retry}/{max_retries} after {delay:?}: completed without usable output"
@@ -1152,12 +1173,12 @@ pub(crate) async fn call_codex_stream_with_router(
                 wait_stream_retry(tx, cancel, stream_retry, max_retries, false)
                     .await
                     .inspect_err(|_| {
-                        attempt.finish_canceled(None, None);
+                        attempt.finish_canceled(None, None, None);
                     })?;
                 attempt.restart_clock();
                 continue;
             }
-            attempt.finish_failed(failure.code, http_status, trace_rid);
+            attempt.finish_failed(failure.code, http_status, trace_rid, parser.trace_usage());
             return Err(failure.message.into());
         }
         attempt.finish_success(http_status, trace_rid, None, parser.trace_usage());
@@ -1576,9 +1597,10 @@ struct CodexSseDecoder {
     /// not merely on what reached the UI. Metadata-only events
     /// (`response.created`, `response.in_progress`) never set it.
     saw_content_output: bool,
-    /// Trace (Task 10A): provider-reported usage from `response.completed`
-    /// (input including cached, output, cached slice). `None` until observed.
-    observed_usage: Option<(u64, u64, u64)>,
+    /// Trace (Task 10A): provider-reported usage from the terminal event
+    /// (input including cached and written, output, cached slice, written
+    /// slice when reported). `None` until observed.
+    observed_usage: Option<(u64, u64, u64, Option<u64>)>,
     /// `phase` of the most recent `message` output item (`None` when that
     /// item had no phase, or no message item was seen). Muse marks an
     /// unfinished preamble `commentary`; see [`muse_dangling_preamble`].
@@ -2224,18 +2246,26 @@ impl CodexSseDecoder {
             .and_then(Value::as_u64)
             .unwrap_or(0)
             .min(input);
+        // Cache writes (GPT-5.6 and later, "when available"): input_tokens'
+        // third exclusive bucket, at the model's write price. Bounded by
+        // what the reads leave; never invented when not reported.
+        let written = usage
+            .and_then(|u| u.pointer("/input_tokens_details/cache_write_tokens"))
+            .and_then(Value::as_u64)
+            .map(|w| w.min(input - cached));
+        let writes = written.unwrap_or(0);
         if input > 0 || output > 0 {
             // Trace capture (metadata only): the provider-reported totals as
-            // sent — input including the cached slice.
+            // sent — input including the cached and written slices.
             if self.observed_usage.is_none() {
-                self.observed_usage = Some((input, output, cached));
+                self.observed_usage = Some((input, output, cached, written));
             }
             let _ = tx.send(StreamEvent::Session(
                 crate::runtime::types::SessionEvent::Usage {
-                    input_tokens: input - cached,
+                    input_tokens: input - cached - writes,
                     output_tokens: output,
                     cache_read_input_tokens: cached,
-                    cache_creation_input_tokens: 0,
+                    cache_creation_input_tokens: writes,
                     cache_creation_5m: None,
                     cache_creation_1h: None,
                     model: None,
@@ -2246,8 +2276,12 @@ impl CodexSseDecoder {
 
     /// Provider-reported usage for the trace record; `None` until observed.
     fn trace_usage(&self) -> Option<crate::runtime::trace::UsageMeta> {
-        self.observed_usage
-            .map(|(input, output, cached)| tr::provider_usage(input, output, cached))
+        self.observed_usage.map(|(input, output, cached, written)| {
+            crate::runtime::trace::UsageMeta {
+                cache_write_tokens: written,
+                ..tr::provider_usage(input, output, cached)
+            }
+        })
     }
 
     fn finish(&mut self) {
@@ -3928,7 +3962,7 @@ async fn stream_broker_responses(
     if let Some(tracer) = &tracer {
         tr::capture_request_content(trace, tracer.request_id(), body_bytes.as_ref(), messages);
     }
-    let mut attempt = tr::StreamAttempt::new(tracer);
+    let mut attempt = tr::StreamAttempt::new(tracer).with_telemetry(trace);
     let mut stream_retry = 0u32;
 
     loop {
@@ -3945,7 +3979,7 @@ async fn stream_broker_responses(
         // action-required vs credential); its text is ours, no upstream bytes.
         let stream = match stream {
             Err(crate::auth::BrokerError::Refresh(f)) => {
-                attempt.finish_failed("broker_error", None, None);
+                attempt.finish_failed("broker_error", None, None, None);
                 return Err(Box::new(super::net::BrokerRefreshError::new(f)));
             }
             // Privacy (spec §5.1): a broker proxy error may carry an upstream
@@ -3954,14 +3988,14 @@ async fn stream_broker_responses(
         };
         let mut stream = match stream {
             Ok(stream) => {
-                attempt.mark_headers();
+                attempt.enter_stream();
                 stream
             }
             Err(msg) => {
                 let status = tr::broker_error_status(&msg);
                 let code =
                     status.map_or_else(|| "broker_error".to_string(), |s| format!("http_{s}"));
-                attempt.finish_failed(&code, status, None);
+                attempt.finish_failed(&code, status, None, None);
                 return Err(super::net::normalize_broker_http_error(msg).into());
             }
         };
@@ -3974,7 +4008,7 @@ async fn stream_broker_responses(
         while let Some(chunk) = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                attempt.finish_canceled(None, parser.trace_usage());
+                attempt.finish_canceled(None, None, parser.trace_usage());
                 return Err("request canceled".into());
             }
             c = stream.next() => c,
@@ -3986,7 +4020,7 @@ async fn stream_broker_responses(
                 }
                 Err(e) => {
                     if !matches!(e, crate::auth::BrokerError::Transport(_)) {
-                        attempt.finish_failed("broker_error", None, None);
+                        attempt.finish_failed("broker_error", None, None, parser.trace_usage());
                         return Err(e.into());
                     }
                     interrupted = !parser.terminal_success && parser.terminal_failure.is_none();
@@ -4007,7 +4041,7 @@ async fn stream_broker_responses(
         }
         if interrupted || (!parser.terminal_success && parser.terminal_failure.is_none()) {
             if stream_retry >= max_retries {
-                attempt.finish_failed("stream_error", None, None);
+                attempt.finish_failed("stream_error", None, None, parser.trace_usage());
                 return Err(STREAM_INTERRUPTED.into());
             }
             stream_retry += 1;
@@ -4017,11 +4051,12 @@ async fn stream_broker_responses(
                 None,
                 None,
                 "stream_error",
+                parser.trace_usage(),
             );
             wait_stream_retry(tx, cancel, stream_retry, max_retries, false)
                 .await
                 .inspect_err(|_| {
-                    attempt.finish_canceled(None, None);
+                    attempt.finish_canceled(None, None, None);
                 })?;
             attempt.restart_clock();
             continue;
@@ -4052,6 +4087,7 @@ async fn stream_broker_responses(
                     None,
                     None,
                     failure.code,
+                    parser.trace_usage(),
                 );
                 tracing::warn!(
                     code = failure.code,
@@ -4061,14 +4097,14 @@ async fn stream_broker_responses(
                 tokio::select! {
                     _ = tokio::time::sleep(delay) => {}
                     _ = cancel.cancelled() => {
-                        attempt.finish_canceled(None, None);
+                        attempt.finish_canceled(None, None, None);
                         return Err("request canceled".into());
                     }
                 }
                 attempt.restart_clock();
                 continue;
             }
-            attempt.finish_failed(failure.code, None, None);
+            attempt.finish_failed(failure.code, None, None, parser.trace_usage());
             return Err(failure.message.into());
         }
         attempt.finish_success(None, None, None, parser.trace_usage());
