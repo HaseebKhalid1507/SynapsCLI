@@ -79,6 +79,23 @@ async fn wait_stream_retry(
     max_retries: u32,
     suppress_stream_deltas: bool,
 ) -> Result<(), super::net::BoxedProviderError> {
+    wait_response_retry(
+        tx,
+        cancel,
+        retry_delay(retry),
+        suppress_stream_deltas,
+        format!("Response incomplete — retrying response ({retry}/{max_retries}); incomplete output discarded, no tools replayed."),
+    )
+    .await
+}
+
+async fn wait_response_retry(
+    tx: &mpsc::UnboundedSender<StreamEvent>,
+    cancel: &tokio_util::sync::CancellationToken,
+    delay: std::time::Duration,
+    suppress_stream_deltas: bool,
+    notice: String,
+) -> Result<(), super::net::BoxedProviderError> {
     use crate::{LlmEvent, SessionEvent};
     if cancel.is_cancelled() {
         return Err("request canceled".into());
@@ -86,13 +103,11 @@ async fn wait_stream_retry(
     if !suppress_stream_deltas {
         let _ = tx.send(StreamEvent::Llm(LlmEvent::ResponseReset));
     }
-    let _ = tx.send(StreamEvent::Session(SessionEvent::Retry(format!(
-        "Response incomplete — retrying response ({retry}/{max_retries}); incomplete output discarded, no tools replayed."
-    ))));
+    let _ = tx.send(StreamEvent::Session(SessionEvent::Retry(notice)));
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Err("request canceled".into()),
-        _ = tokio::time::sleep(retry_delay(retry)) => Ok(()),
+        _ = tokio::time::sleep(delay) => Ok(()),
     }
 }
 
@@ -1103,13 +1118,12 @@ pub(crate) async fn call_codex_stream_with_router(
             attempt.mark_first_model_event();
         }
         if let Err(failure) = parser.terminal_result() {
+            let output_started = !accumulated_text.is_empty() || parser.model_produced_output();
             if failure.code == "responses_quota" {
                 // In-stream quota exhaustion (HTTP 200 + terminal quota
                 // error). Failover only if the model produced nothing on this
                 // attempt — text, tool, reasoning or any content-bearing
                 // event makes the failure terminal (no cross-account replay).
-                let output_started =
-                    !accumulated_text.is_empty() || parser.model_produced_output();
                 let evidence = super::account_routing::CodexQuotaEvidence {
                     signal: super::account_routing::QuotaSignal::StreamQuotaEvent,
                     reset_after_secs: None,
@@ -1156,11 +1170,24 @@ pub(crate) async fn call_codex_stream_with_router(
                     }
                 }
             }
-            if failure.code == "responses_empty" && stream_retry < max_retries {
+            // A terminal overload can arrive *inside* HTTP 200. Resend only
+            // this inference, never a turn. Even reasoning, tool previews and
+            // billed output invisible to the client rule out a capacity retry.
+            let capacity = failure.code == "responses_capacity";
+            if capacity && output_started {
+                attempt.finish_failed(failure.code, http_status, trace_rid, parser.trace_usage());
+                return Err(format!("Codex{RESPONSES_PARTIAL_CAPACITY_SUFFIX}").into());
+            }
+            if (capacity || failure.code == "responses_empty") && stream_retry < max_retries {
                 stream_retry += 1;
                 let delay = retry_delay(stream_retry);
+                let class = if capacity {
+                    crate::runtime::trace::RetryClass::Overloaded
+                } else {
+                    crate::runtime::trace::RetryClass::Other
+                };
                 attempt.attempt_failed(
-                    crate::runtime::trace::RetryClass::Other,
+                    class,
                     delay,
                     http_status,
                     trace_rid,
@@ -1168,13 +1195,19 @@ pub(crate) async fn call_codex_stream_with_router(
                     parser.trace_usage(),
                 );
                 tracing::warn!(
-                    "codex stream retry {stream_retry}/{max_retries} after {delay:?}: completed without usable output"
+                    code = failure.code,
+                    "codex stream retry {stream_retry}/{max_retries} after {delay:?}"
                 );
-                wait_stream_retry(tx, cancel, stream_retry, max_retries, false)
-                    .await
-                    .inspect_err(|_| {
-                        attempt.finish_canceled(None, None, None);
-                    })?;
+                if capacity {
+                    let notice = format!(
+                        "Codex is at capacity — retrying in {}s ({stream_retry}/{max_retries}); no tools replayed.",
+                        delay.as_secs()
+                    );
+                    wait_response_retry(tx, cancel, delay, false, notice).await
+                } else {
+                    wait_stream_retry(tx, cancel, stream_retry, max_retries, false).await
+                }
+                .inspect_err(|_| attempt.finish_canceled(None, None, None))?;
                 attempt.restart_clock();
                 continue;
             }
@@ -1545,6 +1578,7 @@ impl ResponsesStreamFailure {
 const CAPACITY_ERROR_CODES: &[&str] = &[
     "rate_limit_exceeded",
     "server_overloaded",
+    "server_is_overloaded",
     "overloaded",
     "capacity",
     "server_error",
@@ -1592,9 +1626,9 @@ struct CodexSseDecoder {
     emitted_output: bool,
     /// The model produced ANY content on this attempt — including events the
     /// decoder does not forward to the UI (reasoning / reasoning-summary
-    /// deltas, output items, content parts). Replaying such a request on a
-    /// second account would double-spend, so account failover keys on this,
-    /// not merely on what reached the UI. Metadata-only events
+    /// deltas, output items, content parts, billed output). Account failover
+    /// and Codex capacity retries key on this, not merely on what reached
+    /// the UI. Metadata-only events
     /// (`response.created`, `response.in_progress`) never set it.
     saw_content_output: bool,
     /// Trace (Task 10A): provider-reported usage from the terminal event
@@ -1691,6 +1725,7 @@ pub(crate) const RESPONSES_FAILED_SUFFIX: &str =
     " response failed in stream. Provider error details withheld because they can echo request content.";
 pub(crate) const RESPONSES_CONTEXT_SUFFIX: &str = " rejected the request: the conversation exceeds this model's context window. Run /compact or start a fresh session to continue.";
 pub(crate) const RESPONSES_CAPACITY_SUFFIX: &str = " reports the model is at capacity (retries exhausted). Try again in a few minutes or switch models with /model.";
+pub(crate) const RESPONSES_PARTIAL_CAPACITY_SUFFIX: &str = " reported overload after output began. The request was not retried. Check the partial response before continuing.";
 pub(crate) const RESPONSES_INCOMPLETE_SUFFIX: &str =
     " response was incomplete. Retry the request or reduce the requested output/context size.";
 pub(crate) const RESPONSES_EMPTY_SUFFIX: &str =
@@ -1722,6 +1757,7 @@ fn user_message_for_terminal_failure(
         "insufficient_quota" | "quota_exceeded" | "billing_error" | "usage_limit_reached" => {
             Some("quota")
         }
+        "service_unavailable_error" | "server_is_overloaded" if label == "Codex" => Some("capacity"),
         "rate_limit_exceeded"
         | "rate_limit_error"
         | "server_overloaded"
@@ -1745,7 +1781,7 @@ fn user_message_for_terminal_failure(
         Some("capacity") => return format!("{label}{RESPONSES_CAPACITY_SUFFIX}"),
         // Preserve legacy flat xAI capacity handling only with no explicit
         // failure identifier to contradict it. No new free-text classifiers.
-        None if capacity => return format!("{label}{RESPONSES_CAPACITY_SUFFIX}"),
+        None if capacity && label != "Codex" => return format!("{label}{RESPONSES_CAPACITY_SUFFIX}"),
         _ => {}
     }
     format!("{label}{RESPONSES_FAILED_SUFFIX}")
@@ -1841,10 +1877,8 @@ impl CodexSseDecoder {
             || self.active_tools.iter().any(|tool| tool.started)
     }
 
-    /// True once the model produced any content on this attempt, forwarded
-    /// or not. The account-failover gate uses this (stricter than
-    /// `emitted_any_output`): a request that already cost output on seat A
-    /// is never replayed on seat B.
+    /// True once the model produced content on this attempt, forwarded or
+    /// not. Neither account failover nor a Codex capacity retry may replay it.
     fn model_produced_output(&self) -> bool {
         self.saw_content_output || self.emitted_any_output()
     }
@@ -1917,6 +1951,7 @@ impl CodexSseDecoder {
                 | "response.function_call_arguments.delta"
                 | "response.function_call_arguments.done"
         ) || event_type.starts_with("response.reasoning")
+            || event_type.starts_with("response.web_search_call.")
             || event_type.starts_with("response.content_part")
             || event_type.starts_with("response.refusal")
         {
@@ -1989,6 +2024,11 @@ impl CodexSseDecoder {
             }
             "response.failed" | "error" => {
                 self.push_usage(&event, tx);
+                // A terminal frame can be the only evidence of generated output.
+                self.saw_content_output |= event
+                    .pointer("/response/output")
+                    .and_then(Value::as_array)
+                    .is_some_and(|items| !items.is_empty());
                 // Local-only diagnostics: log the provider's enum-like error
                 // identifiers (`type` / `code`) after sanitizing them down to a
                 // short identifier charset. The free-text `message` field is
@@ -2038,12 +2078,22 @@ impl CodexSseDecoder {
                     error_code,
                     capacity,
                 );
+                // Codex may send both error and response.failed. A later
+                // overload must not make an earlier refusal retryable.
+                let overload = message.ends_with(RESPONSES_CAPACITY_SUFFIX);
+                if self.provider_label == "Codex"
+                    && overload
+                    && self
+                        .terminal_failure
+                        .as_ref()
+                        .is_some_and(|f| !f.is_retryable())
+                {
+                    return;
+                }
                 self.terminal_failure = Some(ResponsesStreamFailure {
                     // Exact account/context failures outrank a free-text capacity
                     // hint: do not spend local retries before allowing failover.
-                    code: if message
-                        == format!("{}{RESPONSES_CAPACITY_SUFFIX}", self.provider_label)
-                    {
+                    code: if overload {
                         "responses_capacity"
                     } else if super::account_routing::stream_failure_is_quota(
                         error_kind, error_code,
@@ -2235,6 +2285,7 @@ impl CodexSseDecoder {
             .and_then(|u| u.get("output_tokens"))
             .and_then(Value::as_u64)
             .unwrap_or(0);
+        self.saw_content_output |= output > 0;
         // Responses-API usage nests cache hits under input_tokens_details;
         // input_tokens INCLUDES them. Downstream accounting uses Anthropic
         // semantics (context = input + cache_read + cache_creation, hit% =
@@ -3136,6 +3187,23 @@ mod codex_decoder_tests {
         assert!(!failure.message.contains("ECHOED"));
         assert!(text.is_empty());
         assert!(events.is_empty());
+    }
+
+    #[test]
+    fn codex_overload_requires_vetted_identifiers_and_cannot_override_a_refusal() {
+        let prose = r#"data: {"type":"error","message":"at capacity"}"#;
+        let refusal = r#"data: {"type":"error","code":"permission_denied"}"#;
+        let busy = r#"data: {"type":"response.failed","response":{"error":{"type":"service_unavailable_error","code":"server_is_overloaded"}}}"#;
+        for frames in [
+            &[prose, ""][..],
+            &[refusal, "", busy, ""],
+            &[busy, "", refusal, ""],
+        ] {
+            let (decoder, _, _) = drive(frames);
+            let failure = decoder.terminal_result().unwrap_err();
+            assert_eq!(failure.code, "responses_failed");
+            assert!(!failure.is_retryable());
+        }
     }
 
     #[test]
@@ -4769,6 +4837,9 @@ mod xai_capacity_retry_tests {
             ("invalid_request_error", "insufficient_quota"),
             ("authentication_error", "quota_exceeded"),
             ("server_error", "invalid_api_key"),
+            ("permission_error", "server_is_overloaded"),
+            ("service_unavailable_error", "quota_exceeded"),
+            ("service_unavailable_error", "unknown"),
             ("unknown", "absent"),
         ] {
             let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -6238,6 +6309,16 @@ mod send_retry_tests {
         max_retries: u32,
         tx: &mpsc::UnboundedSender<StreamEvent>,
     ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        run_codex_with_history(base_url, router, max_retries, tx, &[]).await
+    }
+
+    async fn run_codex_with_history(
+        base_url: &str,
+        router: &dyn CodexAccountRouter,
+        max_retries: u32,
+        tx: &mpsc::UnboundedSender<StreamEvent>,
+        messages: &[crate::SharedMessage],
+    ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
         let cfg = ProviderConfig {
             base_url: base_url.to_string(),
             model: "gpt-5.6-sol".to_string(),
@@ -6249,7 +6330,7 @@ mod send_retry_tests {
             router,
             &[],
             &Some("test".to_string()),
-            &[],
+            messages,
             tx,
             None,
             None,
@@ -6525,6 +6606,121 @@ mod send_retry_tests {
             ],
             "both exhausted seats reported for cooldown"
         );
+    }
+
+    // One HTTP 200 attempt can deliver both terminal frames. The metadata
+    // before them is not output, and the provider's prose is not a retry key.
+    const CODEX_OVERLOAD: &str = concat!(
+        "data: {\"type\":\"response.created\"}\n\n",
+        "data: {\"type\":\"response.in_progress\"}\n\n",
+        "data: {\"type\":\"response.metadata\"}\n\n",
+        "data: {\"type\":\"error\",\"error\":{\"type\":\"service_unavailable_error\",\"code\":\"server_is_overloaded\",\"message\":\"ECHOED\"}}\n\n",
+        "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"type\":\"service_unavailable_error\",\"code\":\"server_is_overloaded\",\"message\":\"ECHOED\"}}}\n\n",
+    );
+
+    #[tokio::test]
+    async fn codex_overload_retries_only_the_current_request_on_the_same_account() {
+        let (url, seen) = spawn_scripted_codex(vec![
+            (StatusCode::OK, vec![], CODEX_OVERLOAD),
+            (StatusCode::OK, vec![], CODEX_SSE_SUCCESS),
+        ])
+        .await;
+        let router = ScriptedRouter::new(
+            pinned("astra1", "acct_A", true),
+            vec![Some(pinned("astra2", "acct_B", true))],
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let history = [
+            Arc::new(json!({"role":"user","content":"record it"})),
+            Arc::new(json!({"role":"assistant","content":[
+                {"type":"tool_use","id":"call_1","name":"write","input":{}}
+            ]})),
+            Arc::new(json!({"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"call_1","content":"recorded"}
+            ]})),
+        ];
+        let reply = run_codex_with_history(&url, &router, 1, &tx, &history)
+            .await
+            .unwrap();
+        assert_eq!(reply["content"], json!([{"type":"text","text":"hello"}]));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].account, "acct_A");
+        assert_eq!(seen[0].account, seen[1].account);
+        assert_eq!(seen[0].bearer, seen[1].bearer);
+        assert_eq!(seen[0].body, seen[1].body);
+        let body: Value = serde_json::from_slice(&seen[0].body).unwrap();
+        assert_eq!(
+            body["input"].as_array().unwrap().last().unwrap(),
+            &json!({"type":"function_call_output","call_id":"call_1","output":"recorded"})
+        );
+        assert_eq!(router.failover_calls.load(Ordering::SeqCst), 0);
+        assert!(router.reports().is_empty());
+        let mut retries = 0;
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                StreamEvent::Session(crate::SessionEvent::Retry(text)) => {
+                    assert!(text.contains("Codex") && text.contains("1/1"), "{text}");
+                    assert!(!text.contains("ECHOED"));
+                    retries += 1;
+                }
+                StreamEvent::Llm(crate::LlmEvent::ToolUse { .. }) => panic!("replayed tool"),
+                _ => {}
+            }
+        }
+        assert_eq!(retries, 1);
+    }
+
+    #[tokio::test]
+    async fn codex_overload_shares_the_http_budget_and_exhausts_cleanly() {
+        let overload = (StatusCode::OK, vec![], CODEX_OVERLOAD);
+        let unavailable = (StatusCode::SERVICE_UNAVAILABLE, vec![], "{}");
+        for (budget, first) in [(0, overload.clone()), (1, overload.clone()), (1, unavailable)] {
+            let (url, seen) = spawn_scripted_codex(vec![first, overload.clone()]).await;
+            let err = run_codex(&url, budget).await.unwrap_err();
+            assert_eq!(seen.lock().unwrap().len(), 1 + budget as usize);
+            assert_eq!(err.to_string(), format!("Codex{RESPONSES_CAPACITY_SUFFIX}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_overload_never_replays_output_even_if_the_ui_saw_nothing() {
+        for body in [
+            concat!(
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
+                "data: {\"type\":\"error\",\"code\":\"server_is_overloaded\"}\n\n",
+            ),
+            concat!(
+                "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"x\"}\n\n",
+                "data: {\"type\":\"error\",\"code\":\"server_is_overloaded\"}\n\n",
+            ),
+            concat!(
+                "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"name\":\"write\",\"call_id\":\"call_1\"}}\n\n",
+                "data: {\"type\":\"error\",\"code\":\"server_is_overloaded\"}\n\n",
+            ),
+            concat!(
+                "data: {\"type\":\"response.web_search_call.searching\"}\n\n",
+                "data: {\"type\":\"error\",\"code\":\"server_is_overloaded\"}\n\n",
+            ),
+            "data: {\"type\":\"response.failed\",\"response\":{\"usage\":{\"output_tokens\":2},\"error\":{\"code\":\"server_is_overloaded\"}}}\n\n",
+            "data: {\"type\":\"response.failed\",\"response\":{\"output\":[{\"type\":\"reasoning\"}],\"error\":{\"code\":\"server_is_overloaded\"}}}\n\n",
+        ] {
+            let (url, seen) = spawn_scripted_codex(vec![
+                (StatusCode::OK, vec![], body),
+                (StatusCode::OK, vec![], CODEX_SSE_SUCCESS),
+            ])
+            .await;
+            let err = run_codex(&url, 1).await.unwrap_err();
+            assert_eq!(seen.lock().unwrap().len(), 1, "{body}");
+            assert!(err.to_string().contains("not retried"), "{err}");
+            let runtime = super::super::net::provider_error_to_runtime(err);
+            assert!(matches!(runtime, crate::RuntimeError::ApiStatus(_)));
+            // The driver must not start the whole turn again either.
+            assert_eq!(
+                crate::extensions::session_driver::classify_error(&runtime.to_string()).0,
+                crate::extensions::session_driver::Outcome::Blocked
+            );
+        }
     }
 
     /// In-stream quota failure (HTTP 200 + terminal `insufficient_quota`)

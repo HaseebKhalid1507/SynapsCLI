@@ -409,6 +409,50 @@ async fn codex_failed_and_incomplete_responses_record_their_usage() {
     }
 }
 
+#[tokio::test]
+async fn codex_overload_records_one_attempt_per_send_even_on_cancel() {
+    const BUSY: &str = concat!(
+        "data: {\"type\":\"error\",\"code\":\"server_is_overloaded\"}\n\n",
+        "data: {\"type\":\"response.failed\",\"response\":{",
+        "\"error\":{\"type\":\"service_unavailable_error\",\"code\":\"server_is_overloaded\"},",
+        "\"usage\":{\"input_tokens\":12,\"output_tokens\":0}}}\n\n",
+    );
+    for cancel in [true, false] {
+        let upstream =
+            spawn_stub("/codex/responses", vec![codex(BUSY), codex(CODEX_COMPLETED)]).await;
+        let s = session();
+        let (outcome, _) = drive_codex(
+            &upstream,
+            &s.request_trace(CODEX_MODEL),
+            1,
+            cancel.then_some(retry_backoff),
+        )
+        .await;
+        let traces = s.sink.records();
+        assert!(matches!(
+            &traces[0].outcome.terminal,
+            TurnOutcome::ProviderFailed { code, .. } if code == "responses_capacity"
+        ));
+        if cancel {
+            assert!(outcome.unwrap_err().to_string().contains("canceled"));
+            assert_one_attempt(&s);
+        } else {
+            outcome.unwrap();
+            let records = s.api_log_records();
+            assert_eq!(records.len(), 2);
+            assert_eq!(usage_of(&records[0]), (12, 0, 0, 0));
+            assert_eq!(usage_of(&records[1]), (40, 0, 0, 2));
+            assert_eq!(traces.len(), 2);
+            assert_eq!(traces[0].request_id, traces[1].request_id);
+            assert_eq!(traces[1].outcome.terminal, TurnOutcome::Completed);
+            let retries = &traces[1].outcome.retries;
+            assert_eq!(retries.len(), 1);
+            assert_eq!(retries[0].class, super::RetryClass::Overloaded);
+            assert_eq!(retries[0].delay_ms, 1000);
+        }
+    }
+}
+
 /// A completed-but-empty response is billed, then retried: its own record
 /// (attempt 1) keeps that usage; the retry is attempt 2.
 #[tokio::test]
