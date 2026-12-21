@@ -86,6 +86,8 @@ pub struct Pong {
     pub pid: u32,
     pub uptime_s: u64,
     pub sessions: usize,
+    /// `--disable-plugin` names (empty: none, or a daemon that predates it).
+    pub disabled_plugins: Vec<String>,
 }
 
 /// What `synaps auth state` got from the daemon.
@@ -246,7 +248,9 @@ impl Connected {
 
     pub async fn ping(&mut self) -> Result<Pong, TransportError> {
         match self.request(ClientFrame::Ping).await? {
-            DaemonFrame::Pong { pid, uptime_s, sessions } => Ok(Pong { pid, uptime_s, sessions }),
+            DaemonFrame::Pong { pid, uptime_s, sessions, disabled_plugins } => {
+                Ok(Pong { pid, uptime_s, sessions, disabled_plugins })
+            }
             other => Err(TransportError::Protocol(format!("expected pong, got {other:?}"))),
         }
     }
@@ -284,7 +288,9 @@ impl Connected {
     /// `Purge` → the daemon runs `memstat::purge_arenas()`; replies `Pong`.
     pub async fn purge(&mut self) -> Result<Pong, TransportError> {
         match self.request(ClientFrame::Purge).await? {
-            DaemonFrame::Pong { pid, uptime_s, sessions } => Ok(Pong { pid, uptime_s, sessions }),
+            DaemonFrame::Pong { pid, uptime_s, sessions, disabled_plugins } => {
+                Ok(Pong { pid, uptime_s, sessions, disabled_plugins })
+            }
             DaemonFrame::Error { message, .. } => Err(TransportError::Protocol(message)),
             other => Err(TransportError::Protocol(format!("expected pong, got {other:?}"))),
         }
@@ -1243,6 +1249,10 @@ impl ClientTransport for SocketTransport {
     fn addressed_replies(&self) -> bool {
         self.welcome.supports(FEATURE_ADDRESSED_REPLIES)
     }
+
+    fn interactive_plugin_commands(&self) -> bool {
+        self.welcome.supports(FEATURE_INTERACTIVE_PLUGIN_COMMANDS)
+    }
 }
 
 #[cfg(test)]
@@ -1287,9 +1297,11 @@ mod tests {
                         daemon_build: String::new(),
                         features: Vec::new(),
                         boot_id: String::new(),
+                        config_path: None,
+                        memory_backend: None,
                     })
                 }
-                ClientFrame::Ping => DaemonFrame::Pong { pid: 1, uptime_s: 0, sessions: 0 },
+                ClientFrame::Ping => DaemonFrame::Pong { pid: 1, uptime_s: 0, sessions: 0, disabled_plugins: Vec::new() },
                 ClientFrame::Attach(_) => DaemonFrame::Attached(AttachedWire::new(
                     ClientId(7),
                     AttachSnapshot {
@@ -1654,6 +1666,8 @@ mod tests {
                 daemon_build: String::new(),
                 features: Vec::new(),
                 boot_id: String::new(),
+                config_path: None,
+                memory_backend: None,
             });
             w.write_all(encode_line(&welcome).unwrap().as_bytes()).await.unwrap();
             line.clear();
@@ -1695,6 +1709,8 @@ mod tests {
                 daemon_build: String::new(),
                 features: Vec::new(),
                 boot_id: String::new(),
+                config_path: None,
+                memory_backend: None,
             });
             w.write_all(encode_line(&welcome).unwrap().as_bytes())
                 .await
@@ -1736,6 +1752,8 @@ mod tests {
             daemon_build: String::new(),
             features,
             boot_id: String::new(),
+            config_path: None,
+            memory_backend: None,
         });
         w.write_all(encode_line(&welcome).unwrap().as_bytes()).await.unwrap();
         let mut sent = Vec::new();

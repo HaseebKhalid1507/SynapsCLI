@@ -6,6 +6,11 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **Windows daemon and session pipes check both peers** (#400). A new
+  client refuses a pipe without an integrity label, even for `daemon reload`.
+  Use the previous executable to request a graceful hand-off or stop before
+  switching binaries. See the [Windows upgrade instructions](docs/daemon-mode.md#upgrading-a-windows-daemon-without-a-pipe-label).
+  Ctrl+Break now requests a clean daemon shutdown.
 - **Two clients attaching to the same session at the same moment no longer
   get mixed up** (#457). Each attach now gets the answer to its own request.
   Before, both could be told the same client id, or each the other's, with a
@@ -81,6 +86,26 @@ All notable changes to this project will be documented in this file.
   `inject.forget` feature, the result shape and the marker text are the
   same.
 ### Added
+
+- `synaps daemon --disable-plugin NAME` (repeatable) starts the daemon
+  without one plugin for this launch only, as if it were in
+  `disabled_plugins`, without changing the config. `--detach` and
+  `daemon reload` keep it; `daemon status` and `pong` report it when set.
+  See [docs/daemon-mode.md](docs/daemon-mode.md#starting-without-a-plugin---disable-plugin).
+
+- **Plugin commands and keybinds work in the daemon TUI.** The TUI on the
+  daemon socket (`synaps`, `synaps --attach`) now reads the plugin
+  manifests when it attaches, so plugin slash commands and plugin
+  keybinds exist there as they do in-process. `disabled_plugins` applies,
+  and a key in the `keybinds` config wins over a plugin's. The commands
+  run on the daemon: an interactive one (`"interactive": true`) on the
+  daemon's extension, whose output the TUI shows as before; one from a
+  `session.drive` plugin arms its driver. `PluginCommand` answers
+  `{kind: "interactive_output", events, notice?, error?}` for these;
+  feature `interactive_plugin_commands`. Against an older daemon the TUI
+  does not send them and says to run `synaps daemon reload`.
+  `SYNAPS_ATTACH_PLUGINS=0` keeps the old client (builtin commands and
+  your keybinds only).
 
 - **GPT-6.3 Astra, GPT-6.1 Terra and GPT-6 Sol join the Codex models.**
   Their reasoning levels, defaults and image input follow the live Codex

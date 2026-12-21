@@ -99,6 +99,13 @@ pub const FEATURE_PROMPT_OUTCOME: &str = "prompt_outcome";
 /// `DaemonTooOld`).
 pub const FEATURE_CACHE_EXPIRY: &str = "cache_expiry";
 
+/// `Welcome.features` entry: `PluginCommand` also runs an interactive
+/// (extension-backed) plugin command, on the daemon's extension, and
+/// answers `{kind: "interactive_output", events, notice?, error?}`. An
+/// older daemon decodes the frame but answers such a command with an
+/// error, so a client checks this first and asks for a reload instead.
+pub const FEATURE_INTERACTIVE_PLUGIN_COMMANDS: &str = "interactive_plugin_commands";
+
 /// `CatalogPage.limit` when absent, and its ceiling.
 pub const CATALOG_PAGE_DEFAULT_LIMIT: u32 = 50;
 pub const CATALOG_PAGE_MAX_LIMIT: u32 = 200;
@@ -121,6 +128,7 @@ pub fn daemon_features() -> Vec<String> {
         FEATURE_ADDRESSED_REPLIES.to_string(),
         FEATURE_PROMPT_OUTCOME.to_string(),
         FEATURE_CACHE_EXPIRY.to_string(),
+        FEATURE_INTERACTIVE_PLUGIN_COMMANDS.to_string(),
     ]
 }
 /// Exact-match policy today (`min == max == PROTOCOL_VERSION`).
@@ -511,6 +519,11 @@ pub enum DaemonFrame {
         pid: u32,
         uptime_s: u64,
         sessions: usize,
+        /// Plugins this daemon was started without (`--disable-plugin`).
+        /// Additive: omitted when empty, and a frame without it (an older
+        /// daemon's too) reads empty.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        disabled_plugins: Vec<String>,
     },
     SessionList {
         sessions: Vec<SessionMeta>,
@@ -722,6 +735,16 @@ pub struct Welcome {
     /// from an older daemon.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub boot_id: String,
+    /// Canonical absolute path of the config file this daemon image read at
+    /// start. Fixed for the image's lifetime. Omitted by older daemons:
+    /// unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_path: Option<String>,
+    /// The memory backend this daemon image bound at start: "axel",
+    /// "legacy" (the plain-file store) or "unavailable". Selection, not
+    /// health. Omitted by older daemons: unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_backend: Option<String>,
 }
 
 impl Welcome {
@@ -2246,10 +2269,13 @@ mod tests {
                 daemon_build: "abc1234".into(),
                 features: Vec::new(),
                 boot_id: String::new(),
+                config_path: Some("/home/u/.synaps-cli/config".into()),
+                memory_backend: Some("legacy".into()),
             }),
             DaemonFrame::Refused { reason: RefuseReason::Version { daemon_version: 2, min: 2, max: 2 }, message: "no".into() },
             DaemonFrame::Refused { reason: RefuseReason::ReloadRefused { why: "older".into() }, message: "no".into() },
-            DaemonFrame::Pong { pid: 1, uptime_s: 2, sessions: 0 },
+            DaemonFrame::Pong { pid: 1, uptime_s: 2, sessions: 0, disabled_plugins: Vec::new() },
+            DaemonFrame::Pong { pid: 1, uptime_s: 2, sessions: 0, disabled_plugins: vec!["p".into()] },
             DaemonFrame::SessionList { sessions: vec![meta()] },
             DaemonFrame::Attached(AttachedWire::new(
                 ClientId(1),
@@ -2316,6 +2342,19 @@ mod tests {
             let back: DaemonFrame = decode_line(line.trim_end()).unwrap();
             assert_eq!(serde_json::to_string(&back).unwrap(), line.trim_end());
         }
+    }
+
+    /// `--disable-plugin`: `disabled_plugins` is sent only when set, and a
+    /// Pong without it (an older daemon's) reads empty.
+    #[test]
+    fn pong_disabled_plugins_is_additive() {
+        let pong = |disabled_plugins: Vec<String>| DaemonFrame::Pong { pid: 7, uptime_s: 9, sessions: 3, disabled_plugins };
+        let old = r#"{"type":"pong","pid":7,"uptime_s":9,"sessions":3}"#;
+        assert_eq!(encode_line(&pong(Vec::new())).unwrap().trim_end(), old);
+        let on = encode_line(&pong(vec!["a".into(), "b".into()])).unwrap();
+        assert_eq!(on.trim_end(), r#"{"type":"pong","pid":7,"uptime_s":9,"sessions":3,"disabled_plugins":["a","b"]}"#);
+        assert!(matches!(decode_line::<DaemonFrame>(old).unwrap(), DaemonFrame::Pong { disabled_plugins, .. } if disabled_plugins.is_empty()));
+        assert!(matches!(decode_line::<DaemonFrame>(on.trim_end()).unwrap(), DaemonFrame::Pong { disabled_plugins, .. } if disabled_plugins == ["a", "b"]));
     }
 
     #[test]
@@ -2534,6 +2573,8 @@ mod tests {
             daemon_build: String::new(),
             features: daemon_features(),
             boot_id: String::new(),
+            config_path: None,
+            memory_backend: None,
         };
         assert!(!serde_json::to_string(&w).unwrap().contains("boot_id"));
         w.boot_id = "9f3c61d2a07e45b1".into();
@@ -2548,6 +2589,27 @@ mod tests {
         let back: Welcome = serde_json::from_value(old).unwrap();
         assert_eq!(back.boot_id, "");
         assert!(!back.supports(FEATURE_SESSION_WORKERS));
+    }
+
+    #[test]
+    fn welcome_config_path_and_memory_backend_are_optional() {
+        // An older daemon's Welcome has neither field: both read as unknown.
+        let old = r#"{"protocol_version":3,"daemon_version":"0.9.0","pid":1,"profile":null,"sessions":[],"progressive_tool_disclosure":true}"#;
+        let mut w: Welcome = serde_json::from_str(old).unwrap();
+        assert_eq!(w.config_path, None);
+        assert_eq!(w.memory_backend, None);
+        // Unknown stays unknown on the wire: no null keys.
+        let json = serde_json::to_value(&w).unwrap();
+        assert!(json.get("config_path").is_none(), "{json}");
+        assert!(json.get("memory_backend").is_none(), "{json}");
+        w.config_path = Some("/home/u/.synaps-cli/config".into());
+        w.memory_backend = Some("legacy".into());
+        let json = serde_json::to_value(&w).unwrap();
+        assert_eq!(json["config_path"], "/home/u/.synaps-cli/config");
+        assert_eq!(json["memory_backend"], "legacy");
+        let back: Welcome = serde_json::from_value(json).unwrap();
+        assert_eq!(back.config_path.as_deref(), Some("/home/u/.synaps-cli/config"));
+        assert_eq!(back.memory_backend.as_deref(), Some("legacy"));
     }
 
     #[test]
@@ -2613,6 +2675,8 @@ mod tests {
             daemon_build: String::new(),
             features: daemon_features(),
             boot_id: String::new(),
+            config_path: Some("/home/u/.synaps-cli/config".into()),
+            memory_backend: Some("legacy".into()),
         })
         .unwrap()
         .to_lowercase();
@@ -2674,6 +2738,8 @@ mod tests {
             daemon_build: String::new(),
             features: Vec::new(),
             boot_id: String::new(),
+            config_path: None,
+            memory_backend: None,
         };
         let old: Welcome = serde_json::from_str(&serde_json::to_string(&w).unwrap()).unwrap();
         assert!(!old.supports(FEATURE_OWNED_SESSIONS));
@@ -2837,6 +2903,8 @@ mod catalog_page_tests {
                 daemon_build: String::new(),
                 features: daemon_features(),
                 boot_id: String::new(),
+                config_path: None,
+                memory_backend: None,
             })
             .unwrap();
             for row in [&list["sessions"][0], &welcome["sessions"][0], &serde_json::to_value(&m).unwrap()] {

@@ -92,13 +92,112 @@ pub(crate) fn strip_ansi(s: &str) -> String {
     result
 }
 
+/// Windows: the folders Git Bash mounts at `/` and at `/tmp`.
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GitBashMounts {
+    pub(crate) root: PathBuf,
+    pub(crate) tmp: PathBuf,
+}
+
+/// Windows: a path in Git Bash's form as the Windows path Git Bash means by
+/// it. The `bash` tool runs Git Bash there, so its output shows paths in that
+/// form and the model hands them to `read`, `write` and the other path
+/// tools. Windows reads `/c/Users/x` as `\c\Users\x` on the current drive, so
+/// `write` made `C:\c\Users\x` and said it wrote the file, while `bash` kept
+/// looking in `C:\Users\x`; `/tmp/x` went to `C:\tmp\x` the same way. The two
+/// tools named different files with one string.
+///
+/// - `/c`, `/c/Users/x`: a single ASCII letter right after the first `/` is a
+///   drive (`C:\`, `C:\Users\x`). This needs no `mounts`.
+/// - `/tmp`, `/tmp/x`: under `mounts.tmp`. Git Bash decides that folder when
+///   it starts and it is not always `%TEMP%`, so it is asked, never guessed.
+/// - Any other `/x/y`, and `/` itself: under `mounts.root`, Git's own folder,
+///   as `bash` reads it.
+/// - `/dev/…` and `/proc/…` are not files on disk, and `//server/share` is a
+///   network path: left as written. So is everything when `mounts` is `None`
+///   (no Git for Windows), apart from drives.
+///
+/// A folder that really is `\c` at a drive's root is still reached as `C:\c`
+/// or `\c`.
+#[cfg(windows)]
+fn git_bash_path(path: &str, mounts: Option<&GitBashMounts>) -> Option<PathBuf> {
+    let rest = path.strip_prefix('/')?;
+    if rest.starts_with('/') {
+        return None;
+    }
+    let mut parts = rest.split('/').filter(|p| !p.is_empty());
+    let mut native = match parts.next() {
+        Some(d) if d.len() == 1 && d.as_bytes()[0].is_ascii_alphabetic() => {
+            PathBuf::from(format!("{}:\\", d.to_ascii_uppercase()))
+        }
+        Some("dev" | "proc") => return None,
+        Some("tmp") => mounts?.tmp.clone(),
+        Some(first) => mounts?.root.join(first),
+        None => mounts?.root.clone(),
+    };
+    native.extend(parts);
+    Some(native)
+}
+
+/// Windows: [`GitBashMounts`] of the Git for Windows the path tools already
+/// run their GNU programs from (`unix_programs`), asked once from its own
+/// `cygpath`. `None` without one. The answer is the engine process's: a chat
+/// whose own environment moves Git Bash's `/tmp` is not followed.
+#[cfg(windows)]
+fn git_bash_mounts() -> Option<&'static GitBashMounts> {
+    static MOUNTS: std::sync::OnceLock<Option<GitBashMounts>> = std::sync::OnceLock::new();
+    MOUNTS
+        .get_or_init(|| {
+            let cygpath = super::unix_programs::git_program("cygpath")?;
+            let out = std::process::Command::new(cygpath)
+                .args(["-w", "/", "/tmp"])
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .ok()
+                .filter(|out| out.status.success())?;
+            let text = String::from_utf8(out.stdout).ok()?;
+            let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+            let root = PathBuf::from(lines.next()?);
+            let tmp = PathBuf::from(lines.next()?);
+            (root.is_absolute() && tmp.is_absolute()).then_some(GitBashMounts { root, tmp })
+        })
+        .as_ref()
+}
+
+/// The folder `~` stands for: `HOME`. On Windows nothing sets `HOME` for a
+/// program started outside Git Bash, so `~/x` stayed a folder named `~` in
+/// the chat's folder; there it falls back to `USERPROFILE`, which is what
+/// Git Bash itself makes `HOME` from.
+fn home_var() -> Option<String> {
+    let home = std::env::var("HOME").ok();
+    #[cfg(windows)]
+    let home = home
+        .filter(|h| !h.is_empty())
+        .or_else(|| std::env::var("USERPROFILE").ok());
+    home
+}
+
 pub(crate) fn expand_path(path: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        // A drive needs no lookup; anything else rooted at `/` asks Git Bash.
+        let native = git_bash_path(path, None).or_else(|| {
+            (path.starts_with('/') && !path.starts_with("//"))
+                .then(|| git_bash_path(path, git_bash_mounts()))
+                .flatten()
+        });
+        if let Some(native) = native {
+            return native;
+        }
+    }
     if path.starts_with("~/") {
-        if let Ok(home) = std::env::var("HOME") {
+        if let Some(home) = home_var() {
             return PathBuf::from(home).join(path.strip_prefix("~/").unwrap());
         }
     } else if path == "~" {
-        if let Ok(home) = std::env::var("HOME") {
+        if let Some(home) = home_var() {
             return PathBuf::from(home);
         }
     }
@@ -277,9 +376,110 @@ mod tests {
             resolve_path_in("rel/file.txt", Some(base)),
             base.join("rel/file.txt")
         );
+        // Windows reads `/abs` as Git Bash does, when there is one (see
+        // `a_git_bash_path_follows_git_bashs_mounts`).
+        #[cfg(not(windows))]
         assert_eq!(
             resolve_path_in("/abs/file.txt", Some(base)),
             PathBuf::from("/abs/file.txt")
+        );
+    }
+
+    /// A path `bash` (Git Bash) printed names the same file for the path
+    /// tools, whatever the chat's folder: before, `/c/_git/notes.json` was
+    /// written to `C:\c\_git\notes.json`.
+    #[cfg(windows)]
+    #[test]
+    fn a_git_bash_drive_path_is_the_windows_path_it_names() {
+        for (raw, want) in [
+            ("/c/_git/notes.json", r"C:\_git\notes.json"),
+            ("/C/_git/notes.json", r"C:\_git\notes.json"),
+            ("/d/a/b", r"D:\a\b"),
+            ("/c", r"C:\"),
+            ("/c/", r"C:\"),
+        ] {
+            assert_eq!(expand_path(raw).to_str(), Some(want), "{raw}");
+            let chat = std::path::Path::new(r"D:\chat");
+            assert_eq!(
+                resolve_path_in(raw, Some(chat)).to_str(),
+                Some(want),
+                "{raw}"
+            );
+        }
+        // Never a Git Bash path, with Git for Windows or without: as written.
+        for raw in [
+            "//c/x",
+            "//server/share/x",
+            "c/x",
+            r"C:\x",
+            "C:/x",
+            r"\c\x",
+            "",
+        ] {
+            assert_eq!(expand_path(raw).to_str(), Some(raw), "{raw}");
+        }
+    }
+
+    /// `/tmp` and the rest of Git Bash's tree go where Git Bash mounts them
+    /// (before, `/tmp/x.py` was written to `C:\tmp\x.py`); without Git for
+    /// Windows only a drive is known.
+    #[cfg(windows)]
+    #[test]
+    fn a_git_bash_path_follows_git_bashs_mounts() {
+        let mounts = GitBashMounts {
+            root: PathBuf::from(r"C:\Program Files\Git"),
+            tmp: PathBuf::from(r"C:\Users\x\AppData\Local\Temp"),
+        };
+        let with = |raw: &str| git_bash_path(raw, Some(&mounts));
+        let shown = |p: Option<PathBuf>| p.map(|p| p.to_str().unwrap().to_string());
+        for (raw, want) in [
+            ("/tmp", r"C:\Users\x\AppData\Local\Temp"),
+            ("/tmp/", r"C:\Users\x\AppData\Local\Temp"),
+            ("/tmp/a/b.py", r"C:\Users\x\AppData\Local\Temp\a\b.py"),
+            ("/", r"C:\Program Files\Git"),
+            ("/etc/fstab", r"C:\Program Files\Git\etc\fstab"),
+            ("/usr/bin/ls.exe", r"C:\Program Files\Git\usr\bin\ls.exe"),
+            // Only `/tmp` is the mount: another case, or a longer name, is in Git's folder.
+            ("/TMP/x", r"C:\Program Files\Git\TMP\x"),
+            ("/tmpfile", r"C:\Program Files\Git\tmpfile"),
+            ("/cc/x", r"C:\Program Files\Git\cc\x"),
+            ("/1/x", r"C:\Program Files\Git\1\x"),
+            // A drive never asks the mounts.
+            ("/c/tmp/x", r"C:\tmp\x"),
+        ] {
+            assert_eq!(shown(with(raw)).as_deref(), Some(want), "{raw}");
+        }
+        for raw in [
+            "/dev/null",
+            "/proc/cpuinfo",
+            "//tmp/x",
+            "tmp/x",
+            "~/x",
+            r"C:\tmp\x",
+            "",
+        ] {
+            assert_eq!(with(raw), None, "{raw}");
+        }
+        // Without Git for Windows: drives only.
+        assert_eq!(shown(git_bash_path("/c/x", None)).as_deref(), Some(r"C:\x"));
+        for raw in ["/tmp/x", "/etc/fstab", "/"] {
+            assert_eq!(git_bash_path(raw, None), None, "{raw}");
+        }
+    }
+
+    /// With no `HOME` (a Windows program started outside Git Bash), `~` is
+    /// the user's folder, not a folder named `~` in the chat's folder.
+    #[cfg(windows)]
+    #[test]
+    fn a_tilde_is_the_users_folder_when_home_is_not_set() {
+        if std::env::var_os("HOME").is_some() {
+            return; // `HOME` wins, as before; this run can't show the fallback.
+        }
+        let profile = std::env::var("USERPROFILE").unwrap();
+        assert_eq!(expand_path("~"), PathBuf::from(&profile));
+        assert_eq!(
+            expand_path("~/notes.md"),
+            PathBuf::from(&profile).join("notes.md")
         );
     }
 
@@ -438,8 +638,13 @@ mod tests {
 
     #[test]
     fn test_expand_path_absolute_unchanged() {
-        let result = expand_path("/absolute/path");
-        assert_eq!(result, PathBuf::from("/absolute/path"));
+        // Windows: `/absolute/path` is a Git Bash path there
+        // (`a_git_bash_path_follows_git_bashs_mounts`); an absolute path is a drive's.
+        #[cfg(not(windows))]
+        let raw = "/absolute/path";
+        #[cfg(windows)]
+        let raw = r"C:\absolute\path";
+        assert_eq!(expand_path(raw), PathBuf::from(raw));
     }
 
     #[test]

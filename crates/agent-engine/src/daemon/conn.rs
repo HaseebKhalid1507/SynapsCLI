@@ -183,13 +183,32 @@ fn spawn_writer(mut w: ServerWriteHalf) -> (mpsc::Sender<DaemonFrame>, tokio::ta
 }
 
 pub async fn serve(state: Arc<DaemonState>, stream: ServerStream, shutdown: CancellationToken) {
+    // Windows: keep the pipe's handle, to identify the client after `Hello`
+    // (the halves keep the pipe open).
+    #[cfg(windows)]
+    let peer = crate::ipc::PeerHandle::of(&stream);
     let (r, w) = crate::ipc::split_server(stream);
     let mut reader = BufReader::new(r);
     let (tx, writer) = spawn_writer(w);
     let mut line = String::new();
 
     // ── handshake: first frame MUST be Hello ──
-    let hello = match tokio::time::timeout(HELLO_TIMEOUT, read_frame(&mut reader, &mut line)).await {
+    let first = tokio::time::timeout(HELLO_TIMEOUT, read_frame(&mut reader, &mut line)).await;
+    // The Windows `admit` (Unix checks the peer's uid on accept,
+    // `listener.rs`): whoever wrote the first bytes must be the daemon's user,
+    // at its integrity level or higher, and unconfined. It runs before any
+    // reply, whatever the frame was (a refusal or an error frame is a reply
+    // too). Refused: no frame, the client sees EOF.
+    #[cfg(windows)]
+    if matches!(first, Ok(Ok(Read::Frame(_) | Read::Bad(_) | Read::Oversize))) {
+        if let Err(why) = crate::ipc::admit_client(peer, &crate::ipc::own_identity()) {
+            tracing::warn!("daemon: refused connection: {why}");
+            drop(tx);
+            let _ = writer.await;
+            return;
+        }
+    }
+    let hello = match first {
         Ok(Ok(Read::Frame(ClientFrame::Hello(h)))) => h,
         Ok(Ok(Read::Frame(_))) | Ok(Ok(Read::Bad(_))) => {
             let _ = tx
@@ -247,6 +266,8 @@ pub async fn serve(state: Arc<DaemonState>, stream: ServerStream, shutdown: Canc
         daemon_build: crate::session::wire::build_id().to_string(),
         features: crate::session::wire::daemon_features(),
         boot_id: state.boot_id.clone(),
+        config_path: state.host.started_config_path().map(str::to_owned),
+        memory_backend: Some(state.host.started_memory_backend().to_owned()),
     };
     if tx.send(DaemonFrame::Welcome(welcome)).await.is_err() {
         return;
@@ -282,7 +303,7 @@ pub async fn serve(state: Arc<DaemonState>, stream: ServerStream, shutdown: Canc
                 // `daemon status` and `daemon reload` read daemon.json after a Ping.
                 state.heal_daemon_json();
                 let _ = tx
-                    .send(DaemonFrame::Pong { pid: std::process::id(), uptime_s: state.uptime_s(), sessions: state.live_sessions().len() })
+                    .send(state.pong())
                     .await;
             }
             Ok(Read::Frame(ClientFrame::Sessions)) => {
@@ -374,7 +395,7 @@ pub async fn serve(state: Arc<DaemonState>, stream: ServerStream, shutdown: Canc
                     tracing::warn!(error = %e, "daemon: jemalloc purge failed");
                 }
                 let _ = tx
-                    .send(DaemonFrame::Pong { pid: std::process::id(), uptime_s: state.uptime_s(), sessions: state.live_sessions().len() })
+                    .send(state.pong())
                     .await;
             }
             // `synaps auth state`: the host broker's in-memory account state.
@@ -754,7 +775,7 @@ pub async fn serve(state: Arc<DaemonState>, stream: ServerStream, shutdown: Canc
                 // `daemon status` and `daemon reload` read daemon.json after a Ping.
                 state.heal_daemon_json();
                 let _ = tx
-                    .send(DaemonFrame::Pong { pid: std::process::id(), uptime_s: state.uptime_s(), sessions: state.live_sessions().len() })
+                    .send(state.pong())
                     .await;
             }
             Ok(Read::Frame(ClientFrame::Sessions)) => {
