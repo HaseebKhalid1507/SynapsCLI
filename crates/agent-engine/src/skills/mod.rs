@@ -282,7 +282,8 @@ async fn register_loaded(
     Arc<CommandRegistry>,
     Arc<std::sync::RwLock<keybinds::KeybindRegistry>>,
 ) {
-    let disabled = crate::extensions::launch_disabled::merged(&config.disabled_plugins);
+    let disabled =
+        disabled_for_plugins(&plugins, config, &crate::extensions::launch_disabled::names());
     let skills = config::filter_disabled(skills, &disabled, &config.disabled_skills);
     let (plugins, kb_registry) = enabled_plugins_and_keybinds(plugins, config, &disabled);
 
@@ -316,18 +317,20 @@ async fn register_loaded(
 /// resolves it in its own registry and runs it there.
 pub fn load_client_registries(
     config: &crate::SynapsConfig,
+    launch_disabled: &[String],
 ) -> (Arc<CommandRegistry>, keybinds::KeybindRegistry) {
     let (plugins, _skills) = loader::load_all(&loader::default_roots());
-    client_registries(plugins, config)
+    client_registries(plugins, config, launch_disabled)
 }
 
 /// [`load_client_registries`] on plugins already discovered.
 fn client_registries(
     plugins: Vec<Plugin>,
     config: &crate::SynapsConfig,
+    launch_disabled: &[String],
 ) -> (Arc<CommandRegistry>, keybinds::KeybindRegistry) {
-    let (plugins, kb_registry) =
-        enabled_plugins_and_keybinds(plugins, config, &config.disabled_plugins);
+    let disabled = disabled_for_plugins(&plugins, config, launch_disabled);
+    let (plugins, kb_registry) = enabled_plugins_and_keybinds(plugins, config, &disabled);
     tracing::info!(
         plugins = plugins.len(),
         "attach client: loaded plugin manifests"
@@ -338,6 +341,31 @@ fn client_registries(
         plugins,
     ));
     (registry, kb_registry)
+}
+
+/// Launch flags name plugin directories; commands and skills use the manifest
+/// name. Resolve both without putting transient exclusions into saved config.
+fn disabled_for_plugins(
+    plugins: &[Plugin],
+    config: &crate::SynapsConfig,
+    launch_disabled: &[String],
+) -> Vec<String> {
+    let mut disabled = crate::extensions::launch_disabled::merged_with(
+        &config.disabled_plugins,
+        launch_disabled,
+    );
+    if launch_disabled.is_empty() {
+        return disabled;
+    }
+    for plugin in plugins {
+        if plugin.root.file_name().is_some_and(|dir| {
+            launch_disabled.iter().any(|name| dir == name.as_str())
+        }) && !disabled.contains(&plugin.name)
+        {
+            disabled.push(plugin.name.clone());
+        }
+    }
+    disabled
 }
 
 /// The plugins `disabled_plugins` leaves (their commands, keybinds and help
@@ -389,7 +417,8 @@ fn build_keybind_registry(
 /// Built-ins and the existing `load_skill` tool registration are unchanged.
 pub fn reload_registry(registry: &CommandRegistry, config: &crate::SynapsConfig) {
     let (mut plugins, mut skills) = loader::load_all(&loader::default_roots());
-    let disabled = crate::extensions::launch_disabled::merged(&config.disabled_plugins);
+    let disabled =
+        disabled_for_plugins(&plugins, config, &crate::extensions::launch_disabled::names());
     skills = config::filter_disabled(skills, &disabled, &config.disabled_skills);
     retain_enabled_plugins(&mut plugins, &disabled);
     tracing::info!(skills = skills.len(), "reloaded skills");
@@ -475,7 +504,7 @@ mod tests {
     fn the_attach_client_loads_enabled_plugin_commands_and_keys() {
         use registry::{RegisteredPluginCommandBackend, Resolution};
         let (_root, plugins, config) = two_plugins();
-        let (registry, keys) = client_registries(plugins, &config);
+        let (registry, keys) = client_registries(plugins, &config, &[]);
 
         match registry.resolve("alpha:talk") {
             Resolution::PluginCommand(c) => assert!(matches!(
@@ -518,6 +547,36 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    #[serial_test::serial(synaps_base_dir)]
+    async fn launch_disabled_commands_and_keys_stay_out_of_both_registries() {
+        let (_root, mut plugins, config) = two_plugins();
+        // The flag names the install directory, not necessarily the manifest.
+        let alpha = plugins.iter_mut().find(|p| p.name == "alpha").unwrap();
+        alpha.root.set_file_name("alpha-dir");
+        let off = ["alpha-dir".to_string()];
+        let _launch = crate::extensions::launch_disabled::LaunchDisabledForTest::set(&["alpha-dir"]);
+        let (tools, _changes) = crate::ToolRegistry::new().into_shared();
+        let (daemon, daemon_keys) =
+            register_loaded(&tools, &config, plugins.clone(), Vec::new()).await;
+        let (client, keys) = client_registries(plugins.clone(), &config, &off);
+        for registry in [&daemon, &client] {
+            assert!(registry.plugins().is_empty()); // beta disabled by config, alpha by flag
+            assert!(registry.plugin_help_entries().is_empty());
+            for name in ["alpha:talk", "alpha:run", "beta:go"] {
+                assert!(matches!(registry.resolve(name), registry::Resolution::Unknown));
+            }
+        }
+        assert_eq!(binds(&daemon_keys.read().unwrap()), binds(&keys));
+        assert!(keys.match_key(KeyCode::F(5), KeyModifiers::NONE).is_none());
+        assert!(keys.match_key(KeyCode::F(6), KeyModifiers::NONE).is_some());
+        assert!(keys.match_key(KeyCode::F(7), KeyModifiers::NONE).is_none());
+        // A fresh launch with no exclusions still sees alpha, not beta.
+        let (normal, _) = client_registries(plugins, &config, &[]);
+        assert_eq!(normal.plugins().len(), 1);
+        assert_eq!(config.disabled_plugins, ["beta"]);
+    }
+
     /// The in-process boot and the attach client see the same plugin
     /// commands and the same keys for the same plugins and config.
     #[tokio::test]
@@ -526,7 +585,7 @@ mod tests {
         let (tools, _changes) = crate::ToolRegistry::new().into_shared();
         let (in_process, in_process_keys) =
             register_loaded(&tools, &config, plugins.clone(), Vec::new()).await;
-        let (client, client_keys) = client_registries(plugins, &config);
+        let (client, client_keys) = client_registries(plugins, &config, &[]);
 
         let in_process_keys = in_process_keys.read().unwrap();
         assert_eq!(binds(&in_process_keys), binds(&client_keys));

@@ -1153,8 +1153,9 @@ reload-state are the same; the operating-system pieces differ:
 
 The TUI on the socket reads the plugin manifests when it attaches, not the
 skills index: plugin slash commands and plugin keybinds work as in-process.
-`disabled_plugins` applies, and the `keybinds` config wins over a plugin's
-key. `SYNAPS_ATTACH_PLUGINS=0` turns this off (builtin commands and the
+The TUI combines `disabled_plugins` with the daemon's per-launch exclusions
+from `pong` before registering commands and keys. This never edits the config.
+The `keybinds` config wins over a plugin's key. `SYNAPS_ATTACH_PLUGINS=0` turns this off (builtin commands and the
 user's keybinds only).
 
 A plugin command runs on the daemon, never in the client:

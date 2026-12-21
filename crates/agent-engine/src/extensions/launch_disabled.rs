@@ -54,10 +54,15 @@ pub fn contains(name: &str) -> bool {
 
 /// The configured `disabled_plugins` plus this launch's list.
 pub fn merged(configured: &[String]) -> Vec<String> {
+    merged_with(configured, &names())
+}
+
+/// Also used by an attached client with the list from the daemon's Pong.
+pub(crate) fn merged_with(configured: &[String], launch: &[String]) -> Vec<String> {
     let mut all = configured.to_vec();
-    for n in names() {
-        if !all.contains(&n) {
-            all.push(n);
+    for n in launch {
+        if !all.contains(n) {
+            all.push(n.clone());
         }
     }
     all

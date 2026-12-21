@@ -331,12 +331,13 @@ fn attach_plugins_from(v: Option<&str>) -> bool {
 fn client_registries(
     config: &synaps_cli::SynapsConfig,
     plugins: bool,
+    launch_disabled: &[String],
 ) -> (
     Arc<CommandRegistry>,
     synaps_cli::skills::keybinds::KeybindRegistry,
 ) {
     if plugins {
-        return synaps_cli::skills::load_client_registries(config);
+        return synaps_cli::skills::load_client_registries(config, launch_disabled);
     }
     let registry = Arc::new(CommandRegistry::new(BUILTIN_COMMANDS, Vec::new()));
     let mut keybinds = synaps_cli::skills::keybinds::KeybindRegistry::new();
@@ -435,7 +436,7 @@ pub async fn run_attached(mut opts: AttachOpts) -> Result<()> {
     let hello = Hello::new(ClientKind::Tui)
         .with_name(client_name)
         .with_history(HistoryMode::from_env_or(HistoryMode::attach_client_default()));
-    let conn = match SocketTransport::connect(&paths.sock, hello).await {
+    let mut conn = match SocketTransport::connect(&paths.sock, hello).await {
         Ok(c) => c,
         Err(TransportError::Version { client, daemon }) => {
             return Err(cfg_err(format!(
@@ -507,6 +508,18 @@ pub async fn run_attached(mut opts: AttachOpts) -> Result<()> {
         eprintln!("{n}");
     }
 
+    // A separate client cannot see the daemon's per-launch flags in its
+    // config. Ask the same connection before attaching; old Pong frames
+    // deserialize with an empty list. Never persist these transient names.
+    let plugins = attach_plugins_enabled();
+    let launch_disabled = if plugins {
+        conn.ping()
+            .await
+            .map_err(|e| cfg_err(format!("read daemon plugin exclusions: {e}")))?
+            .disabled_plugins
+    } else {
+        Vec::new()
+    };
     let (transport, snapshot) = SocketTransport::attach(conn, attach)
         .await
         .map_err(|e| cfg_err(format!("attach: {e}")))?;
@@ -527,7 +540,7 @@ pub async fn run_attached(mut opts: AttachOpts) -> Result<()> {
 
     // ── Client diet: config + commands + keybinds, nothing else ──
     let config = synaps_cli::load_config();
-    let (registry, keybinds) = client_registries(&config, attach_plugins_enabled());
+    let (registry, keybinds) = client_registries(&config, plugins, &launch_disabled);
     let keybind_registry = Arc::new(std::sync::RwLock::new(keybinds));
     let system_prompt_path = synaps_cli::config::resolve_read_path("system.md");
     ladder("config", &"");
@@ -666,7 +679,7 @@ mod tests {
             keybinds: [("F6".to_string(), "/help".to_string())].into(),
             ..Default::default()
         };
-        let (registry, keys) = client_registries(&config, false);
+        let (registry, keys) = client_registries(&config, false, &[]);
         assert!(registry.plugins().is_empty());
         assert!(registry.plugin_help_entries().is_empty());
         let f6 = keys
