@@ -3892,7 +3892,15 @@ const CODEX_GATED_MODELS: &[&str] = &["gpt-6-astra"];
 
 /// Codex `plan_type` values of a paid plan (as the usage response spells
 /// them). Any other plan, or none, proves no model the reading doesn't list.
-const CODEX_PAID_PLANS: &[&str] = &["plus", "pro", "team", "business", "enterprise", "edu"];
+const CODEX_PAID_PLANS: &[&str] = &[
+    "plus",
+    "pro",
+    "promax",
+    "team",
+    "business",
+    "enterprise",
+    "edu",
+];
 
 /// A generic Codex window (including a free 30-day plan) does not prove
 /// entitlement to Astra or any other model gated per model: a requested
@@ -7029,7 +7037,15 @@ mod tests {
     fn an_unlisted_ungated_codex_model_is_judged_by_a_paid_plans_windows() {
         use super::super::quota_policy::RejectReason;
         let astra_only = serde_json::json!({ (ASTRA): {"available": true} });
-        for plan in ["plus", "pro", "team", "business", "enterprise", "edu"] {
+        for plan in [
+            "plus",
+            "pro",
+            "promax",
+            "team",
+            "business",
+            "enterprise",
+            "edu",
+        ] {
             for usage in [serde_json::Value::Null, astra_only.clone()] {
                 let room = codex_verdict(Some(plan), 10.0, usage.clone(), SOL);
                 assert!(room.is_ok(), "{plan} {usage}: {room:?}");

@@ -801,6 +801,45 @@ async fn alias_cannot_bypass_cooldown_and_relogin_does_not_inherit_it() {
 
 #[tokio::test]
 #[serial_test::serial]
+async fn codex_auto_uses_promax_when_default_is_exhausted() {
+    let _home = install_store();
+    let app = Router::new().route(
+        "/usage",
+        get(|headers: HeaderMap| async move {
+            let (plan, used) = match headers["chatgpt-account-id"].to_str().unwrap() {
+                "acct-default" => ("pro", 100),
+                "acct-astra2" => ("promax", 0),
+                _ => unreachable!(),
+            };
+            Json(json!({
+                "plan_type": plan,
+                "rate_limit": {"primary_window": {"used_percent": used, "limit_window_seconds": 604800}},
+                "model_usage": {"gpt-6-astra": {"available": false}}
+            }))
+        }),
+    );
+    let upstream = spawn(app).await;
+    let codex = OAuthProviderId::OpenAiCodex;
+    let broker = LocalBroker::new(reqwest::Client::new())
+        .with_account_policy(AccountPolicy::new().with(codex, AccountSelector::Auto))
+        .with_usage_endpoint_override(format!("{upstream}/usage"));
+
+    // The usage response lists a different model, not the requested version.
+    let pinned = broker
+        .access_token_pinned_for(codex, Some("gpt-6.3-astra"))
+        .await
+        .unwrap();
+    assert_eq!(pinned.credential, named(codex, "astra2"));
+    assert!(matches!(
+        broker
+            .access_token_pinned_for(codex, Some("gpt-6-astra"))
+            .await,
+        Err(BrokerError::NoAccountAvailable { .. })
+    ));
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn generic_codex_headroom_does_not_authorize_a_model_not_reported_available() {
     let _home = install_store();
     let app = Router::new().route("/usage", get(|| async {
