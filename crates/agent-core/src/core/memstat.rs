@@ -146,9 +146,14 @@ pub fn self_snapshot() -> SelfMem {
     snap
 }
 
+/// Best-effort purge, retaining the 0.13.0 signature.
+pub fn purge_arenas() {
+    let _ = try_purge_arenas();
+}
+
 /// Ask jemalloc to purge every arena's dirty/muzzy pages back to the OS —
 /// the manual `malloc_trim` equivalent. No-op `Ok` on builds without jemalloc.
-pub fn purge_arenas() -> MallctlResult {
+pub fn try_purge_arenas() -> MallctlResult {
     #[cfg(all(unix, not(target_env = "musl")))]
     {
         // MALLCTL_ARENAS_ALL = 4096. `arena.<i>.purge` neither reads nor
@@ -862,7 +867,7 @@ mod tests {
         assert!(s.threads >= 1);
         // Builds without jemalloc still call the purge: it must be a no-op `Ok`.
         #[cfg(not(all(unix, not(target_env = "musl"))))]
-        assert_eq!(purge_arenas(), Ok(()));
+        assert_eq!(try_purge_arenas(), Ok(()));
     }
 
     /// Reads one `size_t` jemalloc statistic after refreshing the stats epoch.
@@ -905,7 +910,7 @@ mod tests {
             "setup: expected about {freed_pages} dirty pages before the purge, got {dirty_before}"
         );
 
-        assert_eq!(purge_arenas(), Ok(()));
+        assert_eq!(try_purge_arenas(), Ok(()));
 
         let dirty_after = jemalloc_stat(b"stats.arenas.4096.pdirty\0");
         assert!(

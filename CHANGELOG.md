@@ -4,17 +4,6 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-### Added
-
-- **Claude Opus 5.6 and Claude Sonnet 5.6.** `anthropic/claude-opus-5-6`
-  and `anthropic/claude-sonnet-5-6` are in the known-model list, so the
-  model picker and the favorites list show them, `subagent_model_authorize`
-  can grant them, and image/PDF attachments and effort settings work on
-  them. Both use adaptive thinking (low to xhigh effort) and the 1M context
-  window. Costs are shown at the documented $4 / $20 (Opus 5.6) and $2 / $10
-  (Sonnet 5.6) per million tokens, with cache reads at 0.05×. The default
-  model is unchanged.
-
 ### Fixed
 
 - **Subagents no longer share HTTP connections with other sessions through
@@ -22,98 +11,51 @@ All notable changes to this project will be documented in this file.
   local OpenAI-compatible server), a request could fail with "error sending
   request" when the subagent that opened the connection had just ended. Each
   runtime now uses its own HTTP client; accounts and cooldowns stay shared.
-- **Codex retries an overloaded server before output starts.** If an accepted
-  request fails in the response stream, Synaps retries that request with the
-  same account and backoff budget, without rerunning completed tools. If the
-  model already produced output, Synaps reports the overload instead.
-- **Windows daemon and session pipes check both peers** (#400). A new
-  client refuses a pipe without an integrity label, even for `daemon reload`.
-  Use the previous executable to request a graceful hand-off or stop before
-  switching binaries. See the [Windows upgrade instructions](docs/daemon-mode.md#upgrading-a-windows-daemon-without-a-pipe-label).
-  Ctrl+Break now requests a clean daemon shutdown.
-- **Two clients attaching to the same session at the same moment no longer
-  get mixed up** (#457). Each attach now gets the answer to its own request.
-  Before, both could be told the same client id, or each the other's, with a
-  snapshot built for the other client. Disconnecting one could then detach
-  the other and take its input, and a refused attach could be reported to a
-  client whose attach had worked. This was most likely when several clients
-  reconnected to a parked session at once, for example after a daemon
-  reload. Nothing changes on the socket: no new field and no new protocol
-  version.
-- **An attach that times out or loses its answer no longer leaves a client
-  attached with nobody using it.** If the daemon gives up waiting for a
-  session to load, the session attaches nobody for that request when it gets
-  to it. If the session had already attached the client but the answer never
-  reached the waiting connection, that client is detached. If the session is too
-  busy to take the detach, the daemon keeps trying for half a second; only
-  if the session is still too busy after that does the client stay attached.
-- **A connection can no longer wait forever for the answer to its attach.**
-  Once its time is up it waits at most 2 more seconds for an answer the
-  session had already started, and it fails at once when it can tell the
-  answer was dropped from a backed-up event stream.
-- **An owned session whose creator gave up on the attach ends at once**
-  instead of waiting out the re-bind grace for a creator that is not coming.
-- **Request trace: a retried request keeps the record of its failed
-  attempt.** The trace writer saved the newest record of a request in place
-  of each one waiting in its queue, so when it was behind by one record
-  (storage a few milliseconds slower than the retry) the failed first
-  attempt was written as a second copy of the attempt that followed it:
-  `request-trace.jsonl` and `synaps trace export` showed the retry twice and
-  the failure, with its HTTP status, not at all. Each attempt now writes its
-  own record.
-- **An extension widget or theme file with a non-ASCII colour value no
-  longer crashes the TUI.** A colour such as `#1é345` closed the TUI at
-  once. It is now skipped like any other invalid colour.
-- **A Bedrock reply that included one very large piece of output, such as a
-  big tool call, no longer fails partway through with an upstream error.**
-- `/sessions` and the other `synaps chat` / `synaps attach` lines that show a
-  short session id no longer crash when the id is short or not plain ASCII.
-- Tab-completing a slash command no longer crashes the TUI when the matching
-  commands differ at an accented or other non-ASCII letter.
-- **Freeing memory back to the system now actually happens.** When a session
-  parked, when you ran `synaps daemon purge`, and when an attached TUI went
-  idle, Synaps asked its allocator to hand unused memory back, and the request
-  was silently refused every time. Memory came back only on the allocator's
-  own schedule, about a second or two later in the daemon. Now it is returned
-  on the spot, and the daemon logs a refusal instead of hiding it.
-- **`forget` context from `before_message` is shown once, not on every
-  request of the turn.** Since 0.13.0 a `"forget": true` part (Axel's
-  recall, the agent-comms peers line) was appended to the newest message of
-  every request of a turn. After the first tool call that message is the
-  tool results, so the model read the block as a new user message with no
-  words in it, said so ("the user's message came through empty"), and
-  started its work over, round after round. A `forget` part is now shown
-  once, with the message the hook ran for: in the request that first
-  carries that message, and that request's retries. It is not repeated on
-  later requests of the turn, is never stored, and the marker is saved as
-  before. A steer's request shows the steer's own `forget` parts only.
-  Requests after a tool call carry no `forget` content, which also stops
-  the block being re-sent as uncached input on every round. Saved parts
-  are unchanged: they stay on the message and visible for the whole turn.
 
-### Changed
+## [0.13.1] — 2026-12-21
 
-- **For crates that use `synaps-engine`:** `SessionCommand::Attach` has a
-  new `ticket` field (write `ticket: None` in struct literals), and
-  `Audience` has a new `Attach` variant.
+Several clients can now reconnect to the same session at once without
+receiving each other's replies. The attached TUI picks up plugin commands
+and keybindings, Codex retries an overloaded stream before output starts,
+and the model picker adds Claude Opus and Sonnet 5.6 and GPT-6.3 Astra.
 
 ### Upgrade notes
 
-- **Extensions that use `"forget": true`:** the model now reads that
-  content before its first reply to the message and not again in the tool
-  rounds that follow. Send what it must still see many tool calls later as
-  a saved part (the default). Nothing changes on the wire: the
-  `inject.forget` feature, the result shape and the marker text are the
-  same.
+- **Windows: keep your old executable.** Use it to hand off or stop a
+  running 0.13.0 daemon **before** replacing it. The new client refuses
+  unlabelled pipes, even for `daemon reload`. On Linux and macOS, reload
+  after installing. Let workers finish first, then restart attached TUIs.
+- **Check model settings.** The default is now Sonnet 5.5. Four retired
+  Codex IDs are listed under Removed. If your quota-keeper uses
+  `--model gpt-5.4-mini`, change it to `--model gpt-6-luna` before restart.
+- **Extensions:** a `before_message` part marked `"forget": true` now
+  accompanies its message once, not every tool round. Only use a saved
+  part for content that belongs in persistent history.
+- **Daemon and extension protocols** remain at versions 3 and 1. See the
+  [0.13.1 upgrade guide](https://github.com/HaseebKhalid1507/SynapsCLI/blob/v0.13.1/docs/upgrading/0.13.1.md)
+  for migration steps, including the Windows hand-off.
+
 ### Added
 
-- `synaps daemon --disable-plugin NAME` (repeatable) starts the daemon
+- **Claude Opus and Sonnet 5.6** (#487) work in the picker, favorites and
+  worker authorization, with image and PDF input and adaptive effort from
+  `low` to `xhigh`. Use `anthropic/claude-opus-5-6` or
+  `anthropic/claude-sonnet-5-6`. A 1M window is available with
+  `context_window = 1m`. Input/output prices per million tokens are
+  $4 / $20 for Opus and $2 / $10 for Sonnet, with cache reads at 0.05×.
+
+- **Daemon clients** can read the startup config path and selected memory
+  backend from `Welcome.config_path` and `Welcome.memory_backend` (#453).
+  Older daemons omit these fields. Rust clients can read them from
+  `Connected::startup`.
+
+- `synaps daemon --disable-plugin NAME` (#481, repeatable) starts the daemon
   without one plugin for this launch only, as if it were in
   `disabled_plugins`, without changing the config. `--detach` and
   `daemon reload` keep it; `daemon status` and `pong` report it when set.
-  See [docs/daemon-mode.md](docs/daemon-mode.md#starting-without-a-plugin---disable-plugin).
+  See [docs/daemon-mode.md](https://github.com/HaseebKhalid1507/SynapsCLI/blob/v0.13.1/docs/daemon-mode.md#starting-without-a-plugin---disable-plugin).
 
-- **Plugin commands and keybinds work in the daemon TUI.** The TUI on the
+- **Plugin commands and keybinds work in the daemon TUI** (#480). The TUI on the
   daemon socket (`synaps`, `synaps --attach`) now reads the plugin
   manifests when it attaches, so plugin slash commands and plugin
   keybinds exist there as they do in-process. `disabled_plugins` applies,
@@ -127,7 +69,7 @@ All notable changes to this project will be documented in this file.
   `SYNAPS_ATTACH_PLUGINS=0` keeps the old client (builtin commands and
   your keybinds only).
 
-- **GPT-6.3 Astra, GPT-6.1 Terra and GPT-6 Sol join the Codex models.**
+- **GPT-6.3 Astra, GPT-6.1 Terra and GPT-6 Sol join the Codex models** (#477).
   Their reasoning levels, defaults and image input follow the live Codex
   catalog (GPT-6.3 Astra also takes audio). GPT-6.3 Astra is handled like
   GPT-6.2: Off is sent as `low`, the system prompt is the first developer
@@ -138,14 +80,66 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
-- **Claude Sonnet 5.5 is the default model** (was Sonnet 4.6) and joins the
-  Anthropic models: adaptive thinking, image and PDF input, and a 1M window
-  with `context_window = 1m`. A chat with a `model` set is unchanged; one
-  with no `model` set moves from budgeted thinking to adaptive thinking.
-
+- **Claude Sonnet 5.5 is the default model** (#477), replacing Sonnet 4.6.
+  It supports adaptive thinking, image and PDF input and a 1M window with
+  `context_window = 1m`. Explicit model settings are unchanged.
 - **GPT-6.2 Astra defaults to low reasoning**, as the live Codex catalog
   says (was medium). GPT-5.6 Sol is priced at $5 / $30 now that its
   promotional price has ended.
+
+### Fixed
+
+- **TLS security:** Synaps now requires `rustls` 0.23.47 or later in the
+  0.23 series for provider HTTPS requests and the auth broker's TLS listener.
+  This includes the [four security fixes in 0.23.46](https://github.com/rustls/rustls/releases/tag/v/0.23.46)
+  and an additional [TLS 1.3 fix in 0.23.47](https://github.com/rustls/rustls/releases/tag/v/0.23.47).
+- **Worker timeouts** (#472). An explicit `timeout` on a worker call,
+  including `0`, takes precedence over `turn_budget.worker.max_elapsed_secs`.
+  Hitting the wall-clock budget reports a timeout rather than a provider
+  failure. Other budget limits still apply.
+- **Codex account selection** recognizes the `promax` plan when choosing
+  an account with capacity (#478).
+- **OpenAI-compatible telemetry** (#479). With basic or full telemetry,
+  Chat Completions, Responses and Codex now log each attempt that entered
+  the stream once, including canceled and retried attempts. Records include
+  provider request IDs and separate cache reads and writes when reported.
+- **Windows file tools** (#475) interpret Git Bash drive paths such as
+  `/c/Users` consistently with `bash`. With Git for Windows installed they
+  also follow its `/tmp` and root mappings. `~` falls back to `USERPROFILE`.
+- **Codex retries an overloaded stream before output starts** (#486). A
+  retry uses the same account and backoff budget and does not rerun
+  completed tools. After any output, Synaps reports the overload instead.
+- **Windows daemon and session pipes check both peers** (#400). A new
+  client refuses a pipe without an integrity label, even for `daemon reload`.
+  Use the previous executable to request a graceful hand-off or stop before
+  switching binaries. See the [Windows upgrade instructions](https://github.com/HaseebKhalid1507/SynapsCLI/blob/v0.13.1/docs/daemon-mode.md#upgrading-a-windows-daemon-without-a-pipe-label).
+  Ctrl+Break now requests a clean daemon shutdown.
+- **Concurrent attaches** (#464, fixes #457). Each client now gets its own
+  ID, snapshot or refusal, even when several clients reconnect to a parked
+  session at once. An attach waits at most two extra seconds for an answer
+  already in progress. If a client gives up, the daemon skips the attach or
+  detaches the orphan, retrying for up to half a second if the session is
+  busy. Abandoned owned sessions end without waiting for a reconnection.
+- **Request traces** (#465). `request-trace.jsonl` and `synaps trace export`
+  keep the original failure and HTTP status instead of showing the retry
+  twice when the writer falls behind.
+- **An extension widget or theme file with a non-ASCII colour value no
+  longer crashes the TUI** (#467). A colour such as `#1é345` closed the TUI at
+  once. It is now skipped like any other invalid colour.
+- **A Bedrock reply that included one very large piece of output, such as a
+  big tool call, no longer fails partway through with an upstream error** (#468).
+- `/sessions` and the other `synaps chat` / `synaps attach` lines that show a
+  short session id no longer crash when the id is short or not plain ASCII (#469).
+- Tab-completing a slash command no longer crashes the TUI when the matching
+  commands differ at an accented or other non-ASCII letter.
+- **Memory use** (#470). Builds with jemalloc now return unused pages to
+  the OS when a session parks, on `synaps daemon purge` and when an attached
+  TUI goes idle. The daemon logs a failed purge instead of ignoring it.
+- **One-time extension context** (#474). A `"forget": true` part of a
+  `before_message` injection accompanies only the request that first carries
+  that message and retries of that request. It no longer appears as fresh
+  user input after each tool call. A steer gets its own context. The marker
+  is saved as before, the content is not, and saved parts are unchanged.
 
 ### Removed
 

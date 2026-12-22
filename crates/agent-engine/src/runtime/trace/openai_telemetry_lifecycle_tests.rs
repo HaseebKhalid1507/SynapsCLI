@@ -828,7 +828,7 @@ async fn a_retried_attempt_is_finalized_once_and_the_next_only_when_sent() {
     attempt.restart_clock();
     attempt.enter_stream();
     attempt.finish_success(Some(200), None, None, None);
-    attempt.finish_canceled(Some(200), None, None);
+    attempt.finish_canceled(Some(200), None);
 
     assert_eq!(attempts(&s.api_log_records()), vec![1, 2]);
     let traces = s.sink.records();
@@ -854,7 +854,7 @@ async fn a_cancel_during_backoff_finishes_the_request_without_a_record() {
         "stream_error",
         None,
     );
-    attempt.finish_canceled(None, None, None);
+    attempt.finish_canceled(None, None);
     attempt.restart_clock();
     attempt.enter_stream();
     attempt.finish_success(Some(200), None, None, None);
@@ -892,7 +892,7 @@ async fn an_entered_stream_owes_exactly_one_record_even_when_dropped() {
     let s = session();
     let (mut attempt, _trace) = traced_attempt(&s).await;
     attempt.enter_stream();
-    attempt.finish_canceled(Some(200), None, None);
+    attempt.finish_canceled(Some(200), None);
     drop(attempt);
     assert_eq!(attempts(&s.api_log_records()), vec![1]);
 }

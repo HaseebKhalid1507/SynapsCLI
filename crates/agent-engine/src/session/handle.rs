@@ -10,7 +10,7 @@ use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc};
 
 use super::transport::TransportError;
-use super::types::{Addressed, ClientId, Envelope, SessionCommand, SessionConfig, SessionId, SessionLifecycle, SessionMeta};
+use super::types::{Addressed, AttachTicket, ClientId, Envelope, SessionCommand, SessionConfig, SessionId, SessionLifecycle, SessionMeta};
 
 /// Live client accounting published by the actor (B4 `sessions()` listing).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -149,10 +149,19 @@ pub fn events_cap() -> usize {
         .unwrap_or(DEFAULT_EVENTS_CAP)
 }
 
+// Public SessionHandle::new is also used by external actors. Keep their
+// Receiver<Addressed> intact; only our actors use the private ticket lane.
+pub(crate) type ActorCommand = (Addressed, Option<AttachTicket>);
+
+enum Commands {
+    Actor(mpsc::Sender<ActorCommand>),
+    External(mpsc::Sender<Addressed>, tokio::sync::Mutex<()>),
+}
+
 #[derive(Clone)]
 pub struct SessionHandle {
     pub id: SessionId,
-    cmd_tx: mpsc::Sender<Addressed>,
+    cmd_tx: Arc<Commands>,
     events: broadcast::Sender<Envelope>,
     meta: Arc<SessionMeta>,
     /// Sync, lock-free read of the last published RuntimeView (§2.7).
@@ -216,7 +225,7 @@ impl Drop for RetryGuard {
 /// ([`SessionHandle::session_ref`]): holding it never keeps the actor alive.
 #[derive(Clone)]
 pub struct SessionRef {
-    cmd_tx: mpsc::WeakSender<Addressed>,
+    cmd_tx: std::sync::Weak<Commands>,
 }
 
 impl std::fmt::Debug for SessionRef {
@@ -226,8 +235,8 @@ impl std::fmt::Debug for SessionRef {
 }
 
 /// Actor-side ends of a session's channels, minted with the handle.
-pub struct SessionEndpoints {
-    pub cmd_rx: mpsc::Receiver<Addressed>,
+pub struct SessionEndpoints<C = Addressed> {
+    pub cmd_rx: mpsc::Receiver<C>,
     pub events: broadcast::Sender<Envelope>,
     pub view: Arc<arc_swap::ArcSwap<RuntimeView>>,
     pub lifecycle: Arc<AtomicU8>,
@@ -240,9 +249,20 @@ pub struct SessionEndpoints {
 }
 
 impl SessionHandle {
-    /// Mint a handle + the actor's ends. Used by `SessionActor` (A1) and the
-    /// test `EchoActor`.
+    /// Mint a handle and the original public queue for a custom actor.
     pub fn new(meta: SessionMeta, view: RuntimeView) -> (Self, SessionEndpoints) {
+        Self::channels(meta, view, |tx| Commands::External(tx, tokio::sync::Mutex::new(())))
+    }
+
+    pub(crate) fn for_actor(meta: SessionMeta, view: RuntimeView) -> (Self, SessionEndpoints<ActorCommand>) {
+        Self::channels(meta, view, Commands::Actor)
+    }
+
+    fn channels<C>(
+        meta: SessionMeta,
+        view: RuntimeView,
+        wrap: impl FnOnce(mpsc::Sender<C>) -> Commands,
+    ) -> (Self, SessionEndpoints<C>) {
         let (cmd_tx, cmd_rx) = mpsc::channel(CMD_CHAN_CAP);
         let (events, _) = broadcast::channel(events_cap());
         let view = Arc::new(arc_swap::ArcSwap::from_pointee(view));
@@ -260,7 +280,7 @@ impl SessionHandle {
         let cache_keepwarm = super::cache_keepwarm::OverrideSlot::default();
         let handle = Self {
             id: meta.id.clone(),
-            cmd_tx,
+            cmd_tx: Arc::new(wrap(cmd_tx)),
             events: events.clone(),
             meta: Arc::new(meta),
             view: Arc::clone(&view),
@@ -311,10 +331,43 @@ impl SessionHandle {
     }
 
     pub(crate) fn send_addressed(&self, cmd: Addressed) -> Result<(), TransportError> {
-        match self.cmd_tx.try_send(cmd) {
-            Ok(()) => Ok(()),
-            Err(mpsc::error::TrySendError::Full(_)) => Err(TransportError::Backpressure),
-            Err(mpsc::error::TrySendError::Closed(_)) => Err(TransportError::Closed),
+        self.enqueue(cmd, None)
+    }
+
+    fn enqueue(&self, cmd: Addressed, ticket: Option<AttachTicket>) -> Result<(), TransportError> {
+        fn sent<T>(r: Result<(), mpsc::error::TrySendError<T>>) -> Result<(), TransportError> {
+            r.map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => TransportError::Backpressure,
+                mpsc::error::TrySendError::Closed(_) => TransportError::Closed,
+            })
+        }
+        match &*self.cmd_tx {
+            Commands::Actor(tx) => sent(tx.try_send((cmd, ticket))),
+            Commands::External(tx, _) => sent(tx.try_send(cmd)),
+        }
+    }
+
+    /// Low-level host hook for built-in actors. The ticket and command
+    /// occupy one queue slot. Custom actors receive only `Addressed`; use
+    /// `LocalTransport::attach_with` to serialize their untagged replies.
+    #[doc(hidden)]
+    pub fn send_attach(
+        &self,
+        client: super::types::ClientMeta,
+        mode: super::types::AttachMode,
+        owner: Option<super::types::OwnerBind>,
+        ticket: AttachTicket,
+    ) -> Result<(), TransportError> {
+        let cmd = SessionCommand::Attach { client, mode, owner };
+        self.enqueue(Addressed { from: None, cmd }, Some(ticket))
+    }
+
+    // Old custom actors cannot tag replies. Serialize only their handshakes
+    // and subscribe after obtaining the lock, never before it.
+    pub(crate) fn external_attach_lock(&self) -> Option<&tokio::sync::Mutex<()>> {
+        match &*self.cmd_tx {
+            Commands::External(_, lock) => Some(lock),
+            Commands::Actor(_) => None,
         }
     }
 
@@ -346,7 +399,7 @@ impl SessionHandle {
     /// command queue open.
     pub fn session_ref(&self) -> SessionRef {
         SessionRef {
-            cmd_tx: self.cmd_tx.downgrade(),
+            cmd_tx: Arc::downgrade(&self.cmd_tx),
         }
     }
 
@@ -358,7 +411,7 @@ impl SessionHandle {
         which
             .cmd_tx
             .upgrade()
-            .is_some_and(|tx| tx.same_channel(&self.cmd_tx))
+            .is_some_and(|tx| Arc::ptr_eq(&tx, &self.cmd_tx))
     }
 
     /// F23: a placeholder whose real `create` is running.
@@ -481,12 +534,18 @@ impl SessionHandle {
 
     /// Whether the actor is still alive (its command receiver exists).
     pub fn is_alive(&self) -> bool {
-        !self.cmd_tx.is_closed()
+        match &*self.cmd_tx {
+            Commands::Actor(tx) => !tx.is_closed(),
+            Commands::External(tx, _) => !tx.is_closed(),
+        }
     }
 
     /// Resolves once the actor is gone (command receiver dropped).
     pub async fn closed(&self) {
-        self.cmd_tx.closed().await
+        match &*self.cmd_tx {
+            Commands::Actor(tx) => tx.closed().await,
+            Commands::External(tx, _) => tx.closed().await,
+        }
     }
 
     /// EchoActor: `Submit{text}` → `TurnStarted`, `Stream(Text(text))`,
@@ -564,7 +623,7 @@ pub mod echo {
     }
 
     pub fn spawn(id: SessionId) -> (SessionHandle, tokio::task::JoinHandle<()>) {
-        let (handle, ep) = SessionHandle::new(meta_for(&id), view_for());
+        let (handle, ep) = SessionHandle::for_actor(meta_for(&id), view_for());
         let task = tokio::spawn(run(id, ep));
         (handle, task)
     }
@@ -623,9 +682,9 @@ pub mod echo {
             }
         }
 
-        fn handle(&mut self, from: Option<ClientId>, cmd: SessionCommand) -> bool {
+        fn handle(&mut self, from: Option<ClientId>, cmd: SessionCommand, ticket: Option<AttachTicket>) -> bool {
             match cmd {
-                SessionCommand::Attach { client, mode, ticket, .. } => {
+                SessionCommand::Attach { client, mode, .. } => {
                     let cid = ClientId(self.next_client);
                     let Some(to) = attach_audience(ticket.as_ref(), Some(cid)) else { return true };
                     self.next_client += 1;
@@ -740,7 +799,7 @@ pub mod echo {
         }
     }
 
-    async fn run(id: SessionId, mut ep: SessionEndpoints) {
+    async fn run(id: SessionId, mut ep: SessionEndpoints<ActorCommand>) {
         let mut echo = Echo {
             id,
             events: ep.events,
@@ -750,8 +809,8 @@ pub mod echo {
             clients: HashMap::new(),
             conv: ConversationSnapshot::default(),
         };
-        while let Some(Addressed { from, cmd }) = ep.cmd_rx.recv().await {
-            if !echo.handle(from, cmd) {
+        while let Some((Addressed { from, cmd }, ticket)) = ep.cmd_rx.recv().await {
+            if !echo.handle(from, cmd, ticket) {
                 break;
             }
         }
@@ -840,7 +899,7 @@ pub mod locked_placeholder {
             hook_handler_count: 0,
             prompt_inspection: None,
         };
-        let (handle, ep) = SessionHandle::new(meta, view);
+        let (handle, ep) = SessionHandle::for_actor(meta, view);
         let handle = handle
             .with_placeholder_config(config.clone())
             .with_owner_token(config.owned.as_ref().map(|o| o.token.clone()));
@@ -853,7 +912,7 @@ pub mod locked_placeholder {
 
     async fn run(
         id: SessionId,
-        mut ep: SessionEndpoints,
+        mut ep: SessionEndpoints<ActorCommand>,
         config: SessionConfig,
         holder_desc: String,
     ) {
@@ -883,12 +942,12 @@ pub mod locked_placeholder {
                     break;
                 }
             };
-            let Some(Addressed { from, cmd }) = next else { break };
+            let Some((Addressed { from, cmd }, ticket)) = next else { break };
             match cmd {
                 SessionCommand::ArmOwnerRebind if config.owned.is_some() => {
                     rebind_deadline = Some(crate::session::owned::armed_rebind_deadline(rebind_deadline));
                 }
-                SessionCommand::Attach { ticket, .. } => {
+                SessionCommand::Attach { .. } => {
                     let Some(to) = attach_audience(ticket.as_ref(), None) else { continue };
                     let msg = format!(
                         "session {}: journal locked by {} \

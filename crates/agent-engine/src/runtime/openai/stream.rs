@@ -169,7 +169,7 @@ async fn send_with_retries(
         }
         let sent = tokio::select! {
             biased;
-            _ = cancel.cancelled() => { trace_attempt.finish_canceled(None, None, None); return Err("request canceled".into()); }
+            _ = cancel.cancelled() => { trace_attempt.finish_canceled(None, None); return Err("request canceled".into()); }
             sent = build().send() => sent,
         };
         match sent {
@@ -198,7 +198,7 @@ async fn send_with_retries(
                     let body = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => {
-                            trace_attempt.finish_canceled(Some(429), trace_rid, None);
+                            trace_attempt.finish_canceled_with_id(Some(429), trace_rid, None);
                             return Err("request canceled".into());
                         }
                         body = read_body_for_classification(resp, QUOTA_PROBE_BODY_CAP) => body,
@@ -230,7 +230,7 @@ async fn send_with_retries(
                     let body = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => {
-                            trace_attempt.finish_canceled(Some(status.as_u16()), trace_rid, None);
+                            trace_attempt.finish_canceled_with_id(Some(status.as_u16()), trace_rid, None);
                             return Err("request canceled".into());
                         }
                         body = read_body_for_classification(resp, super::codex_wire::CODEX_ERROR_BODY_CAP) => body,
@@ -278,7 +278,7 @@ async fn send_with_retries(
                 tokio::select! {
                     _ = tokio::time::sleep(delay) => {}
                     _ = cancel.cancelled() => {
-                        trace_attempt.finish_canceled(None, None, None);
+                        trace_attempt.finish_canceled(None, None);
                         return Err("request canceled".into());
                     }
                 }
@@ -317,7 +317,7 @@ async fn send_with_retries(
                 tokio::select! {
                     _ = tokio::time::sleep(delay) => {}
                     _ = cancel.cancelled() => {
-                        trace_attempt.finish_canceled(None, None, None);
+                        trace_attempt.finish_canceled(None, None);
                         return Err("request canceled".into());
                     }
                 }
@@ -500,7 +500,7 @@ pub(crate) async fn call_oai_stream_inner(
         while let Some(chunk) = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                attempt.finish_canceled(None, None, trace_usage);
+                attempt.finish_canceled(None, trace_usage);
                 return Err("request canceled".into());
             }
             chunk = stream.next() => chunk,
@@ -580,7 +580,7 @@ pub(crate) async fn call_oai_stream_inner(
             )
             .await
             .inspect_err(|_| {
-                attempt.finish_canceled(None, None, None);
+                attempt.finish_canceled(None, None);
             })?;
             attempt.restart_clock();
             continue;
@@ -1059,7 +1059,7 @@ pub(crate) async fn call_codex_stream_with_router(
         while let Some(chunk) = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                attempt.finish_canceled(http_status, trace_rid.clone(), parser.trace_usage());
+                attempt.finish_canceled_with_id(http_status, trace_rid.clone(), parser.trace_usage());
                 return Err("request canceled".into());
             }
             chunk = stream.next() => chunk,
@@ -1105,7 +1105,7 @@ pub(crate) async fn call_codex_stream_with_router(
             wait_stream_retry(tx, cancel, stream_retry, max_retries, false)
                 .await
                 .inspect_err(|_| {
-                    attempt.finish_canceled(None, None, None);
+                    attempt.finish_canceled(None, None);
                 })?;
             attempt.restart_clock();
             continue;
@@ -1142,7 +1142,7 @@ pub(crate) async fn call_codex_stream_with_router(
                 )
                 .await
                 .inspect_err(|_| {
-                    attempt.finish_canceled(http_status, trace_rid.clone(), parser.trace_usage());
+                    attempt.finish_canceled_with_id(http_status, trace_rid.clone(), parser.trace_usage());
                 })? {
                     Some(next) => {
                         attempt.attempt_failed(
@@ -1207,7 +1207,7 @@ pub(crate) async fn call_codex_stream_with_router(
                 } else {
                     wait_stream_retry(tx, cancel, stream_retry, max_retries, false).await
                 }
-                .inspect_err(|_| attempt.finish_canceled(None, None, None))?;
+                .inspect_err(|_| attempt.finish_canceled(None, None))?;
                 attempt.restart_clock();
                 continue;
             }
@@ -4076,7 +4076,7 @@ async fn stream_broker_responses(
         while let Some(chunk) = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                attempt.finish_canceled(None, None, parser.trace_usage());
+                attempt.finish_canceled(None, parser.trace_usage());
                 return Err("request canceled".into());
             }
             c = stream.next() => c,
@@ -4124,7 +4124,7 @@ async fn stream_broker_responses(
             wait_stream_retry(tx, cancel, stream_retry, max_retries, false)
                 .await
                 .inspect_err(|_| {
-                    attempt.finish_canceled(None, None, None);
+                    attempt.finish_canceled(None, None);
                 })?;
             attempt.restart_clock();
             continue;
@@ -4165,7 +4165,7 @@ async fn stream_broker_responses(
                 tokio::select! {
                     _ = tokio::time::sleep(delay) => {}
                     _ = cancel.cancelled() => {
-                        attempt.finish_canceled(None, None, None);
+                        attempt.finish_canceled(None, None);
                         return Err("request canceled".into());
                     }
                 }
