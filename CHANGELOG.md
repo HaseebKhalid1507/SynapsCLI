@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- **A context rollover whose archive cannot be saved** no longer ends the turn
+  while the request still fits. The turn goes on with its full history and the
+  rollover is retried. At hard capacity it still stops, with the history kept.
+
 ## [0.13.1] — 2026-12-21
 
 Several clients can now reconnect to the same session at once without

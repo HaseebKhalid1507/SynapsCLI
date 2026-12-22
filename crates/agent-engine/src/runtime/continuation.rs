@@ -65,6 +65,7 @@ pub(super) enum ContextAdvisory {
     FinishBounded,
     WorkersPending,
     Unproductive,
+    ArchiveFailed,
 }
 
 impl ContextAdvisory {
@@ -87,6 +88,7 @@ impl ContextAdvisory {
             Self::FinishBounded => advisory!("Context rollover is due. Finish the current bounded step; do not expand the task. If needed, leave a brief unfinished-state note with context_checkpoint alone. Do not spend the remaining rounds summarizing or re-reading completed work. The host enforces the remaining allowance and capacity."),
             Self::WorkersPending => advisory!("Context rollover is waiting briefly for pending workers. Collect any finished worker now (subagent_collect with reconciled=true) and do not start new workers or large work. If workers are still pending after a few rounds, the host rolls over anyway and lists them in the next window. Do not create a summary or repeatedly checkpoint to force rollover. Capacity and permissions remain enforced."),
             Self::Unproductive => advisory!("A rollover currently cannot reduce retained history. Continue remaining authorized work; do not repeat context_checkpoint merely to force rollover. Do not summarize or re-read completed work just for context management. The host will reassess automatically. Capacity, permissions, and all budgets remain enforced."),
+            Self::ArchiveFailed => advisory!("A due context rollover could not save the history archive, so the history is unchanged. Continue remaining authorized work; do not repeat context_checkpoint to force rollover, and do not summarize or re-read completed work for it. The host retries automatically. Capacity, permissions, and all budgets remain enforced."),
         }
     }
 
@@ -109,6 +111,7 @@ impl ContextAdvisory {
             Self::Pressure | Self::FinishBounded => pressure_notice(used_tokens),
             Self::WorkersPending => format!("Context rollover waiting up to {WORKER_ROLLOVER_GRACE_ROUNDS} rounds for workers to be collected; then it proceeds and carries them over."),
             Self::Unproductive => "Context rollover deferred: retained history cannot shrink further yet; continuing safely with unchanged history and budgets. Hard capacity remains enforced.".into(),
+            Self::ArchiveFailed => "Context rollover deferred: the history archive could not be saved; continuing with unchanged history and retrying automatically. Hard capacity remains enforced.".into(),
         }
     }
 }
@@ -233,6 +236,20 @@ impl ContinuationState {
     }
     /// Return a notice only on a transition. Normal/disabled assessments clear
     /// stale pressure; phase reports and repeated admissions do not re-arm it.
+    /// The policy has one cooldown for every deferred rollover. While it
+    /// follows a failed archive, the reason shown stays the archive.
+    pub(super) fn cooldown_advisory(
+        &self,
+        current: Option<ContextAdvisory>,
+    ) -> Option<ContextAdvisory> {
+        match (current, self.last_advisory) {
+            (Some(ContextAdvisory::Unproductive), Some(ContextAdvisory::ArchiveFailed)) => {
+                self.last_advisory
+            }
+            _ => current,
+        }
+    }
+
     pub(super) fn update_advisory(
         &mut self,
         current: Option<ContextAdvisory>,
@@ -1142,6 +1159,7 @@ pub async fn rollover(
     match rollover_for_boundary(messages, state, binding, budget, target, cancel, false, "").await? {
         RolloverPreparation::Ready(prepared) => Ok(prepared),
         RolloverPreparation::Unproductive => Err(unproductive_rollover_error()),
+        RolloverPreparation::ArchiveFailed(error) => Err(error),
     }
 }
 
@@ -1150,6 +1168,9 @@ pub async fn rollover(
 pub(crate) enum RolloverPreparation {
     Ready(PreparedRollover),
     Unproductive,
+    /// The window was not saved whole; history and state are unchanged. The
+    /// caller may go on without the rollover while the request still fits.
+    ArchiveFailed(RuntimeError),
 }
 
 pub(crate) fn unproductive_rollover_error() -> RuntimeError {
@@ -1227,21 +1248,29 @@ pub(crate) async fn rollover_for_boundary(
     }
     // Every part is on disk or this fails: a window that was only partly
     // sealed has no part list, so nothing can record or announce it.
-    let (parts, stored_note) = tokio::select! {
+    let sealed = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(RuntimeError::Session("rollover canceled; active history retained".into())),
-        result = binding.history_seal_window(&logical_id, messages, &note) =>
-            result.map_err(|e| RuntimeError::Session(format!("archive commit failed; history retained: {e}")))?,
+        result = binding.history_seal_window(&logical_id, messages, &note) => result,
+    };
+    let archive_failed = |why: String| {
+        Ok(RolloverPreparation::ArchiveFailed(RuntimeError::Session(
+            format!("archive commit failed; history retained: {why}"),
+        )))
+    };
+    let (parts, stored_note) = match sealed {
+        Ok(sealed) => sealed,
+        Err(e) => return archive_failed(e.to_string()),
     };
     #[cfg(test)]
     let parts = SEALED_AS.with(|forced| forced.borrow_mut().take()).unwrap_or(parts);
     // The old window is dropped on the word of this list, and the head, the
     // marker and the hook events are written from it.
-    check_cover(&parts, messages.len()).map_err(|why| {
-        RuntimeError::Session(format!(
-            "archive commit failed; history retained: the archives the store returned are not the window ({why})"
-        ))
-    })?;
+    if let Err(why) = check_cover(&parts, messages.len()) {
+        return archive_failed(format!(
+            "the archives the store returned are not the window ({why})"
+        ));
+    }
     if cancel.is_cancelled() {
         return Err(RuntimeError::Session(
             "rollover canceled; history retained".into(),
@@ -3131,7 +3160,7 @@ mod command_tests {
         }
         assert_eq!(sent, vec![Some(WorkersPending); 3]);
         // Every other advisory stays edge-triggered.
-        for advisory in [Pressure, FinishBounded, Unproductive] {
+        for advisory in [Pressure, FinishBounded, Unproductive, ArchiveFailed] {
             let first = state.update_advisory(Some(advisory));
             assert_eq!(
                 ContextAdvisory::for_request(first, Some(advisory)),
@@ -3222,8 +3251,29 @@ mod command_tests {
     }
 
     #[test]
+    fn the_cooldown_after_a_failed_archive_keeps_its_reason() {
+        use ContextAdvisory::*;
+        let mut state = ContinuationState::default();
+        assert_eq!(
+            state.cooldown_advisory(Some(Unproductive)),
+            Some(Unproductive)
+        );
+        state.update_advisory(Some(ArchiveFailed));
+        let cooling = state.cooldown_advisory(Some(Unproductive));
+        assert_eq!(cooling, Some(ArchiveFailed));
+        assert_eq!(
+            state.update_advisory(cooling),
+            None,
+            "one notice an episode"
+        );
+        assert_eq!(state.cooldown_advisory(Some(Pressure)), Some(Pressure));
+        assert_eq!(state.cooldown_advisory(None), None);
+    }
+
+    #[test]
     fn context_advisories_fit_the_admission_reserve() {
         for advisory in [
+            ContextAdvisory::ArchiveFailed,
             ContextAdvisory::Pressure,
             ContextAdvisory::FinishBounded,
             ContextAdvisory::WorkersPending,
@@ -4734,6 +4784,7 @@ mod rollover_path_tests {
         match result {
             Ok(RolloverPreparation::Ready(p)) => p,
             Ok(RolloverPreparation::Unproductive) => panic!("unexpected unproductive rollover"),
+            Ok(RolloverPreparation::ArchiveFailed(e)) => panic!("archive failed: {e}"),
             Err(e) => panic!("rollover failed: {e}"),
         }
     }
@@ -4852,6 +4903,7 @@ mod rollover_path_tests {
                     windows += 1;
                     assert!(windows <= 3, "repeated rollover must converge");
                 }
+                Ok(RolloverPreparation::ArchiveFailed(e)) => panic!("{e}"),
                 Err(e) => panic!("{e}"),
             }
         }
@@ -5472,8 +5524,8 @@ mod rollover_path_tests {
         for (case, list, said) in wrong {
             SEALED_AS.with(|forced| *forced.borrow_mut() = Some(list));
             let error = match roll(&messages, &state, SMALL_TARGET).await {
-                Err(error) => error.to_string(),
-                Ok(_) => panic!("{case}: the rollover went through"),
+                Ok(RolloverPreparation::ArchiveFailed(error)) => error.to_string(),
+                _ => panic!("{case}: not reported as a failed archive"),
             };
             let refused = "archive commit failed; history retained: the archives the store returned are not the window (";
             assert!(error.contains(refused), "{case}: {error}");
@@ -5680,8 +5732,8 @@ mod rollover_path_tests {
         }
 
         let error = match roll(&messages, &state, SMALL_TARGET).await {
-            Err(error) => error.to_string(),
-            Ok(_) => panic!("a window that is only partly sealed must not roll over"),
+            Ok(RolloverPreparation::ArchiveFailed(error)) => error.to_string(),
+            _ => panic!("a window that is only partly sealed must not roll over"),
         };
         assert!(error.contains("archive commit failed; history retained"), "{error}");
         {
@@ -7002,7 +7054,7 @@ mod archived_hook_tests {
         .unwrap();
         match sealed {
             RolloverPreparation::Ready(prepared) => prepared,
-            RolloverPreparation::Unproductive => panic!("the window must roll over"),
+            _ => panic!("the window must roll over"),
         }
     }
 
