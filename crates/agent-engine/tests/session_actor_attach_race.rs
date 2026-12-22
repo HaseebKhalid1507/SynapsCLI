@@ -186,14 +186,7 @@ async fn an_attach_whose_waiter_gave_up_attaches_nobody() {
     let mut watch = handle.subscribe();
     let ticket = AttachTicket::new();
     assert!(ticket.abandon());
-    handle
-        .send(SessionCommand::Attach {
-            client: ClientMeta::new(ClientKind::Tui),
-            mode: AttachMode::Mirror,
-            owner: None,
-            ticket: Some(ticket),
-        })
-        .await
+    handle.send_attach(ClientMeta::new(ClientKind::Tui), AttachMode::Mirror, None, ticket)
         .unwrap();
     // The next attach is answered after it: by then the abandoned one was handled.
     let (t, _) = LocalTransport::attach(handle.clone(), ClientMeta::new(ClientKind::Attach)).await.unwrap();
@@ -221,12 +214,9 @@ async fn the_ticket_names_the_attached_client_and_says_when_the_answer_is_sent()
     std::env::set_var("SYNAPS_ANTHROPIC_BASE_URL", &url);
     let host = host().await;
     let handle = parked_session(&host).await;
-    let attach = |ticket: &AttachTicket| SessionCommand::Attach {
-        client: ClientMeta::new(ClientKind::Tui),
-        mode: AttachMode::Mirror,
-        owner: None,
-        ticket: Some(ticket.clone()),
-    };
+    let attach = |ticket: &AttachTicket| handle.send_attach(
+        ClientMeta::new(ClientKind::Tui), AttachMode::Mirror, None, ticket.clone(),
+    );
     async fn sent(ticket: &AttachTicket) -> bool {
         for _ in 0..500 {
             if ticket.is_sent() {
@@ -245,13 +235,13 @@ async fn the_ticket_names_the_attached_client_and_says_when_the_answer_is_sent()
     .expect("the parked session released its journal lock");
     let refused = AttachTicket::new();
     assert!(!refused.is_sent() && refused.client().is_none());
-    handle.send(attach(&refused)).await.unwrap();
+    attach(&refused).unwrap();
     assert!(sent(&refused).await, "the refusal is marked sent");
     assert_eq!(refused.client(), None, "a refusal names no client");
     lock.release_and_remove();
 
     let ticket = AttachTicket::new();
-    handle.send(attach(&ticket)).await.unwrap();
+    attach(&ticket).unwrap();
     assert!(sent(&ticket).await, "the answer is marked sent");
     let p = handle.presence();
     assert_eq!(p.roster.len(), 1);

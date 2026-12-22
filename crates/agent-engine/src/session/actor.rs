@@ -45,7 +45,7 @@ use crate::{
 };
 
 use super::budgets;
-use super::handle::{SessionEndpoints, SessionHandle};
+use super::handle::{ActorCommand, SessionEndpoints, SessionHandle};
 use super::types::*;
 use super::view::RuntimeView;
 
@@ -624,7 +624,7 @@ pub struct SessionActor {
     /// applied, so a late `Answer` is refused with it.
     pub(crate) resolved_prompts: VecDeque<(u64, PromptOutcome)>,
     // ── clients ──
-    pub(crate) cmd_rx: mpsc::Receiver<Addressed>,
+    pub(crate) cmd_rx: mpsc::Receiver<ActorCommand>,
     pub(crate) events: broadcast::Sender<Envelope>,
     pub(crate) view: Arc<arc_swap::ArcSwap<RuntimeView>>,
     pub(crate) attached: HashMap<ClientId, AttachedClient>,
@@ -973,7 +973,7 @@ impl SessionActor {
                 keep_warm: keep_warm_cell,
                 cache_keepwarm,
             },
-        ) = SessionHandle::new(meta.clone(), view);
+        ) = SessionHandle::for_actor(meta.clone(), view);
         if let Some(r) = restored {
             journal.store(Arc::new(super::handle::JournalCell {
                 journal_id: r.journal_id,
@@ -2758,7 +2758,7 @@ impl SessionActor {
         // Hand the freed pages back: jemalloc otherwise keeps them as
         // dirty/muzzy for its decay window, and a parked session that
         // still shows in RssAnon buys nothing.
-        if let Err(e) = crate::core::memstat::purge_arenas() {
+        if let Err(e) = crate::core::memstat::try_purge_arenas() {
             tracing::warn!(session = %self.id, error = %e, "park: jemalloc purge failed");
         }
         // F10: release the journal lock so an in-process --continue can
@@ -5528,7 +5528,7 @@ impl SessionActor {
 
     /// B1: a client-stamped input command from anyone but the owner is
     /// `Refused` with no side effect; `from: None` (host) bypasses.
-    async fn handle(&mut self, addressed: Addressed) -> std::ops::ControlFlow<EndReason> {
+    async fn handle(&mut self, (addressed, ticket): ActorCommand) -> std::ops::ControlFlow<EndReason> {
         use std::ops::ControlFlow;
         let Addressed { from, cmd } = addressed;
         if let Some(c) = from {
@@ -5753,7 +5753,7 @@ impl SessionActor {
             SessionCommand::EngineCommand { id, name, arg } => {
                 self.engine_command(from, id, name, arg).await
             }
-            SessionCommand::Attach { client, mode, owner, ticket } => self.attach(client, mode, owner, ticket).await,
+            SessionCommand::Attach { client, mode, owner } => self.attach(client, mode, owner, ticket).await,
             SessionCommand::Detach { client } => {
                 // An owned session ends with its owner.
                 if let Some(reason) = self.detach_client(client) {

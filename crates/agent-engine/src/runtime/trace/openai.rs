@@ -487,11 +487,16 @@ impl StreamAttempt {
         }
     }
 
+    /// Finish a canceled attempt without a provider request ID (0.13.0 API).
+    pub fn finish_canceled(&mut self, http_status: Option<u16>, usage: Option<UsageMeta>) {
+        self.finish_canceled_with_id(http_status, None, usage);
+    }
+
     /// Final record: request canceled mid-attempt, with the provider request
     /// id and usage observed before the cancel. Canceled during retry
     /// backoff, no attempt is in flight (the retried one is already
     /// recorded, the next was never sent): nothing more is written.
-    pub fn finish_canceled(
+    pub fn finish_canceled_with_id(
         &mut self,
         http_status: Option<u16>,
         provider_request_id: Option<TraceId>,

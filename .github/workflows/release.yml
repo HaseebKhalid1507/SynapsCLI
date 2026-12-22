@@ -60,6 +60,8 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
+      - name: Test release guards
+        run: python3 .github/scripts/test-release.py
       - name: Install dist
         # we specify bash to get pipefail; it guards against the `curl` command
         # failing. otherwise `sh` won't catch that `curl` returned non-0
@@ -218,13 +220,21 @@ jobs:
       - build-local-artifacts
       - build-global-artifacts
       - build-deb
-    # Only run if we're "publishing", and only if plan, local and global didn't fail (skipped is fine)
-    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.publishing == 'true' && (needs.build-global-artifacts.result == 'skipped' || needs.build-global-artifacts.result == 'success') && (needs.build-local-artifacts.result == 'skipped' || needs.build-local-artifacts.result == 'success') && (needs.build-deb.result == 'skipped' || needs.build-deb.result == 'success') }}
+    # A missing plan output or skipped matrix must never publish an empty
+    # release. Only prereleases intentionally skip the Debian package.
+    if: >-
+      ${{ !cancelled() && needs.plan.result == 'success' &&
+          needs.plan.outputs.publishing == 'true' && needs.plan.outputs.val != '' &&
+          needs.plan.outputs.tag != '' && needs.build-local-artifacts.result == 'success' &&
+          needs.build-global-artifacts.result == 'success' &&
+          (needs.build-deb.result == 'success' ||
+           (fromJson(needs.plan.outputs.val).announcement_is_prerelease == true && needs.build-deb.result == 'skipped')) }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     runs-on: "ubuntu-22.04"
     outputs:
       val: ${{ steps.host.outputs.manifest }}
+      source-sha256: ${{ steps.source.outputs.sha256 }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -243,6 +253,32 @@ jobs:
           pattern: artifacts-*
           path: target/distrib/
           merge-multiple: true
+      - name: Check the tag archive for Homebrew and AUR
+        id: source
+        if: ${{ !fromJson(needs.plan.outputs.val).announcement_is_prerelease }}
+        shell: bash
+        run: |
+          digest=$(bash .github/scripts/release-source.sh "$GITHUB_REF_NAME")
+          [[ $digest =~ ^[0-9a-f]{64}$ ]]
+          echo "sha256=$digest" >> "$GITHUB_OUTPUT"
+      - name: Stage only release files, not granular manifests
+        shell: bash
+        run: |
+          mkdir artifacts
+          for file in target/distrib/*; do
+            [[ $file == *-dist-manifest.json ]] || cp "$file" artifacts/
+          done
+          cp target/distrib/global-dist-manifest.json artifacts/dist-manifest.json
+      - name: Download the .deb
+        if: ${{ needs.build-deb.result == 'success' }}
+        uses: actions/download-artifact@v7
+        with:
+          name: deb-package
+          path: artifacts
+      - name: Check complete release before hosting
+        env:
+          PRERELEASE: ${{ toJSON(fromJson(needs.plan.outputs.val).announcement_is_prerelease) }}
+        run: python3 .github/scripts/release-assets.py artifacts "$GITHUB_REF_NAME" "$PRERELEASE"
       - id: host
         shell: bash
         run: |
@@ -256,23 +292,12 @@ jobs:
           # Overwrite the previous copy
           name: artifacts-dist-manifest
           path: dist-manifest.json
-      # Create a GitHub Release while uploading all files to it
-      - name: "Download GitHub Artifacts"
-        uses: actions/download-artifact@v7
-        with:
-          pattern: artifacts-*
-          path: artifacts
-          merge-multiple: true
-      - name: "Download the .deb"
-        if: ${{ needs.build-deb.result == 'success' }}
-        uses: actions/download-artifact@v7
-        with:
-          name: deb-package
-          path: artifacts
-      - name: Cleanup
+      - name: Verify the final host manifest against the same staged files
+        env:
+          PRERELEASE: ${{ toJSON(fromJson(needs.plan.outputs.val).announcement_is_prerelease) }}
         run: |
-          # Remove the granular manifests
-          rm -f artifacts/*-dist-manifest.json
+          cp dist-manifest.json artifacts/dist-manifest.json
+          python3 .github/scripts/release-assets.py artifacts "$GITHUB_REF_NAME" "$PRERELEASE"
       - name: Create GitHub Release
         env:
           PRERELEASE_FLAG: "${{ fromJson(steps.host.outputs.manifest).announcement_is_prerelease && '--prerelease' || '' }}"
@@ -283,7 +308,7 @@ jobs:
           # Write and read notes from a file to avoid quoting breaking things
           echo "$ANNOUNCEMENT_BODY" > $RUNNER_TEMP/notes.txt
 
-          gh release create "${{ needs.plan.outputs.tag }}" --target "$RELEASE_COMMIT" $PRERELEASE_FLAG --title "$ANNOUNCEMENT_TITLE" --notes-file "$RUNNER_TEMP/notes.txt" artifacts/*
+          gh release create "$GITHUB_REF_NAME" --verify-tag --target "$RELEASE_COMMIT" $PRERELEASE_FLAG --title "$ANNOUNCEMENT_TITLE" --notes-file "$RUNNER_TEMP/notes.txt" artifacts/*
 
   # ── Publish to crates.io ──
   # ── Build .deb package ──
@@ -375,14 +400,14 @@ jobs:
     runs-on: "ubuntu-22.04"
     env:
       GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+      SHA256: ${{ needs.host.outputs.source-sha256 }}
     steps:
       - uses: actions/checkout@v6
       - name: Update Homebrew formula
         run: |
-          VERSION="${{ needs.plan.outputs.tag }}"
-          VERSION="${VERSION#v}"
-          TAR_URL="https://github.com/HaseebKhalid1507/SynapsCLI/archive/refs/tags/${{ needs.plan.outputs.tag }}.tar.gz"
-          SHA256=$(curl -sL "$TAR_URL" | sha256sum | cut -d' ' -f1)
+          [[ $SHA256 =~ ^[0-9a-f]{64}$ ]] || { echo 'Missing source checksum' >&2; exit 1; }
+          VERSION="${GITHUB_REF_NAME#v}"
+          TAR_URL="https://github.com/HaseebKhalid1507/SynapsCLI/archive/refs/tags/$GITHUB_REF_NAME.tar.gz"
           
           cat > /tmp/synaps.rb << EOF
           class Synaps < Formula
@@ -427,11 +452,10 @@ jobs:
       - name: Update AUR PKGBUILD
         env:
           AUR_SSH_KEY: ${{ secrets.AUR_SSH_KEY }}
+          SHA256: ${{ needs.host.outputs.source-sha256 }}
         run: |
-          VERSION="${{ needs.plan.outputs.tag }}"
-          VERSION="${VERSION#v}"
-          TAR_URL="https://github.com/HaseebKhalid1507/SynapsCLI/archive/refs/tags/${{ needs.plan.outputs.tag }}.tar.gz"
-          SHA256=$(curl -sL "$TAR_URL" | sha256sum | cut -d' ' -f1)
+          [[ $SHA256 =~ ^[0-9a-f]{64}$ ]] || { echo 'Missing source checksum' >&2; exit 1; }
+          VERSION="${GITHUB_REF_NAME#v}"
 
           # Setup SSH for AUR
           mkdir -p ~/.ssh

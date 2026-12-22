@@ -122,7 +122,7 @@ pub(super) async fn cloud_invoke_stream(
     loop {
         let event = tokio::select! {
             _ = cancel.cancelled() => {
-                attempt.finish_canceled(None, None, trace_usage);
+                attempt.finish_canceled(None, trace_usage);
                 return Err(RuntimeError::Config("cloud invocation cancelled".into()));
             }
             event = stream.next() => event,

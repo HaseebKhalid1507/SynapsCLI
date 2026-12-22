@@ -166,9 +166,8 @@ pub struct OwnerBind {
 }
 
 /// Host-side (never wire): ties one `SessionCommand::Attach` to its answer.
-/// The waiter keeps a clone and sends the other in the command; the session
-/// answers with [`Audience::Attach`] of this ticket's id, which only that
-/// waiter matches. Unique per process.
+/// The ticket travels beside the command on the private actor queue. Its
+/// reply address is unique per process and is never a real client ID.
 ///
 /// It also settles a waiter that gives up: giving up and answering race on
 /// one flag, so either the session attaches nobody for it, or it is
@@ -201,8 +200,10 @@ impl AttachTicket {
     }
 
     /// The audience of this ticket's answer.
-    pub fn audience(&self) -> Audience {
-        Audience::Attach(self.id)
+    pub(crate) fn audience(&self) -> Audience {
+        // Real IDs fit in the low 62 bits (see `state`). Reserve the high
+        // bit for host-only return addresses; no subscriber can claim one.
+        Audience::Client(ClientId(self.id | ATTACH_ADDRESS))
     }
 
     fn phase(&self) -> u64 {
@@ -1329,11 +1330,6 @@ pub enum SessionCommand {
         /// (an owned create, or a re-bind after a reload).
         #[serde(skip)]
         owner: Option<OwnerBind>,
-        /// Host-set (never wire): the answer comes back addressed to this
-        /// ticket ([`Audience::Attach`]), so the waiter that sent this
-        /// Attach takes its own answer and nobody else's.
-        #[serde(skip)]
-        ticket: Option<AttachTicket>,
     },
     Detach { client: ClientId },
     /// Host shutdown of this session: save → on_session_end → leases → Ended.
@@ -1545,7 +1541,7 @@ impl std::fmt::Debug for SessionCommand {
             Self::Query { id, query } => {
                 f.debug_struct("Query").field("id", id).field("query", query).finish()
             }
-            Self::Attach { client, mode, owner, ticket: _ } => {
+            Self::Attach { client, mode, owner } => {
                 f.debug_struct("Attach")
                     .field("client", client)
                     .field("mode", mode)
@@ -1916,10 +1912,6 @@ pub enum Audience {
     /// A reply to an in-process host caller (idle probe, reload checkpoint,
     /// `daemon close`/`rename`): no attachment receives it.
     Host,
-    /// The answer (`Attached`, `AttachRefused`) to the Attach that carried
-    /// this [`AttachTicket`]: no subscriber receives it; the waiter holding
-    /// the ticket picks it off its own subscription.
-    Attach(u64),
     /// Shared state that also answers `reply_to`'s request (`SettingChanged`
     /// for a `Set`, `Resumed` for a `Resume`): everyone receives it, and
     /// every recipient but `reply_to` sees its id as
@@ -1927,6 +1919,8 @@ pub enum Audience {
     /// ("answers no request of yours").
     Shared { reply_to: ClientId },
 }
+
+const ATTACH_ADDRESS: u64 = 1 << 63;
 
 /// For a session answering an Attach: `None` when the ticket's waiter gave
 /// up (answer nothing, attach nobody); else the ticket's audience, or
@@ -1980,11 +1974,11 @@ enum Seen {
 fn seen_as(audience: Audience, to: Subscriber) -> Option<Seen> {
     match (audience, to) {
         (Audience::All, _) => Some(Seen::AsIs),
+        (Audience::Client(c), _) if c.0 & ATTACH_ADDRESS != 0 => None,
         (Audience::Client(c), Subscriber::Attachment(me)) if c == me => Some(Seen::AsIs),
         (Audience::Client(_), _) => None,
         (Audience::Host, Subscriber::Host) => Some(Seen::AsIs),
         (Audience::Host, _) => None,
-        (Audience::Attach(_), _) => None,
         (Audience::Shared { reply_to }, Subscriber::Attachment(me)) if reply_to == me => Some(Seen::AsIs),
         (Audience::Shared { .. }, _) => Some(Seen::ViewOnly),
     }
@@ -2178,28 +2172,25 @@ pub mod reasoning_level_serde {
 mod tests {
     use super::*;
 
-    /// #457: the attach ticket is host-side only. An `Attach` with one is
-    /// the same bytes on the wire as one without, and one read off the wire
-    /// has none.
     #[test]
     fn the_attach_ticket_is_never_on_the_wire() {
-        let attach = |ticket| SessionCommand::Attach {
+        let cmd = SessionCommand::Attach {
             client: ClientMeta { instance: "i".into(), ..ClientMeta::new(ClientKind::Tui) },
             mode: AttachMode::Mirror,
             owner: None,
-            ticket,
         };
-        let with = serde_json::to_value(attach(Some(AttachTicket::new()))).unwrap();
-        assert_eq!(with, serde_json::to_value(attach(None)).unwrap());
-        let mut keys: Vec<&str> = with.as_object().unwrap().keys().map(String::as_str).collect();
+        let mut json = serde_json::to_value(cmd).unwrap();
+        json["ticket"] = 42.into();
+        let cmd: SessionCommand = serde_json::from_value(json).unwrap();
+        let encoded = serde_json::to_value(cmd).unwrap();
+        let mut keys: Vec<_> = encoded.as_object().unwrap().keys().map(String::as_str).collect();
         keys.sort_unstable();
         assert_eq!(keys, ["client", "cmd", "mode"]);
-        let SessionCommand::Attach { ticket, .. } = serde_json::from_value(with).unwrap() else { panic!("an Attach") };
-        assert!(ticket.is_none());
-
-        // Its answer goes to no subscriber: only the ticket's waiter takes it.
+        let ticket = AttachTicket::new();
         let env = Envelope::new(SessionId::from("s"), 0, chrono::Utc::now(), SessionEventWire::Idle)
-            .to(AttachTicket::new().audience());
+            .to(ticket.audience());
+        let Audience::Client(address) = env.audience else { panic!("return address") };
+        assert!(delivers(&env, Subscriber::Attachment(address)).is_none());
         assert!(delivers(&env, Subscriber::Attachment(ClientId(1))).is_none());
         assert!(delivers(&env, Subscriber::Host).is_none());
     }

@@ -166,7 +166,6 @@ fn opts_from(profile: Option<String>, a: &StartArgs) -> DaemonOpts {
         allow_legacy_mcp: a.allow_legacy_mcp,
         runtime_dir: None,
         factory: None,
-        disabled_plugins: a.disable_plugin.clone(),
     }
 }
 
@@ -674,11 +673,11 @@ async fn start(profile: Option<String>, a: StartArgs) -> anyhow::Result<()> {
             println!("daemon already running (pid {})", pid.map_or("?".into(), |p| p.to_string()));
             return Ok(());
         }
-        let pid = daemon::spawn_detached(&opts)?;
+        let pid = daemon::spawn_detached_with_plugins(&opts, &a.disable_plugin)?;
         println!("daemon started (pid {pid}, socket {})", opts.paths().sock.display());
         return Ok(());
     }
-    match daemon::run_foreground(opts).await {
+    match daemon::run_foreground_with_plugins(opts, &a.disable_plugin).await {
         Ok(()) => Ok(()),
         Err(e) => {
             eprintln!("synaps daemon: {e}");
@@ -691,9 +690,13 @@ async fn status(profile: Option<String>, json: bool) -> anyhow::Result<()> {
     let paths = registry::daemon_paths(profile.as_deref());
     let alive = registry::is_alive(&paths);
     let mut denied = None;
+    let mut disabled_plugins = Vec::new();
     let pong = if alive {
-        match SocketTransport::ping(&paths.sock).await {
-            Ok(p) => Some(p),
+        match SocketTransport::ping_with_plugins(&paths.sock).await {
+            Ok((pong, names)) => {
+                disabled_plugins = names;
+                Some(pong)
+            }
             // Preserve a local permission diagnostic (not an untrusted frame),
             // notably the upgrade hint for a legacy Windows pipe.
             Err(TransportError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -730,8 +733,8 @@ async fn status(profile: Option<String>, json: bool) -> anyhow::Result<()> {
         }
         // `disabled_plugins` only when the daemon reports some, so the output
         // of a daemon started without --disable-plugin is unchanged.
-        if let Some(names) = pong.as_ref().map(|p| &p.disabled_plugins).filter(|n| !n.is_empty()) {
-            out["disabled_plugins"] = serde_json::json!(names);
+        if !disabled_plugins.is_empty() {
+            out["disabled_plugins"] = serde_json::json!(disabled_plugins);
         }
         println!("{out}");
     } else {
@@ -745,8 +748,8 @@ async fn status(profile: Option<String>, json: bool) -> anyhow::Result<()> {
         }
         if let Some(p) = &pong {
             println!("uptime: {}s  sessions: {}", p.uptime_s, p.sessions);
-            if !p.disabled_plugins.is_empty() {
-                println!("disabled for this launch (--disable-plugin): {}", p.disabled_plugins.join(", "));
+            if !disabled_plugins.is_empty() {
+                println!("disabled for this launch (--disable-plugin): {}", disabled_plugins.join(", "));
             }
         }
     }
@@ -1103,10 +1106,10 @@ mod rename_cli_tests {
     }
 
     /// --disable-plugin parses on bare `daemon` and on `daemon start`, is
-    /// repeatable, reaches DaemonOpts, refuses a non-name, and is empty by
+    /// repeatable, reaches the launch arguments, refuses a non-name, and is empty by
     /// default.
     #[test]
-    fn disable_plugin_parses_and_reaches_the_daemon_opts() {
+    fn disable_plugin_parses_and_reaches_the_launch_arguments() {
         #[derive(Parser)]
         struct Top {
             #[command(flatten)]
@@ -1115,10 +1118,9 @@ mod rename_cli_tests {
         let top = |args: &[&str]| Top::try_parse_from(std::iter::once("daemon").chain(args.iter().copied()));
         let none = top(&["--foreground"]).unwrap().daemon;
         assert!(none.start.disable_plugin.is_empty());
-        assert!(opts_from(None, &none.start).disabled_plugins.is_empty());
         let bare = top(&["--foreground", "--disable-plugin", "a", "--disable-plugin=b"]).unwrap().daemon;
         assert!(bare.action.is_none());
-        assert_eq!(opts_from(None, &bare.start).disabled_plugins, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(bare.start.disable_plugin, vec!["a".to_string(), "b".to_string()]);
         match top(&["start", "--disable-plugin", "a"]).unwrap().daemon.action {
             Some(DaemonAction::Start(a)) => assert_eq!(a.disable_plugin, vec!["a".to_string()]),
             other => panic!("{other:?}"),
