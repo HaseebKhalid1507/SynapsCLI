@@ -74,6 +74,7 @@ pub struct Connected {
     writer: mpsc::Sender<ClientFrame>,
     writer_task: tokio::task::JoinHandle<()>,
     pub welcome: Welcome,
+    pub startup: DaemonStartup,
     /// Remembered for `reconnect`.
     path: PathBuf,
     hello: Hello,
@@ -215,24 +216,24 @@ impl Connected {
             .send(ClientFrame::Hello(hello))
             .await
             .map_err(|_| TransportError::Closed)?;
-        let frame = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(&mut reader, &mut buf))
+        let reply = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame_as::<ControlReply>(&mut reader, &mut buf))
             .await
             .map_err(|_| TransportError::Protocol("handshake timed out".into()))??;
+        let ControlReply { frame, startup, .. } = reply.ok_or(TransportError::Closed)?;
         match frame {
-            Some(DaemonFrame::Welcome(welcome)) => {
+            DaemonFrame::Welcome(welcome) => {
                 if welcome.protocol_version != client_version {
                     return Err(TransportError::Version { client: client_version, daemon: welcome.protocol_version });
                 }
-                Ok(Self { reader, writer, writer_task, welcome, path: path.to_path_buf(), hello: hello_copy, buf, req: 0 })
+                Ok(Self { reader, writer, writer_task, welcome, startup, path: path.to_path_buf(), hello: hello_copy, buf, req: 0 })
             }
-            Some(DaemonFrame::Refused { reason: RefuseReason::Version { daemon_version, .. }, .. }) => {
+            DaemonFrame::Refused { reason: RefuseReason::Version { daemon_version, .. }, .. } => {
                 Err(TransportError::Version { client: client_version, daemon: daemon_version })
             }
-            Some(DaemonFrame::Refused { reason, message }) => {
+            DaemonFrame::Refused { reason, message } => {
                 Err(TransportError::Protocol(format!("refused ({reason:?}): {message}")))
             }
-            Some(other) => Err(TransportError::Protocol(format!("expected welcome, got {other:?}"))),
-            None => Err(TransportError::Closed),
+            other => Err(TransportError::Protocol(format!("expected welcome, got {other:?}"))),
         }
     }
 
@@ -245,8 +246,20 @@ impl Connected {
     }
 
     pub async fn ping(&mut self) -> Result<Pong, TransportError> {
-        match self.request(ClientFrame::Ping).await? {
-            DaemonFrame::Pong { pid, uptime_s, sessions } => Ok(Pong { pid, uptime_s, sessions }),
+        self.ping_with_plugins().await.map(|(pong, _)| pong)
+    }
+
+    /// Read per-launch exclusions without extending the public `Pong` literal.
+    pub async fn ping_with_plugins(&mut self) -> Result<(Pong, Vec<String>), TransportError> {
+        self.writer.send(ClientFrame::Ping).await.map_err(|_| TransportError::Closed)?;
+        let reply = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame_as::<ControlReply>(&mut self.reader, &mut self.buf))
+            .await
+            .map_err(|_| TransportError::Protocol("reply timed out".into()))??
+            .ok_or(TransportError::Closed)?;
+        match reply.frame {
+            DaemonFrame::Pong { pid, uptime_s, sessions } => {
+                Ok((Pong { pid, uptime_s, sessions }, reply.disabled_plugins))
+            }
             other => Err(TransportError::Protocol(format!("expected pong, got {other:?}"))),
         }
     }
@@ -281,7 +294,7 @@ impl Connected {
         }
     }
 
-    /// `Purge` → the daemon runs `memstat::purge_arenas()`; replies `Pong`.
+    /// `Purge` → the daemon runs `memstat::try_purge_arenas()`; replies `Pong`.
     pub async fn purge(&mut self) -> Result<Pong, TransportError> {
         match self.request(ClientFrame::Purge).await? {
             DaemonFrame::Pong { pid, uptime_s, sessions } => Ok(Pong { pid, uptime_s, sessions }),
@@ -818,8 +831,12 @@ impl SocketTransport {
     // ── control fast path helpers (fresh connection each) ──
 
     pub async fn ping(path: &Path) -> Result<Pong, TransportError> {
+        Self::ping_with_plugins(path).await.map(|(pong, _)| pong)
+    }
+
+    pub async fn ping_with_plugins(path: &Path) -> Result<(Pong, Vec<String>), TransportError> {
         let mut c = Connected::connect(path, Hello::new(ClientKind::Attach)).await?;
-        let p = c.ping().await;
+        let p = c.ping_with_plugins().await;
         c.bye().await;
         p
     }
@@ -1242,6 +1259,10 @@ impl ClientTransport for SocketTransport {
 
     fn addressed_replies(&self) -> bool {
         self.welcome.supports(FEATURE_ADDRESSED_REPLIES)
+    }
+
+    fn interactive_plugin_commands(&self) -> bool {
+        self.welcome.supports(FEATURE_INTERACTIVE_PLUGIN_COMMANDS)
     }
 }
 

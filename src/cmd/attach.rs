@@ -150,7 +150,7 @@ impl Client {
                 self.out(if *context_saved { "[aborted — partial work kept]\n" } else { "[aborted]\n" })
             }
             SessionEventWire::Cleared { session_id } => {
-                self.out(&format!("[session cleared → {}]\n", &session_id[..8.min(session_id.len())]))
+                self.out(&format!("[session cleared → {}]\n", crate::cmd::id_prefix(&session_id)))
             }
             SessionEventWire::CompactionStarted { disclosure, .. } => self.out(&format!("[compacting: {disclosure}]\n")),
             SessionEventWire::CompactionApplied { msg_count, .. } => self.out(&format!("[compacted {msg_count} messages]\n")),

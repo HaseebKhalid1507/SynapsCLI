@@ -1808,7 +1808,7 @@ mod tests {
 
     const NOW: u64 = 1_800_000_000_000;
     const WEEK: u64 = 7 * DAY;
-    const MODEL: &str = "gpt-5.4-mini";
+    const MODEL: &str = "gpt-6-luna";
 
     /// Strong seat identity (what the runner establishes for an opted-in
     /// account from the vended token). One seat per label in these tests.

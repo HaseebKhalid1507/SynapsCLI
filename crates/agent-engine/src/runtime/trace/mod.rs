@@ -79,6 +79,12 @@ mod wiring_tests;
 mod openai_wiring_tests;
 
 #[cfg(test)]
+mod openai_telemetry_tests;
+
+#[cfg(test)]
+mod openai_telemetry_lifecycle_tests;
+
+#[cfg(test)]
 mod google_wiring_tests;
 
 #[cfg(test)]

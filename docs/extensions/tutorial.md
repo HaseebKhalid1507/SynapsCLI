@@ -430,7 +430,8 @@ registration, and hook dispatch.)
   `after_tool_call` → `replace` action — needs `tools.transform_output` in
   addition to `tools.intercept`. See [`hooks.md`](./hooks.md).
 - Inject context for the model with `before_message` → `inject` (saved on
-  the user message by default; `"forget": true` for this turn only, see
+  the user message by default; `"forget": true` to show it once and not
+  keep it, see
   [`protocol.md`](./protocol.md) §`inject`)
   — needs `privacy.llm_content`. See
   [`examples/extensions/time-ext.py`](../../examples/extensions/time-ext.py) for a

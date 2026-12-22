@@ -189,6 +189,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn claude_5_6_models_are_authorized_and_dispatch_without_aliasing() {
+        for (model, wire) in [
+            ("anthropic/claude-opus-5-6", "claude-opus-5-6"),
+            ("anthropic/claude-sonnet-5-6", "claude-sonnet-5-6"),
+        ] {
+            let ctx = context_without_sonnet();
+            let policy = ctx.capabilities.orchestration.clone().unwrap();
+            assert!(policy.preflight(model).is_err(), "{model}");
+
+            let output = SubagentModelAuthorizeTool
+                .execute(json!({"model": model}), ctx)
+                .await
+                .unwrap();
+            let output: Value = serde_json::from_str(&output).unwrap();
+            assert_eq!(output["authorized_model"], model);
+            let authorized = policy
+                .resolve_and_authorize("sa_claude_5_6", Some(model))
+                .expect("newly authorized 5.6 model must dispatch");
+            assert_eq!(authorized.model.as_str(), model);
+            let route = crate::runtime::openai::resolve_route(model).unwrap();
+            assert_eq!(route.provider, "anthropic");
+            assert_eq!(route.model, wire);
+            // Authorizing a 5.6 model does not admit its 5.5 neighbour.
+            let neighbour = model.replace("5-6", "5-5");
+            assert!(policy.preflight(&neighbour).is_err(), "{neighbour}");
+            for near_miss in [format!("{model}0"), format!("{model}-preview")] {
+                assert!(
+                    crate::orchestration::validate_user_authorizable_model(&near_miss).is_err(),
+                    "{near_miss}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn already_authorized_model_is_idempotent_without_prompting() {
         let ctx = create_tool_context();
         let policy = ctx.capabilities.orchestration.clone().unwrap();

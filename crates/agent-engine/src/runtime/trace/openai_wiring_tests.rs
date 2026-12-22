@@ -1151,6 +1151,7 @@ fn stream_attempt_without_tracer_is_inert() {
         Some(500),
         None,
         "http_500",
+        None,
     );
     attempt.finish_success(None, None, None, None);
 }
@@ -1709,7 +1710,7 @@ async fn codex_spark_never_gets_web_search_and_lite_rows_still_do() {
         &upstream,
         &h.trace,
         "gpt-5.3-codex-spark",
-        agent_core::reasoning::ReasoningLevel::Medium,
+        agent_core::reasoning::ReasoningLevel::Adaptive,
     )
     .await;
     result.expect("spark request succeeds");
@@ -1740,7 +1741,7 @@ async fn codex_untraced_continuation_resend_stays_untraced_under_one_shot_gate()
         &upstream,
         &armed,
         "gpt-5.3-codex-spark",
-        agent_core::reasoning::ReasoningLevel::Medium,
+        agent_core::reasoning::ReasoningLevel::Adaptive,
     )
     .await;
     result.expect("first request succeeds");

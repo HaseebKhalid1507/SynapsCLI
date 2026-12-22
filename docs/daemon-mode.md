@@ -26,7 +26,7 @@
 | `SYNAPS_TUI_ATTACH_RECONNECT_SECS` (default 60) | Total `SocketTransport::reconnect` budget after `Reloading`/EOF (backoff 100 ms ×2, cap 5 s). |
 | `SYNAPS_DAEMON_RELOAD_STATE` / `SYNAPS_DAEMON_LOCK_FD` | Internal: handed to the new image by `reload`; both scrubbed at start. `RELOAD_STATE` without `LOCK_FD` refuses to start (the flock is the liveness oracle). On Windows `SYNAPS_DAEMON_HANDOFF_EVENT` and `SYNAPS_DAEMON_HANDOFF_PID` take the place of `LOCK_FD` (see [Windows](#windows)); `RELOAD_STATE` without the event refuses to start. |
 | `synaps daemon purge` / `scripts/memprof/purge.sh` | jemalloc purge in the daemon before an RssAnon sample (C2). `SYNAPS_MEMPROF_PURGE=1` makes the attach client purge on every idle immediately. |
-| Thin-client flags (`SYNAPS_CLIENT_REEXEC=0`, `SYNAPS_CLIENT_ALLOC=default`, `SYNAPS_CLIENT_THP=1`, `SYNAPS_CLIENT_PURGE_IDLE_SECS`, `SYNAPS_CLIENT_HISTORY=full`, `SYNAPS_TUI_SCROLLBACK[_BYTES]`, `SYNAPS_TUI_SYNTECT=full`, `SYNAPS_TUI_SYNTECT_IDLE_SECS`, `SYNAPS_CLIENT_SIGNAL_THREAD=1`, `SYNAPS_ATTACH_TAIL_ITEMS`) | Phase 4 client diet — full table with defaults in [memory-budget.md](memory-budget.md#kill-switches-all-env-vars). Only read on the `--attach`/`attach` thin path; the in-process fallback (`SYNAPS_DAEMON=0`, or a failed auto-spawn) boots untouched (`tests/attach_no_daemon.rs`, `tests/daemon_autospawn.rs`). |
+| Thin-client flags (`SYNAPS_CLIENT_REEXEC=0`, `SYNAPS_CLIENT_ALLOC=default`, `SYNAPS_CLIENT_THP=1`, `SYNAPS_CLIENT_PURGE_IDLE_SECS`, `SYNAPS_CLIENT_HISTORY=full`, `SYNAPS_TUI_SCROLLBACK[_BYTES]`, `SYNAPS_TUI_SYNTECT=full`, `SYNAPS_TUI_SYNTECT_IDLE_SECS`, `SYNAPS_CLIENT_SIGNAL_THREAD=1`, `SYNAPS_ATTACH_TAIL_ITEMS`, `SYNAPS_ATTACH_PLUGINS=0`) | Phase 4 client diet — full table with defaults in [memory-budget.md](memory-budget.md#kill-switches-all-env-vars). Only read on the `--attach`/`attach` thin path; the in-process fallback (`SYNAPS_DAEMON=0`, or a failed auto-spawn) boots untouched (`tests/attach_no_daemon.rs`, `tests/daemon_autospawn.rs`). |
 | `SYNAPS_DAEMON_READY_FD` / `SYNAPS_DAEMON_READY_EVENT` | Internal: write end of the ready pipe handed to a `--detach`ed child (Windows: the name of the ready event). Scrubbed from the env before accept. |
 | `SYNAPS_DAEMON_PARK_GRACE_SECS` (default 60; `never` disables) | B3: seconds after the last detach (idle, no prompts, no compaction, not keep-warm, journal on disk) before a session is **Parked** — `Runtime` + `ConversationState` dropped, restored from the journal on the next attach/turn/`synaps send`. A session that never ran a turn has no journal and never parks. |
 | **Pin**: `/pin [on\|off\|status]` / `synaps daemon pin <ID\|NAME> [--off]` / `--keep-warm` (attach flag) / `/keep-warm on\|off` / `SessionCommand::KeepWarm` | The session stays loaded: never parked, never idle-ended (F18), never evicted, and the daemon does not idle-exit while any session is pinned. Survives `daemon reload` and comes back when the daemon starts again (after a stop, crash or reboot). See [Pinning a session](#pinning-a-session-pin). Not `/keepwarm`, which pings the API to keep the prompt cache warm and costs money. |
@@ -127,7 +127,7 @@ scopes unavailable, and one WARN per slice name says so: `scope probe failed
 ## CLI
 
 ```
-synaps daemon [--foreground|--detach] [--socket PATH] [--idle-exit SECS] [--profile P]
+synaps daemon [--foreground|--detach] [--socket PATH] [--idle-exit SECS] [--profile P] [--disable-plugin NAME]...   # §Starting without a plugin
 synaps daemon status [--json]        # daemon.json + flock probe + Ping → state/pid/uptime/sessions (exit 1 if not answering)
 synaps daemon stop [--force]         # Shutdown{force} over the socket, wait for the flock; --force escalates SIGTERM (10 s) → SIGKILL (+5 s); Windows: taskkill /T /F (10 s)
 synaps daemon sessions [--json]
@@ -500,7 +500,8 @@ checkpoints every session and cancels the turns in flight.
   process that is in flight when it stops fails, as it would if it crashed.
 - Anything that can be checked first is: a name discovery would never load
   (a path, `foo.disabled`/`.bak`/…), a plugin that is not installed, disabled
-  (`disabled_plugins`), whose setup failed, without an `extension` block, or
+  (`disabled_plugins`, or `--disable-plugin` for this launch), whose setup
+  failed, without an `extension` block, or
   whose manifest does not parse or validate is refused **with the running
   instance untouched**. Only a new version that fails to *start* leaves the
   extension unloaded; the error says so, and running the command again after
@@ -555,6 +556,32 @@ nothing until the first real turn. The restore holds the daemon's idle exit.
   journal.
 - At boot: `deploy/synaps-daemon.service` (systemd user unit, with
   `loginctl enable-linger`) starts the daemon, and with it every pin.
+
+## Starting without a plugin (`--disable-plugin`)
+
+`synaps daemon --disable-plugin NAME` (repeatable; also `daemon start`)
+starts the daemon as if `NAME` were in `disabled_plugins`, for this launch
+only. Use it to run without a plugin's hooks (a policy plugin, say) for one
+launch and get it back by starting again without the flag, without editing
+the config.
+
+- `NAME` is the plugin's directory name, as for `disabled_plugins` and
+  `reload-extension`. A path, an empty name, `.`/`..` or a name with `:`
+  is refused at parse time.
+- The plugin is not discovered (no process, no tools, no hooks) and its
+  skills are not registered; `daemon reload-extension NAME` is refused with
+  the running set untouched. Nothing is written to the config, and the flag
+  only removes plugins: it never loads or enables one.
+- Only the operator sets it, on the command line at start. No socket frame,
+  session or extension can set or clear it.
+- It lasts for the daemon: `--detach` forwards it to the child, and
+  `synaps daemon reload` keeps it (the reload's version probe is started
+  with the same flags, so a binary that does not know the flag is refused
+  before the swap). The next launch without the flag loads the plugin.
+- `daemon status` reports it (`disabled for this launch (--disable-plugin):
+  a, b`; `--json` adds `disabled_plugins`), and `pong` carries
+  `disabled_plugins` when it is non-empty. A daemon started without the
+  flag reports exactly what it did before.
 
 ## Files (under `registry_dir()`, one set per profile: `daemon-<P>.*`)
 
@@ -744,9 +771,9 @@ first's turns (last-writer-wins).
 
 ```
 C: {"type":"hello", protocol_version, client:{kind,terminal,instance}, cwd, client_version}   ← MUST be first
-D: {"type":"welcome", protocol_version, daemon_version, pid, profile, sessions:[SessionMeta], progressive_tool_disclosure, generation, daemon_build, features?:["owned_sessions","session_workers","session_page","addressed_replies","prompt_outcome","cache_expiry"], boot_id?}
+D: {"type":"welcome", protocol_version, daemon_version, pid, profile, sessions:[SessionMeta], progressive_tool_disclosure, generation, daemon_build, features?:["owned_sessions","session_workers","session_page","addressed_replies","prompt_outcome","cache_expiry","interactive_plugin_commands"], boot_id?, config_path?, memory_backend?}
    | {"type":"refused", reason:{reason:"version",daemon_version,min,max}|"protocol"|…, message}   → daemon closes
-C: ping | sessions | shutdown{force}          → D: pong{pid,uptime_s,sessions} | session_list{sessions} | bye   (no session allocated)
+C: ping | sessions | shutdown{force}          → D: pong{pid,uptime_s,sessions,disabled_plugins?} | session_list{sessions} | bye   (no session allocated)
 C: close{session_id, force, attached}         → D: closed{session_id, text} | refused{busy|unknown_session} (→ daemon closes) | error
 C: pin{session_id, on}                        → D: pinned{session_id, on} | refused{busy|unknown_session} (→ daemon closes) | error
 C: rename{session_id, name?, expect?}         → D: renamed{session_id, name, in_memory_only?} | rename_failed{session_id, reason, message, taken_by?, current_name?} | refused{unknown_session} (→ daemon closes)
@@ -758,6 +785,9 @@ C: {"type":"cmd", session_id, cmd:SessionCommand} …      → D: {"type":"event
 C: bye | socket close = Detach (turn keeps running)
 ```
 
+- Since 0.13.1, `Welcome.config_path` is the absolute path selected for the config at
+  daemon startup, and `Welcome.memory_backend` is the backend selected at startup,
+  not a health check. If either is absent, its value is unknown.
 - Version policy: exact match on `protocol_version` (min == max == 3) → `Refused{Version}` **loudly**
   (client exit 2). Different *binary* (version, or `daemon_build`: the commit it was built from) → allowed;
   the TUI leaves a transcript notice on attach and after every reload reconnect (an attached TUI keeps
@@ -869,6 +899,7 @@ cases:
 | `addressed_replies` | feature | 0.13.0 | replies reach only their asker (below) | replies remain broadcast; `SessionLink` draws its request ids from a random base in `[2^32, 2^62)`, which makes accidental request-id collisions with another client highly unlikely (a mitigation, not addressing: equal ids still correlate, and a peer can still pick an id it has seen) | only its own replies; host replies gone (Rust clients already dropped them); another client's `SettingChanged`/`Resumed` arrives with id `VIEW_CHANGED_SETTING_ID` (view-only) |
 | `prompt_outcome` | feature | 0.13.0 | `PromptResolved.outcome`; `AnswerRefused` for a late or unknown `Answer` | `outcome` is absent and a late answer is dropped without a word: the client infers what it can from the tool's result | ignores `outcome`; `AnswerRefused` is an unknown event tag (the TUI shows the generic unknown-event notice), and the connection stays up |
 | `cache_expiry` | feature | 0.13.0 | `SessionQuery::CacheExpiry` (below) | `DaemonTooOld` before sending (an older daemon fails the frame as malformed); the TUI's `/keepwarm status` leaves the line out | never asks |
+| `interactive_plugin_commands` | feature | 0.13.1 | `PluginCommand` runs an interactive plugin command on the daemon's extension and answers `interactive_output` (see "Plugin commands") | the TUI does not send it and says to run `synaps daemon reload` (an older daemon answers an error) | never sends one |
 | `tool_queue` | capability | 0.11.0 | `LlmEvent::ToolQueued`/`ToolStarted`, live and in the attach replay | — | never sent them |
 | `owner_reason_input` | capability | 0.11.0 | `OwnerChangeReason::Input`, `Attached.client_input` | — | a shared session is presented in owner terms (`legacy_shared`) |
 | `owner_gone` | capability | 0.12.0 | `EndReason::OwnerGone` | — | told `Ended{client_quit}` (`ended_for`) |
@@ -985,18 +1016,56 @@ never runs `lapse_by_secs` as a timer. It asks again on `Done`, `SettingChanged`
 The daemon runs natively on Windows 10/11. The protocol, sessions, pins and
 reload-state are the same; the operating-system pieces differ:
 
+### Upgrading a Windows daemon without a pipe label
+
+Clients now refuse unlabelled pipes **before sending Hello**, including for
+`daemon status`, `daemon stop`, `daemon reload` and session events. A protocol
+version of 3 on both binaries is not enough. `daemon status` prints the
+permission error on stderr (`error` with `--json`, exit 1). If the server is
+unexpected, verify who started it before doing anything else. Never trust a
+path from the error or run an unfamiliar executable.
+
+For a known older daemon, keep its **previous, trusted executable** and put
+the new executable alongside it. Use the same Windows account, elevation,
+profile (`--profile` if set) and runtime directory. Let active turns and
+workers finish and resolve prompts first. For example, in PowerShell:
+
+```powershell
+.\synaps-old.exe daemon sessions --json
+.\synaps-old.exe daemon reload --exe (Resolve-Path .\synaps-new.exe).Path --drain-secs 90 --json
+.\synaps-new.exe daemon status --json
+.\synaps-new.exe daemon sessions --json
+```
+
+The **old** client requests the checkpoint and hand-off. Wait for it to
+finish. Check `ok`, the new PID, incremented generation in the reload result,
+and the saved journal IDs before switching clients. Reattach with the new
+client; session events use the new pipes too. If the hand-off fails, check
+which daemon is answering before retrying. Do not use `stop --force` as a
+migration shortcut: it can kill the process tree without a checkpoint.
+
+Alternatively, use the **old** executable's `daemon stop` and wait for it to
+exit before installing the new one. Start it with `daemon --detach` and
+resume saved sessions with `attach --continue <id>`; stop/start is not a live
+reload. To roll back, drain and gracefully stop with the **running** version,
+then start the trusted previous version against compatible saved data. Reload
+refuses downgrades. Keep a backup of your saved sessions before upgrading.
+
+### Windows transport and lifecycle
+
 - **Endpoint.** `daemon.sock` is a named pipe, `\\.\pipe\synaps-daemon-<hash>`,
   the hash taken from the path's canonical, lower-cased form
   (`crates/agent-engine/src/ipc.rs`). Nothing is created on disk at the path.
   Its instances get a protected DACL granting this user and SYSTEM only, and
-  refuse remote clients. A client refuses a pipe whose server process runs
-  as another user, so no other account can squat the name while no daemon
-  serves it. This is what the 0600 socket, the 0700 dir and the peer-uid
-  check do on Unix; the file modes under Files above are Unix-only.
+  refuse remote clients. Each end checks the user SID and rejects restricted
+  and AppContainer tokens. The server checks the writer after the first read,
+  before replying, and refuses lower-integrity clients. The client requires
+  a readable mandatory label at least as high as its own integrity, capped
+  at Medium (so an elevated client can use its user's Medium daemon).
+  These checks are in addition to the DACL. The file modes above are Unix-only.
   Per-session event endpoints (`synaps send --session`) are pipes too,
   `\\.\pipe\synaps-session-<hash>` of the card's `socket_path`, with the
-  same owner-only DACL and remote refusal, and `synaps send` refuses one
-  served by another user.
+  same DACL, label and peer checks.
 - **Spawn.** `--detach` and auto-spawn start `daemon --foreground` with a
   hidden console (so tool commands never pop a window), in its own process
   group (Ctrl+C in the terminal never reaches it), outside the caller's job
@@ -1016,7 +1085,9 @@ reload-state are the same; the operating-system pieces differ:
   serving, as after a failed exec. `--exe` is canonicalised but not checked
   for owner or mode.
 - **Stop.** There is no SIGTERM: the `Shutdown` frame is the graceful path,
-  and the daemon stops on Ctrl+C in a foreground console. `daemon stop
+  and Ctrl+C and Ctrl+Break initiate shutdown. For console close, logoff and
+  system shutdown, the daemon removes its registration early; Windows may
+  end the process before all sessions have finished saving. `daemon stop
   --force` runs `taskkill /PID <pid> /T /F` (the daemon and its children:
   MCP servers, shells) when the daemon is still alive after 10 s, then waits
   up to 5 s more.
@@ -1120,6 +1191,37 @@ reload-state are the same; the operating-system pieces differ:
   Both TUI (`--attach`) and line client (`synaps attach`) exit this way; the in-process TUI is unaffected.
   During the reconnect window the client shows `daemon connection lost — reconnecting (Ns left)…` and
   clears streaming/compacting state. A successful reconnect prints a notice and resumes normally.
+
+## Plugin commands
+
+The TUI on the socket reads the plugin manifests when it attaches, not the
+skills index: plugin slash commands and plugin keybinds work as in-process.
+The TUI combines `disabled_plugins` with the daemon's per-launch exclusions
+from `pong` before registering commands and keys. This never edits the config.
+The `keybinds` config wins over a plugin's key. `SYNAPS_ATTACH_PLUGINS=0` turns this off (builtin commands and the
+user's keybinds only).
+
+A plugin command runs on the daemon, never in the client:
+`PluginCommand{id, plugin, name, arg}` → `QueryResult{id}`.
+
+- Shell, extension-tool and skill-prompt commands run on the session:
+  `{kind:"plugin_output", status, stdout, stderr}`.
+- An interactive command (`"interactive": true`) runs on the daemon's
+  extension (`command.invoke`): `{kind:"interactive_output", events,
+  notice?, error?}`. `events` are the command's `command.output` events in
+  order; `notice` (`{message, error}`) says the output was cut to the
+  invoke budget; `error` is the invoke's own error. `task.*` progress
+  stays on the daemon. Feature `interactive_plugin_commands`.
+- A plugin with `session.drive` arms its driver instead, as `DriverStart`
+  does: `{kind:"interactive_output", events:[], driver:true}`, then the
+  driver's own events.
+- Anything else, such as a command the daemon doesn't know, is
+  `{kind:"error", text}`.
+
+The command is looked up in the daemon's own registry; the client's copy
+only decides what can be typed. A plugin the daemon has not loaded (one
+installed after it started) answers `unknown plugin command` until
+`synaps daemon reload`.
 
 ## Autonomous driver (in the session actor)
 

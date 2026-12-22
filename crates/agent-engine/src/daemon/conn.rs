@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::DaemonState;
 use crate::session::handle::CMD_CHAN_CAP;
-use crate::session::transport::{TransportError, ATTACH_TIMEOUT, ATTACH_TIMEOUT_PARKED};
+use crate::session::transport::{await_attach, AttachAnswer, TransportError, ATTACH_TIMEOUT, ATTACH_TIMEOUT_PARKED};
 use crate::session::wire::*;
 use crate::session::*;
 use crate::ipc::{ServerReadHalf, ServerStream, ServerWriteHalf};
@@ -150,12 +150,13 @@ async fn read_frame_into(reader: &mut Reader, line: &mut String) -> std::io::Res
 }
 
 /// Writer task: owns the write half; bounded queue = per-client backpressure.
-fn spawn_writer(mut w: ServerWriteHalf) -> (mpsc::Sender<DaemonFrame>, tokio::task::JoinHandle<()>) {
+fn spawn_writer(mut w: ServerWriteHalf, startup: DaemonStartup) -> (mpsc::Sender<DaemonFrame>, tokio::task::JoinHandle<()>) {
     let (tx, mut rx) = mpsc::channel::<DaemonFrame>(CMD_CHAN_CAP);
+    let disabled_plugins = crate::extensions::launch_disabled::names();
     let task = tokio::spawn(async move {
         while let Some(frame) = rx.recv().await {
             let bye = matches!(frame, DaemonFrame::Bye { .. } | DaemonFrame::Refused { .. });
-            match encode_line(&frame) {
+            match encode_control(&frame, &startup, &disabled_plugins) {
                 Ok(line) => {
                     if w.write_all(line.as_bytes()).await.is_err() {
                         break;
@@ -183,13 +184,35 @@ fn spawn_writer(mut w: ServerWriteHalf) -> (mpsc::Sender<DaemonFrame>, tokio::ta
 }
 
 pub async fn serve(state: Arc<DaemonState>, stream: ServerStream, shutdown: CancellationToken) {
+    // Windows: keep the pipe's handle, to identify the client after `Hello`
+    // (the halves keep the pipe open).
+    #[cfg(windows)]
+    let peer = crate::ipc::PeerHandle::of(&stream);
     let (r, w) = crate::ipc::split_server(stream);
     let mut reader = BufReader::new(r);
-    let (tx, writer) = spawn_writer(w);
+    let (tx, writer) = spawn_writer(w, DaemonStartup {
+        config_path: state.host.started_config_path().map(str::to_owned),
+        memory_backend: Some(state.host.started_memory_backend().to_owned()),
+    });
     let mut line = String::new();
 
     // ── handshake: first frame MUST be Hello ──
-    let hello = match tokio::time::timeout(HELLO_TIMEOUT, read_frame(&mut reader, &mut line)).await {
+    let first = tokio::time::timeout(HELLO_TIMEOUT, read_frame(&mut reader, &mut line)).await;
+    // The Windows `admit` (Unix checks the peer's uid on accept,
+    // `listener.rs`): whoever wrote the first bytes must be the daemon's user,
+    // at its integrity level or higher, and unconfined. It runs before any
+    // reply, whatever the frame was (a refusal or an error frame is a reply
+    // too). Refused: no frame, the client sees EOF.
+    #[cfg(windows)]
+    if matches!(first, Ok(Ok(Read::Frame(_) | Read::Bad(_) | Read::Oversize))) {
+        if let Err(why) = crate::ipc::admit_client(peer, &crate::ipc::own_identity()) {
+            tracing::warn!("daemon: refused connection: {why}");
+            drop(tx);
+            let _ = writer.await;
+            return;
+        }
+    }
+    let hello = match first {
         Ok(Ok(Read::Frame(ClientFrame::Hello(h)))) => h,
         Ok(Ok(Read::Frame(_))) | Ok(Ok(Read::Bad(_))) => {
             let _ = tx
@@ -282,7 +305,7 @@ pub async fn serve(state: Arc<DaemonState>, stream: ServerStream, shutdown: Canc
                 // `daemon status` and `daemon reload` read daemon.json after a Ping.
                 state.heal_daemon_json();
                 let _ = tx
-                    .send(DaemonFrame::Pong { pid: std::process::id(), uptime_s: state.uptime_s(), sessions: state.live_sessions().len() })
+                    .send(state.pong())
                     .await;
             }
             Ok(Read::Frame(ClientFrame::Sessions)) => {
@@ -370,9 +393,11 @@ pub async fn serve(state: Arc<DaemonState>, stream: ServerStream, shutdown: Canc
             }
             // C2: jemalloc purge in the daemon (bench hygiene); reply Pong.
             Ok(Read::Frame(ClientFrame::Purge)) => {
-                agent_core::core::memstat::purge_arenas();
+                if let Err(e) = agent_core::core::memstat::try_purge_arenas() {
+                    tracing::warn!(error = %e, "daemon: jemalloc purge failed");
+                }
                 let _ = tx
-                    .send(DaemonFrame::Pong { pid: std::process::id(), uptime_s: state.uptime_s(), sessions: state.live_sessions().len() })
+                    .send(state.pong())
                     .await;
             }
             // `synaps auth state`: the host broker's in-memory account state.
@@ -571,37 +596,39 @@ pub async fn serve(state: Arc<DaemonState>, stream: ServerStream, shutdown: Canc
     let _owner_alive_guard = owner.then(|| owner_alive.clone().drop_guard());
     let owner_bind = owner_claim.map(|claim| OwnerBind { claim, alive: owner_alive.clone() });
 
+    let attach_budget = if handle.lifecycle() == SessionLifecycle::Parked { ATTACH_TIMEOUT_PARKED } else { ATTACH_TIMEOUT };
+    let legacy = match handle.external_attach_lock() {
+        Some(lock) => match tokio::time::timeout(attach_budget, lock.lock()).await {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                let _ = tx.send(DaemonFrame::Error { session_id: Some(handle.id.clone()), message: "attach queue timed out".into() }).await;
+                return;
+            }
+        },
+        None => None,
+    };
     let mut rx = handle.subscribe();
-    if let Err(e) = handle.send(SessionCommand::Attach { client: hello.client.clone(), mode, owner: owner_bind }).await {
+    // Other connections attach to this session at the same time: the ticket
+    // is what makes the answer below this connection's own.
+    let ticket = AttachTicket::new();
+    if let Err(e) = handle.send_attach(hello.client.clone(), mode, owner_bind, ticket.clone()) {
         let _ = tx.send(DaemonFrame::Error { session_id: Some(handle.id.clone()), message: format!("attach: {e}") }).await;
         let _ = tx.send(DaemonFrame::Bye { reason: None }).await;
         let _ = writer.await;
         return;
     }
-    let attach_budget = if handle.lifecycle() == SessionLifecycle::Parked { ATTACH_TIMEOUT_PARKED } else { ATTACH_TIMEOUT };
-    let attached = tokio::time::timeout(attach_budget, async {
-        loop {
-            match rx.recv().await {
-                Ok(env) => match env.event {
-                    SessionEventWire::Attached { client, snapshot } => return Some(Ok((client, snapshot))),
-                    SessionEventWire::AttachRefused { message } => return Some(Err(message)),
-                    _ => {}
-                },
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => return None,
-            }
-        }
-    })
-    .await;
+    let attached = await_attach(&handle, &mut rx, &ticket, attach_budget).await;
+    drop(legacy);
     let (client, snapshot) = match attached {
-        Ok(Some(Ok(x))) => x,
-        Ok(Some(Err(message))) => {
+        AttachAnswer::Attached(client, snapshot) => (client, snapshot),
+        AttachAnswer::Refused(message) => {
             let _ = tx.send(DaemonFrame::Error { session_id: Some(handle.id.clone()), message }).await;
             let _ = tx.send(DaemonFrame::Bye { reason: None }).await;
             let _ = writer.await;
             return;
         }
-        _ => {
+        // `Lost`: `await_attach` already sent the client's Detach.
+        AttachAnswer::Closed | AttachAnswer::TimedOut | AttachAnswer::Lost => {
             let _ = tx.send(DaemonFrame::Error { session_id: Some(handle.id.clone()), message: "attach timed out".into() }).await;
             let _ = tx.send(DaemonFrame::Bye { reason: None }).await;
             let _ = writer.await;
@@ -760,7 +787,7 @@ pub async fn serve(state: Arc<DaemonState>, stream: ServerStream, shutdown: Canc
                 // `daemon status` and `daemon reload` read daemon.json after a Ping.
                 state.heal_daemon_json();
                 let _ = tx
-                    .send(DaemonFrame::Pong { pid: std::process::id(), uptime_s: state.uptime_s(), sessions: state.live_sessions().len() })
+                    .send(state.pong())
                     .await;
             }
             Ok(Read::Frame(ClientFrame::Sessions)) => {

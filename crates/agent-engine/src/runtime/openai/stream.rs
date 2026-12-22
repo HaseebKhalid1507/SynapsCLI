@@ -79,6 +79,23 @@ async fn wait_stream_retry(
     max_retries: u32,
     suppress_stream_deltas: bool,
 ) -> Result<(), super::net::BoxedProviderError> {
+    wait_response_retry(
+        tx,
+        cancel,
+        retry_delay(retry),
+        suppress_stream_deltas,
+        format!("Response incomplete — retrying response ({retry}/{max_retries}); incomplete output discarded, no tools replayed."),
+    )
+    .await
+}
+
+async fn wait_response_retry(
+    tx: &mpsc::UnboundedSender<StreamEvent>,
+    cancel: &tokio_util::sync::CancellationToken,
+    delay: std::time::Duration,
+    suppress_stream_deltas: bool,
+    notice: String,
+) -> Result<(), super::net::BoxedProviderError> {
     use crate::{LlmEvent, SessionEvent};
     if cancel.is_cancelled() {
         return Err("request canceled".into());
@@ -86,13 +103,11 @@ async fn wait_stream_retry(
     if !suppress_stream_deltas {
         let _ = tx.send(StreamEvent::Llm(LlmEvent::ResponseReset));
     }
-    let _ = tx.send(StreamEvent::Session(SessionEvent::Retry(format!(
-        "Response incomplete — retrying response ({retry}/{max_retries}); incomplete output discarded, no tools replayed."
-    ))));
+    let _ = tx.send(StreamEvent::Session(SessionEvent::Retry(notice)));
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Err("request canceled".into()),
-        _ = tokio::time::sleep(retry_delay(retry)) => Ok(()),
+        _ = tokio::time::sleep(delay) => Ok(()),
     }
 }
 
@@ -159,7 +174,7 @@ async fn send_with_retries(
         };
         match sent {
             Ok(resp) if resp.status().is_success() => {
-                trace_attempt.mark_headers();
+                trace_attempt.enter_stream();
                 return Ok(resp);
             }
             Ok(resp) => {
@@ -183,7 +198,7 @@ async fn send_with_retries(
                     let body = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => {
-                            trace_attempt.finish_canceled(Some(429), None);
+                            trace_attempt.finish_canceled_with_id(Some(429), trace_rid, None);
                             return Err("request canceled".into());
                         }
                         body = read_body_for_classification(resp, QUOTA_PROBE_BODY_CAP) => body,
@@ -215,7 +230,7 @@ async fn send_with_retries(
                     let body = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => {
-                            trace_attempt.finish_canceled(Some(status.as_u16()), None);
+                            trace_attempt.finish_canceled_with_id(Some(status.as_u16()), trace_rid, None);
                             return Err("request canceled".into());
                         }
                         body = read_body_for_classification(resp, super::codex_wire::CODEX_ERROR_BODY_CAP) => body,
@@ -227,6 +242,7 @@ async fn send_with_retries(
                         &detail.trace_code(status.as_u16()),
                         Some(status.as_u16()),
                         trace_rid,
+                        None,
                     );
                     return Err(Box::new(super::codex_wire::CodexRequestRejected {
                         message,
@@ -243,7 +259,7 @@ async fn send_with_retries(
                 }
                 let code = format!("http_{}", status.as_u16());
                 if !retryable || *retries_used >= max_retries {
-                    trace_attempt.finish_failed(&code, Some(status.as_u16()), trace_rid);
+                    trace_attempt.finish_failed(&code, Some(status.as_u16()), trace_rid, None);
                     return Err(format!("{label} request failed: {status}").into());
                 }
                 *retries_used += 1;
@@ -254,6 +270,7 @@ async fn send_with_retries(
                     Some(status.as_u16()),
                     trace_rid,
                     &code,
+                    None,
                 );
                 tracing::warn!(
                     "{label} API retry {retries_used}/{max_retries} after {delay:?}: {status}"
@@ -276,7 +293,7 @@ async fn send_with_retries(
                         "{label} request failed (no retry): {}",
                         crate::core::error::error_chain_string(&e)
                     );
-                    trace_attempt.finish_failed("transport_error", None, None);
+                    trace_attempt.finish_failed("transport_error", None, None, None);
                     return Err(e.into());
                 }
                 *retries_used += 1;
@@ -291,6 +308,7 @@ async fn send_with_retries(
                     None,
                     None,
                     "transport_error",
+                    None,
                 );
                 tracing::warn!(
                     "{label} transport retry {retries_used}/{max_retries} after {delay:?}: {}",
@@ -428,7 +446,7 @@ pub(crate) async fn call_oai_stream_inner(
     if let Some(tracer) = &tracer {
         tr::capture_request_content(trace, tracer.request_id(), body_bytes.as_ref(), messages);
     }
-    let mut attempt = tr::StreamAttempt::new(tracer);
+    let mut attempt = tr::StreamAttempt::new(tracer).with_telemetry(trace);
 
     let mut stream_retry = 0u32;
     loop {
@@ -453,7 +471,7 @@ pub(crate) async fn call_oai_stream_inner(
         });
         let mut stream = match stream {
             Ok(stream) => {
-                attempt.mark_headers();
+                attempt.enter_stream();
                 stream
             }
             Err(msg) => {
@@ -462,7 +480,7 @@ pub(crate) async fn call_oai_stream_inner(
                 let status = tr::broker_error_status(&msg);
                 let code =
                     status.map_or_else(|| "broker_error".to_string(), |s| format!("http_{s}"));
-                attempt.finish_failed(&code, status, None);
+                attempt.finish_failed(&code, status, None, None);
                 return Err(msg.into());
             }
         };
@@ -494,7 +512,7 @@ pub(crate) async fn call_oai_stream_inner(
                 }
                 Err(e) => {
                     if !matches!(e, crate::auth::BrokerError::Transport(_)) {
-                        attempt.finish_failed("broker_error", None, None);
+                        attempt.finish_failed("broker_error", None, None, trace_usage);
                         return Err(e.into());
                     }
                     interrupted = !saw_done && decoder.finish_reason.is_none();
@@ -541,7 +559,7 @@ pub(crate) async fn call_oai_stream_inner(
         }
         if interrupted || (!saw_done && decoder.finish_reason.is_none()) {
             if stream_retry >= max_retries {
-                attempt.finish_failed("stream_error", None, None);
+                attempt.finish_failed("stream_error", None, None, trace_usage);
                 return Err(STREAM_INTERRUPTED.into());
             }
             stream_retry += 1;
@@ -551,6 +569,7 @@ pub(crate) async fn call_oai_stream_inner(
                 None,
                 None,
                 "stream_error",
+                trace_usage,
             );
             wait_stream_retry(
                 tx,
@@ -896,7 +915,7 @@ pub(crate) async fn call_codex_stream_with_router(
     // Whether this request holds a tracer (and, on a `/trace next` context,
     // the one-shot gate): only then may a web_search resend reopen it.
     let traced = tracer.is_some();
-    let mut attempt = tr::StreamAttempt::new(tracer);
+    let mut attempt = tr::StreamAttempt::new(tracer).with_telemetry(trace);
     let mut stream_retry = 0u32;
     // Account switches spent on this logical request. Bounded by
     // `MAX_CODEX_ACCOUNT_FAILOVERS`; independent of the transport retry
@@ -970,6 +989,7 @@ pub(crate) async fn call_codex_stream_with_router(
                                 Some(429),
                                 quota.request_id.clone(),
                                 "account_failover",
+                                None,
                             );
                             account_id = codex_account_id_for(&next)?;
                             pinned = next;
@@ -979,7 +999,12 @@ pub(crate) async fn call_codex_stream_with_router(
                         }
                         None => {
                             let message = quota.to_string();
-                            attempt.finish_failed("quota_exhausted", Some(429), quota.request_id);
+                            attempt.finish_failed(
+                                "quota_exhausted",
+                                Some(429),
+                                quota.request_id,
+                                None,
+                            );
                             return Err(message.into());
                         }
                     }
@@ -1014,7 +1039,8 @@ pub(crate) async fn call_codex_stream_with_router(
                             tr::renamed_tool_losses(&name_map),
                         )
                         .await,
-                    );
+                    )
+                    .with_telemetry(trace);
                     continue;
                 }
             },
@@ -1033,7 +1059,7 @@ pub(crate) async fn call_codex_stream_with_router(
         while let Some(chunk) = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                attempt.finish_canceled(http_status, parser.trace_usage());
+                attempt.finish_canceled_with_id(http_status, trace_rid.clone(), parser.trace_usage());
                 return Err("request canceled".into());
             }
             chunk = stream.next() => chunk,
@@ -1064,7 +1090,7 @@ pub(crate) async fn call_codex_stream_with_router(
         }
         if interrupted || (!parser.terminal_success && parser.terminal_failure.is_none()) {
             if stream_retry >= max_retries {
-                attempt.finish_failed("stream_error", http_status, trace_rid);
+                attempt.finish_failed("stream_error", http_status, trace_rid, parser.trace_usage());
                 return Err(format!("Codex{RESPONSES_MISSING_TERMINAL_SUFFIX}").into());
             }
             stream_retry += 1;
@@ -1074,6 +1100,7 @@ pub(crate) async fn call_codex_stream_with_router(
                 http_status,
                 trace_rid,
                 "stream_error",
+                parser.trace_usage(),
             );
             wait_stream_retry(tx, cancel, stream_retry, max_retries, false)
                 .await
@@ -1091,13 +1118,12 @@ pub(crate) async fn call_codex_stream_with_router(
             attempt.mark_first_model_event();
         }
         if let Err(failure) = parser.terminal_result() {
+            let output_started = !accumulated_text.is_empty() || parser.model_produced_output();
             if failure.code == "responses_quota" {
                 // In-stream quota exhaustion (HTTP 200 + terminal quota
                 // error). Failover only if the model produced nothing on this
                 // attempt — text, tool, reasoning or any content-bearing
                 // event makes the failure terminal (no cross-account replay).
-                let output_started =
-                    !accumulated_text.is_empty() || parser.model_produced_output();
                 let evidence = super::account_routing::CodexQuotaEvidence {
                     signal: super::account_routing::QuotaSignal::StreamQuotaEvent,
                     reset_after_secs: None,
@@ -1114,8 +1140,10 @@ pub(crate) async fn call_codex_stream_with_router(
                     tx,
                     cancel,
                 )
-                .await?
-                {
+                .await
+                .inspect_err(|_| {
+                    attempt.finish_canceled_with_id(http_status, trace_rid.clone(), parser.trace_usage());
+                })? {
                     Some(next) => {
                         attempt.attempt_failed(
                             crate::runtime::trace::RetryClass::RateLimited,
@@ -1123,6 +1151,7 @@ pub(crate) async fn call_codex_stream_with_router(
                             http_status,
                             trace_rid,
                             "account_failover",
+                            parser.trace_usage(),
                         );
                         account_id = codex_account_id_for(&next)?;
                         pinned = next;
@@ -1131,33 +1160,58 @@ pub(crate) async fn call_codex_stream_with_router(
                         continue;
                     }
                     None => {
-                        attempt.finish_failed(failure.code, http_status, trace_rid);
+                        attempt.finish_failed(
+                            failure.code,
+                            http_status,
+                            trace_rid,
+                            parser.trace_usage(),
+                        );
                         return Err(failure.message.into());
                     }
                 }
             }
-            if failure.code == "responses_empty" && stream_retry < max_retries {
+            // A terminal overload can arrive *inside* HTTP 200. Resend only
+            // this inference, never a turn. Even reasoning, tool previews and
+            // billed output invisible to the client rule out a capacity retry.
+            let capacity = failure.code == "responses_capacity";
+            if capacity && output_started {
+                attempt.finish_failed(failure.code, http_status, trace_rid, parser.trace_usage());
+                return Err(format!("Codex{RESPONSES_PARTIAL_CAPACITY_SUFFIX}").into());
+            }
+            if (capacity || failure.code == "responses_empty") && stream_retry < max_retries {
                 stream_retry += 1;
                 let delay = retry_delay(stream_retry);
+                let class = if capacity {
+                    crate::runtime::trace::RetryClass::Overloaded
+                } else {
+                    crate::runtime::trace::RetryClass::Other
+                };
                 attempt.attempt_failed(
-                    crate::runtime::trace::RetryClass::Other,
+                    class,
                     delay,
                     http_status,
                     trace_rid,
                     failure.code,
+                    parser.trace_usage(),
                 );
                 tracing::warn!(
-                    "codex stream retry {stream_retry}/{max_retries} after {delay:?}: completed without usable output"
+                    code = failure.code,
+                    "codex stream retry {stream_retry}/{max_retries} after {delay:?}"
                 );
-                wait_stream_retry(tx, cancel, stream_retry, max_retries, false)
-                    .await
-                    .inspect_err(|_| {
-                        attempt.finish_canceled(None, None);
-                    })?;
+                if capacity {
+                    let notice = format!(
+                        "Codex is at capacity — retrying in {}s ({stream_retry}/{max_retries}); no tools replayed.",
+                        delay.as_secs()
+                    );
+                    wait_response_retry(tx, cancel, delay, false, notice).await
+                } else {
+                    wait_stream_retry(tx, cancel, stream_retry, max_retries, false).await
+                }
+                .inspect_err(|_| attempt.finish_canceled(None, None))?;
                 attempt.restart_clock();
                 continue;
             }
-            attempt.finish_failed(failure.code, http_status, trace_rid);
+            attempt.finish_failed(failure.code, http_status, trace_rid, parser.trace_usage());
             return Err(failure.message.into());
         }
         attempt.finish_success(http_status, trace_rid, None, parser.trace_usage());
@@ -1239,10 +1293,10 @@ pub(crate) fn build_codex_body(
     max_tokens: Option<u32>,
     prompt_cache_key: &str,
 ) -> serde_json::Value {
-    // GPT-6.2 appends the top-level `instructions` field AFTER `input`, so the
-    // system prompt goes in as the first `developer` input message (keeps the
-    // ordering and the cached prefix) and no top-level field is sent.
-    let gpt_6_2 = crate::runtime::openai::catalog::is_gpt_6_2_model(model);
+    // GPT-6.2 / 6.3 append the top-level `instructions` field AFTER `input`, so
+    // the system prompt goes in as the first `developer` input message (keeps
+    // the ordering and the cached prefix) and no top-level field is sent.
+    let gpt_6_2 = crate::runtime::openai::catalog::has_gpt_6_2_quirks(model);
     let mut input = input;
     if gpt_6_2 && !instructions.is_empty() {
         if let Some(items) = input.as_array_mut() {
@@ -1524,6 +1578,7 @@ impl ResponsesStreamFailure {
 const CAPACITY_ERROR_CODES: &[&str] = &[
     "rate_limit_exceeded",
     "server_overloaded",
+    "server_is_overloaded",
     "overloaded",
     "capacity",
     "server_error",
@@ -1571,14 +1626,15 @@ struct CodexSseDecoder {
     emitted_output: bool,
     /// The model produced ANY content on this attempt — including events the
     /// decoder does not forward to the UI (reasoning / reasoning-summary
-    /// deltas, output items, content parts). Replaying such a request on a
-    /// second account would double-spend, so account failover keys on this,
-    /// not merely on what reached the UI. Metadata-only events
+    /// deltas, output items, content parts, billed output). Account failover
+    /// and Codex capacity retries key on this, not merely on what reached
+    /// the UI. Metadata-only events
     /// (`response.created`, `response.in_progress`) never set it.
     saw_content_output: bool,
-    /// Trace (Task 10A): provider-reported usage from `response.completed`
-    /// (input including cached, output, cached slice). `None` until observed.
-    observed_usage: Option<(u64, u64, u64)>,
+    /// Trace (Task 10A): provider-reported usage from the terminal event
+    /// (input including cached and written, output, cached slice, written
+    /// slice when reported). `None` until observed.
+    observed_usage: Option<(u64, u64, u64, Option<u64>)>,
     /// `phase` of the most recent `message` output item (`None` when that
     /// item had no phase, or no message item was seen). Muse marks an
     /// unfinished preamble `commentary`; see [`muse_dangling_preamble`].
@@ -1669,6 +1725,7 @@ pub(crate) const RESPONSES_FAILED_SUFFIX: &str =
     " response failed in stream. Provider error details withheld because they can echo request content.";
 pub(crate) const RESPONSES_CONTEXT_SUFFIX: &str = " rejected the request: the conversation exceeds this model's context window. Run /compact or start a fresh session to continue.";
 pub(crate) const RESPONSES_CAPACITY_SUFFIX: &str = " reports the model is at capacity (retries exhausted). Try again in a few minutes or switch models with /model.";
+pub(crate) const RESPONSES_PARTIAL_CAPACITY_SUFFIX: &str = " reported overload after output began. The request was not retried. Check the partial response before continuing.";
 pub(crate) const RESPONSES_INCOMPLETE_SUFFIX: &str =
     " response was incomplete. Retry the request or reduce the requested output/context size.";
 pub(crate) const RESPONSES_EMPTY_SUFFIX: &str =
@@ -1700,6 +1757,7 @@ fn user_message_for_terminal_failure(
         "insufficient_quota" | "quota_exceeded" | "billing_error" | "usage_limit_reached" => {
             Some("quota")
         }
+        "service_unavailable_error" | "server_is_overloaded" if label == "Codex" => Some("capacity"),
         "rate_limit_exceeded"
         | "rate_limit_error"
         | "server_overloaded"
@@ -1723,7 +1781,7 @@ fn user_message_for_terminal_failure(
         Some("capacity") => return format!("{label}{RESPONSES_CAPACITY_SUFFIX}"),
         // Preserve legacy flat xAI capacity handling only with no explicit
         // failure identifier to contradict it. No new free-text classifiers.
-        None if capacity => return format!("{label}{RESPONSES_CAPACITY_SUFFIX}"),
+        None if capacity && label != "Codex" => return format!("{label}{RESPONSES_CAPACITY_SUFFIX}"),
         _ => {}
     }
     format!("{label}{RESPONSES_FAILED_SUFFIX}")
@@ -1819,10 +1877,8 @@ impl CodexSseDecoder {
             || self.active_tools.iter().any(|tool| tool.started)
     }
 
-    /// True once the model produced any content on this attempt, forwarded
-    /// or not. The account-failover gate uses this (stricter than
-    /// `emitted_any_output`): a request that already cost output on seat A
-    /// is never replayed on seat B.
+    /// True once the model produced content on this attempt, forwarded or
+    /// not. Neither account failover nor a Codex capacity retry may replay it.
     fn model_produced_output(&self) -> bool {
         self.saw_content_output || self.emitted_any_output()
     }
@@ -1895,6 +1951,7 @@ impl CodexSseDecoder {
                 | "response.function_call_arguments.delta"
                 | "response.function_call_arguments.done"
         ) || event_type.starts_with("response.reasoning")
+            || event_type.starts_with("response.web_search_call.")
             || event_type.starts_with("response.content_part")
             || event_type.starts_with("response.refusal")
         {
@@ -1967,6 +2024,11 @@ impl CodexSseDecoder {
             }
             "response.failed" | "error" => {
                 self.push_usage(&event, tx);
+                // A terminal frame can be the only evidence of generated output.
+                self.saw_content_output |= event
+                    .pointer("/response/output")
+                    .and_then(Value::as_array)
+                    .is_some_and(|items| !items.is_empty());
                 // Local-only diagnostics: log the provider's enum-like error
                 // identifiers (`type` / `code`) after sanitizing them down to a
                 // short identifier charset. The free-text `message` field is
@@ -2016,12 +2078,22 @@ impl CodexSseDecoder {
                     error_code,
                     capacity,
                 );
+                // Codex may send both error and response.failed. A later
+                // overload must not make an earlier refusal retryable.
+                let overload = message.ends_with(RESPONSES_CAPACITY_SUFFIX);
+                if self.provider_label == "Codex"
+                    && overload
+                    && self
+                        .terminal_failure
+                        .as_ref()
+                        .is_some_and(|f| !f.is_retryable())
+                {
+                    return;
+                }
                 self.terminal_failure = Some(ResponsesStreamFailure {
                     // Exact account/context failures outrank a free-text capacity
                     // hint: do not spend local retries before allowing failover.
-                    code: if message
-                        == format!("{}{RESPONSES_CAPACITY_SUFFIX}", self.provider_label)
-                    {
+                    code: if overload {
                         "responses_capacity"
                     } else if super::account_routing::stream_failure_is_quota(
                         error_kind, error_code,
@@ -2213,6 +2285,7 @@ impl CodexSseDecoder {
             .and_then(|u| u.get("output_tokens"))
             .and_then(Value::as_u64)
             .unwrap_or(0);
+        self.saw_content_output |= output > 0;
         // Responses-API usage nests cache hits under input_tokens_details;
         // input_tokens INCLUDES them. Downstream accounting uses Anthropic
         // semantics (context = input + cache_read + cache_creation, hit% =
@@ -2224,18 +2297,26 @@ impl CodexSseDecoder {
             .and_then(Value::as_u64)
             .unwrap_or(0)
             .min(input);
+        // Cache writes (GPT-5.6 and later, "when available"): input_tokens'
+        // third exclusive bucket, at the model's write price. Bounded by
+        // what the reads leave; never invented when not reported.
+        let written = usage
+            .and_then(|u| u.pointer("/input_tokens_details/cache_write_tokens"))
+            .and_then(Value::as_u64)
+            .map(|w| w.min(input - cached));
+        let writes = written.unwrap_or(0);
         if input > 0 || output > 0 {
             // Trace capture (metadata only): the provider-reported totals as
-            // sent — input including the cached slice.
+            // sent — input including the cached and written slices.
             if self.observed_usage.is_none() {
-                self.observed_usage = Some((input, output, cached));
+                self.observed_usage = Some((input, output, cached, written));
             }
             let _ = tx.send(StreamEvent::Session(
                 crate::runtime::types::SessionEvent::Usage {
-                    input_tokens: input - cached,
+                    input_tokens: input - cached - writes,
                     output_tokens: output,
                     cache_read_input_tokens: cached,
-                    cache_creation_input_tokens: 0,
+                    cache_creation_input_tokens: writes,
                     cache_creation_5m: None,
                     cache_creation_1h: None,
                     model: None,
@@ -2246,8 +2327,12 @@ impl CodexSseDecoder {
 
     /// Provider-reported usage for the trace record; `None` until observed.
     fn trace_usage(&self) -> Option<crate::runtime::trace::UsageMeta> {
-        self.observed_usage
-            .map(|(input, output, cached)| tr::provider_usage(input, output, cached))
+        self.observed_usage.map(|(input, output, cached, written)| {
+            crate::runtime::trace::UsageMeta {
+                cache_write_tokens: written,
+                ..tr::provider_usage(input, output, cached)
+            }
+        })
     }
 
     fn finish(&mut self) {
@@ -3105,6 +3190,23 @@ mod codex_decoder_tests {
     }
 
     #[test]
+    fn codex_overload_requires_vetted_identifiers_and_cannot_override_a_refusal() {
+        let prose = r#"data: {"type":"error","message":"at capacity"}"#;
+        let refusal = r#"data: {"type":"error","code":"permission_denied"}"#;
+        let busy = r#"data: {"type":"response.failed","response":{"error":{"type":"service_unavailable_error","code":"server_is_overloaded"}}}"#;
+        for frames in [
+            &[prose, ""][..],
+            &[refusal, "", busy, ""],
+            &[busy, "", refusal, ""],
+        ] {
+            let (decoder, _, _) = drive(frames);
+            let failure = decoder.terminal_result().unwrap_err();
+            assert_eq!(failure.code, "responses_failed");
+            assert!(!failure.is_retryable());
+        }
+    }
+
+    #[test]
     fn top_level_error_event_is_a_terminal_failure() {
         let lines = [
             r#"data: {"type":"error","error":{"type":"server_error","message":"private"}}"#,
@@ -3928,7 +4030,7 @@ async fn stream_broker_responses(
     if let Some(tracer) = &tracer {
         tr::capture_request_content(trace, tracer.request_id(), body_bytes.as_ref(), messages);
     }
-    let mut attempt = tr::StreamAttempt::new(tracer);
+    let mut attempt = tr::StreamAttempt::new(tracer).with_telemetry(trace);
     let mut stream_retry = 0u32;
 
     loop {
@@ -3945,7 +4047,7 @@ async fn stream_broker_responses(
         // action-required vs credential); its text is ours, no upstream bytes.
         let stream = match stream {
             Err(crate::auth::BrokerError::Refresh(f)) => {
-                attempt.finish_failed("broker_error", None, None);
+                attempt.finish_failed("broker_error", None, None, None);
                 return Err(Box::new(super::net::BrokerRefreshError::new(f)));
             }
             // Privacy (spec §5.1): a broker proxy error may carry an upstream
@@ -3954,14 +4056,14 @@ async fn stream_broker_responses(
         };
         let mut stream = match stream {
             Ok(stream) => {
-                attempt.mark_headers();
+                attempt.enter_stream();
                 stream
             }
             Err(msg) => {
                 let status = tr::broker_error_status(&msg);
                 let code =
                     status.map_or_else(|| "broker_error".to_string(), |s| format!("http_{s}"));
-                attempt.finish_failed(&code, status, None);
+                attempt.finish_failed(&code, status, None, None);
                 return Err(super::net::normalize_broker_http_error(msg).into());
             }
         };
@@ -3986,7 +4088,7 @@ async fn stream_broker_responses(
                 }
                 Err(e) => {
                     if !matches!(e, crate::auth::BrokerError::Transport(_)) {
-                        attempt.finish_failed("broker_error", None, None);
+                        attempt.finish_failed("broker_error", None, None, parser.trace_usage());
                         return Err(e.into());
                     }
                     interrupted = !parser.terminal_success && parser.terminal_failure.is_none();
@@ -4007,7 +4109,7 @@ async fn stream_broker_responses(
         }
         if interrupted || (!parser.terminal_success && parser.terminal_failure.is_none()) {
             if stream_retry >= max_retries {
-                attempt.finish_failed("stream_error", None, None);
+                attempt.finish_failed("stream_error", None, None, parser.trace_usage());
                 return Err(STREAM_INTERRUPTED.into());
             }
             stream_retry += 1;
@@ -4017,6 +4119,7 @@ async fn stream_broker_responses(
                 None,
                 None,
                 "stream_error",
+                parser.trace_usage(),
             );
             wait_stream_retry(tx, cancel, stream_retry, max_retries, false)
                 .await
@@ -4052,6 +4155,7 @@ async fn stream_broker_responses(
                     None,
                     None,
                     failure.code,
+                    parser.trace_usage(),
                 );
                 tracing::warn!(
                     code = failure.code,
@@ -4068,7 +4172,7 @@ async fn stream_broker_responses(
                 attempt.restart_clock();
                 continue;
             }
-            attempt.finish_failed(failure.code, None, None);
+            attempt.finish_failed(failure.code, None, None, parser.trace_usage());
             return Err(failure.message.into());
         }
         attempt.finish_success(None, None, None, parser.trace_usage());
@@ -4733,6 +4837,9 @@ mod xai_capacity_retry_tests {
             ("invalid_request_error", "insufficient_quota"),
             ("authentication_error", "quota_exceeded"),
             ("server_error", "invalid_api_key"),
+            ("permission_error", "server_is_overloaded"),
+            ("service_unavailable_error", "quota_exceeded"),
+            ("service_unavailable_error", "unknown"),
             ("unknown", "absent"),
         ] {
             let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -4852,18 +4959,6 @@ mod codex_wire_tests {
         let err = codex_effort_for("gpt-5.6-luna", ReasoningLevel::Ultra).unwrap_err();
         assert!(err.contains("ultra"), "{err}");
         assert!(err.contains("gpt-5.6-luna"), "{err}");
-    }
-
-    #[test]
-    fn gpt55_emits_xhigh_exact() {
-        let effort = codex_effort_for("gpt-5.5", ReasoningLevel::XHigh).unwrap();
-        assert_eq!(effort, "xhigh");
-    }
-
-    #[test]
-    fn gpt55_rejects_max_before_network() {
-        assert!(codex_effort_for("gpt-5.5", ReasoningLevel::Max).is_err());
-        assert!(codex_effort_for("gpt-5.5", ReasoningLevel::Ultra).is_err());
     }
 
     #[test]
@@ -5171,6 +5266,11 @@ mod codex_wire_tests {
         assert_gpt_6_2_request_shape("gpt-6.2-sol");
     }
 
+    #[test]
+    fn gpt_6_3_astra_body_has_the_gpt_6_2_request_shape() {
+        assert_gpt_6_2_request_shape("gpt-6.3-astra");
+    }
+
     /// GPT-6.1 Sol is unchanged: top-level `instructions`, untouched input,
     /// Off omits reasoning, no service tier.
     #[test]
@@ -5207,7 +5307,7 @@ mod codex_wire_tests {
     #[test]
     fn body_always_sets_model_and_stream_and_include() {
         let body = body_for_level(
-            "gpt-5.5",
+            "gpt-5.6-sol",
             ReasoningLevel::XHigh,
             serde_json::json!([]),
             "instructions".to_string(),
@@ -5217,7 +5317,7 @@ mod codex_wire_tests {
         );
         assert_eq!(
             body.get("model").and_then(serde_json::Value::as_str),
-            Some("gpt-5.5")
+            Some("gpt-5.6-sol")
         );
         assert_eq!(
             body.get("stream").and_then(serde_json::Value::as_bool),
@@ -6209,6 +6309,16 @@ mod send_retry_tests {
         max_retries: u32,
         tx: &mpsc::UnboundedSender<StreamEvent>,
     ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        run_codex_with_history(base_url, router, max_retries, tx, &[]).await
+    }
+
+    async fn run_codex_with_history(
+        base_url: &str,
+        router: &dyn CodexAccountRouter,
+        max_retries: u32,
+        tx: &mpsc::UnboundedSender<StreamEvent>,
+        messages: &[crate::SharedMessage],
+    ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
         let cfg = ProviderConfig {
             base_url: base_url.to_string(),
             model: "gpt-5.6-sol".to_string(),
@@ -6220,7 +6330,7 @@ mod send_retry_tests {
             router,
             &[],
             &Some("test".to_string()),
-            &[],
+            messages,
             tx,
             None,
             None,
@@ -6496,6 +6606,121 @@ mod send_retry_tests {
             ],
             "both exhausted seats reported for cooldown"
         );
+    }
+
+    // One HTTP 200 attempt can deliver both terminal frames. The metadata
+    // before them is not output, and the provider's prose is not a retry key.
+    const CODEX_OVERLOAD: &str = concat!(
+        "data: {\"type\":\"response.created\"}\n\n",
+        "data: {\"type\":\"response.in_progress\"}\n\n",
+        "data: {\"type\":\"response.metadata\"}\n\n",
+        "data: {\"type\":\"error\",\"error\":{\"type\":\"service_unavailable_error\",\"code\":\"server_is_overloaded\",\"message\":\"ECHOED\"}}\n\n",
+        "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"type\":\"service_unavailable_error\",\"code\":\"server_is_overloaded\",\"message\":\"ECHOED\"}}}\n\n",
+    );
+
+    #[tokio::test]
+    async fn codex_overload_retries_only_the_current_request_on_the_same_account() {
+        let (url, seen) = spawn_scripted_codex(vec![
+            (StatusCode::OK, vec![], CODEX_OVERLOAD),
+            (StatusCode::OK, vec![], CODEX_SSE_SUCCESS),
+        ])
+        .await;
+        let router = ScriptedRouter::new(
+            pinned("astra1", "acct_A", true),
+            vec![Some(pinned("astra2", "acct_B", true))],
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let history = [
+            Arc::new(json!({"role":"user","content":"record it"})),
+            Arc::new(json!({"role":"assistant","content":[
+                {"type":"tool_use","id":"call_1","name":"write","input":{}}
+            ]})),
+            Arc::new(json!({"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"call_1","content":"recorded"}
+            ]})),
+        ];
+        let reply = run_codex_with_history(&url, &router, 1, &tx, &history)
+            .await
+            .unwrap();
+        assert_eq!(reply["content"], json!([{"type":"text","text":"hello"}]));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].account, "acct_A");
+        assert_eq!(seen[0].account, seen[1].account);
+        assert_eq!(seen[0].bearer, seen[1].bearer);
+        assert_eq!(seen[0].body, seen[1].body);
+        let body: Value = serde_json::from_slice(&seen[0].body).unwrap();
+        assert_eq!(
+            body["input"].as_array().unwrap().last().unwrap(),
+            &json!({"type":"function_call_output","call_id":"call_1","output":"recorded"})
+        );
+        assert_eq!(router.failover_calls.load(Ordering::SeqCst), 0);
+        assert!(router.reports().is_empty());
+        let mut retries = 0;
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                StreamEvent::Session(crate::SessionEvent::Retry(text)) => {
+                    assert!(text.contains("Codex") && text.contains("1/1"), "{text}");
+                    assert!(!text.contains("ECHOED"));
+                    retries += 1;
+                }
+                StreamEvent::Llm(crate::LlmEvent::ToolUse { .. }) => panic!("replayed tool"),
+                _ => {}
+            }
+        }
+        assert_eq!(retries, 1);
+    }
+
+    #[tokio::test]
+    async fn codex_overload_shares_the_http_budget_and_exhausts_cleanly() {
+        let overload = (StatusCode::OK, vec![], CODEX_OVERLOAD);
+        let unavailable = (StatusCode::SERVICE_UNAVAILABLE, vec![], "{}");
+        for (budget, first) in [(0, overload.clone()), (1, overload.clone()), (1, unavailable)] {
+            let (url, seen) = spawn_scripted_codex(vec![first, overload.clone()]).await;
+            let err = run_codex(&url, budget).await.unwrap_err();
+            assert_eq!(seen.lock().unwrap().len(), 1 + budget as usize);
+            assert_eq!(err.to_string(), format!("Codex{RESPONSES_CAPACITY_SUFFIX}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_overload_never_replays_output_even_if_the_ui_saw_nothing() {
+        for body in [
+            concat!(
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
+                "data: {\"type\":\"error\",\"code\":\"server_is_overloaded\"}\n\n",
+            ),
+            concat!(
+                "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"x\"}\n\n",
+                "data: {\"type\":\"error\",\"code\":\"server_is_overloaded\"}\n\n",
+            ),
+            concat!(
+                "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"name\":\"write\",\"call_id\":\"call_1\"}}\n\n",
+                "data: {\"type\":\"error\",\"code\":\"server_is_overloaded\"}\n\n",
+            ),
+            concat!(
+                "data: {\"type\":\"response.web_search_call.searching\"}\n\n",
+                "data: {\"type\":\"error\",\"code\":\"server_is_overloaded\"}\n\n",
+            ),
+            "data: {\"type\":\"response.failed\",\"response\":{\"usage\":{\"output_tokens\":2},\"error\":{\"code\":\"server_is_overloaded\"}}}\n\n",
+            "data: {\"type\":\"response.failed\",\"response\":{\"output\":[{\"type\":\"reasoning\"}],\"error\":{\"code\":\"server_is_overloaded\"}}}\n\n",
+        ] {
+            let (url, seen) = spawn_scripted_codex(vec![
+                (StatusCode::OK, vec![], body),
+                (StatusCode::OK, vec![], CODEX_SSE_SUCCESS),
+            ])
+            .await;
+            let err = run_codex(&url, 1).await.unwrap_err();
+            assert_eq!(seen.lock().unwrap().len(), 1, "{body}");
+            assert!(err.to_string().contains("not retried"), "{err}");
+            let runtime = super::super::net::provider_error_to_runtime(err);
+            assert!(matches!(runtime, crate::RuntimeError::ApiStatus(_)));
+            // The driver must not start the whole turn again either.
+            assert_eq!(
+                crate::extensions::session_driver::classify_error(&runtime.to_string()).0,
+                crate::extensions::session_driver::Outcome::Blocked
+            );
+        }
     }
 
     /// In-stream quota failure (HTTP 200 + terminal `insufficient_quota`)

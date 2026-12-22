@@ -45,7 +45,7 @@ use crate::{
 };
 
 use super::budgets;
-use super::handle::{SessionEndpoints, SessionHandle};
+use super::handle::{ActorCommand, SessionEndpoints, SessionHandle};
 use super::types::*;
 use super::view::RuntimeView;
 
@@ -624,7 +624,7 @@ pub struct SessionActor {
     /// applied, so a late `Answer` is refused with it.
     pub(crate) resolved_prompts: VecDeque<(u64, PromptOutcome)>,
     // ── clients ──
-    pub(crate) cmd_rx: mpsc::Receiver<Addressed>,
+    pub(crate) cmd_rx: mpsc::Receiver<ActorCommand>,
     pub(crate) events: broadcast::Sender<Envelope>,
     pub(crate) view: Arc<arc_swap::ArcSwap<RuntimeView>>,
     pub(crate) attached: HashMap<ClientId, AttachedClient>,
@@ -973,7 +973,7 @@ impl SessionActor {
                 keep_warm: keep_warm_cell,
                 cache_keepwarm,
             },
-        ) = SessionHandle::new(meta.clone(), view);
+        ) = SessionHandle::for_actor(meta.clone(), view);
         if let Some(r) = restored {
             journal.store(Arc::new(super::handle::JournalCell {
                 journal_id: r.journal_id,
@@ -2758,7 +2758,9 @@ impl SessionActor {
         // Hand the freed pages back: jemalloc otherwise keeps them as
         // dirty/muzzy for its decay window, and a parked session that
         // still shows in RssAnon buys nothing.
-        crate::core::memstat::purge_arenas();
+        if let Err(e) = crate::core::memstat::try_purge_arenas() {
+            tracing::warn!(session = %self.id, error = %e, "park: jemalloc purge failed");
+        }
         // F10: release the journal lock so an in-process --continue can
         // pick up the parked session (the daemon will fail to re-acquire
         // on unpark and surface a clear error instead of a zombie).
@@ -5029,17 +5031,44 @@ impl SessionActor {
     /// (else read-only + notice); `Takeover` steals with
     /// `InputOwnerChanged{reason: Takeover}` to everyone (the old owner's
     /// client renders the toast).
-    async fn attach(&mut self, client: ClientMeta, mode: AttachMode, owner: Option<super::types::OwnerBind>) {
+    ///
+    /// The answer (`Attached`, `AttachRefused`) is addressed: to `ticket`
+    /// when the Attach carries one (every transport's does), so concurrent
+    /// attaches each take their own.
+    async fn attach(
+        &mut self,
+        client: ClientMeta,
+        mode: AttachMode,
+        owner: Option<super::types::OwnerBind>,
+        ticket: Option<super::types::AttachTicket>,
+    ) {
         // An owner claim whose connection already gave up: nobody to attach,
         // nothing binds, nothing held is released.
         if owner.as_ref().is_some_and(|b| self.drop_dead_claim(b)) {
             return;
         }
-        if let Err(e) = self.ensure_live().await {
-            self.emit(SessionEventWire::AttachRefused { message: e });
+        let live = self.ensure_live().await;
+        let cid = ClientId(self.next_client_id);
+        // Its waiter gave up (timed out behind the load above): attach
+        // nobody, or that client would stay attached with no one to detach
+        // it. Otherwise the ticket now names the client, for a waiter that
+        // never reads the answer. Nothing awaits between here and the answer.
+        let Some(to) = super::types::attach_audience(ticket.as_ref(), live.is_ok().then_some(cid)) else {
+            tracing::debug!(session = %self.id, "attach: the waiter is gone; not attaching");
+            // An owner that gave up is a dead claim, whether or not its
+            // connection has finished closing yet.
+            if let Some(bind) = &owner {
+                self.drop_claim(bind);
+            }
+            return;
+        };
+        if let Err(e) = live {
+            self.emit_to(to.unwrap_or(Audience::Host), SessionEventWire::AttachRefused { message: e });
+            if let Some(t) = &ticket {
+                t.sent();
+            }
             return;
         }
-        let cid = ClientId(self.next_client_id);
         self.next_client_id += 1;
         let kind = client.kind;
         self.cache_keepwarm_note_attach(kind, mode);
@@ -5098,10 +5127,13 @@ impl SessionActor {
         }
         self.publish_presence();
         let snapshot = self.snapshot_for(&snapshot_meta);
-        self.emit(SessionEventWire::Attached {
+        self.emit_to(to.unwrap_or(Audience::Client(cid)), SessionEventWire::Attached {
             client: cid,
             snapshot,
         });
+        if let Some(t) = &ticket {
+            t.sent();
+        }
         self.emit(SessionEventWire::ClientJoined { client: cid, kind, name, mode });
         if resumed && !self.event_queue.is_empty() {
             self.on_queue_wake().await;
@@ -5496,7 +5528,7 @@ impl SessionActor {
 
     /// B1: a client-stamped input command from anyone but the owner is
     /// `Refused` with no side effect; `from: None` (host) bypasses.
-    async fn handle(&mut self, addressed: Addressed) -> std::ops::ControlFlow<EndReason> {
+    async fn handle(&mut self, (addressed, ticket): ActorCommand) -> std::ops::ControlFlow<EndReason> {
         use std::ops::ControlFlow;
         let Addressed { from, cmd } = addressed;
         if let Some(c) = from {
@@ -5721,7 +5753,7 @@ impl SessionActor {
             SessionCommand::EngineCommand { id, name, arg } => {
                 self.engine_command(from, id, name, arg).await
             }
-            SessionCommand::Attach { client, mode, owner } => self.attach(client, mode, owner).await,
+            SessionCommand::Attach { client, mode, owner } => self.attach(client, mode, owner, ticket).await,
             SessionCommand::Detach { client } => {
                 // An owned session ends with its owner.
                 if let Some(reason) = self.detach_client(client) {

@@ -5,7 +5,7 @@
 //! ```
 //!
 //! Uses jemalloc as the global allocator (like the `synaps` binary) so
-//! `jemalloc_allocated_kb` is the live heap and `purge_arenas()` makes RssAnon
+//! `jemalloc_allocated_kb` is the live heap and `try_purge_arenas()` makes RssAnon
 //! honest. Measures the curated dump vs `load_defaults_newlines()` in the same
 //! process: load + first Rust highlight, more languages, then drop (= C2
 //! eviction) — what comes back is what eviction buys.
@@ -13,7 +13,7 @@
 
 use std::time::Instant;
 
-use agent_core::core::memstat::{purge_arenas, self_snapshot};
+use agent_core::core::memstat::{try_purge_arenas, self_snapshot};
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{Theme, ThemeSet};
 use syntect::parsing::SyntaxSet;
@@ -48,7 +48,7 @@ fn hl(ss: &SyntaxSet, theme: &Theme, token: &str, code: &str) -> usize {
 }
 
 fn snap() -> (u64, u64) {
-    purge_arenas();
+    try_purge_arenas().expect("jemalloc purge");
     let s = self_snapshot();
     (s.jemalloc_allocated_kb, s.rss_anon_kb)
 }

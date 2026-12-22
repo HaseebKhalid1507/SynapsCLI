@@ -163,8 +163,8 @@ pub(crate) fn open_expanded_provider(
         search: String::new(),
         load_state: ExpandedLoadState::Loading,
     });
-    if provider_key == "openai-codex" {
-        // Canonicalization resolves this to the twelve static OAuth entries
+    if provider_key == super::SOURCE_CONTROLLED_PROVIDER {
+        // Canonicalization resolves this to the eleven static OAuth entries
         // (and marks favorites) — same central invariant as live results.
         super::apply_model_list_result(state, &provider_key, Ok(Vec::new()));
         return InputOutcome::None;
@@ -307,20 +307,19 @@ mod tests {
                 assert_eq!(
                     ids,
                     vec![
+                        "openai-codex/gpt-6.3-astra",
                         "openai-codex/gpt-6.2-sol",
                         "openai-codex/gpt-6.2-astra",
                         "openai-codex/gpt-6.1-sol",
+                        "openai-codex/gpt-6.1-terra",
                         "openai-codex/gpt-6-astra",
+                        "openai-codex/gpt-6-sol",
                         "openai-codex/gpt-6-luna",
                         "openai-codex/gpt-5.6-sol",
                         "openai-codex/gpt-5.6-terra",
                         "openai-codex/gpt-5.6-luna",
-                        "openai-codex/gpt-5.5",
-                        "openai-codex/gpt-5.4",
-                        "openai-codex/gpt-5.4-mini",
-                        "openai-codex/gpt-5.3-codex-spark",
                     ],
-                    "expanded rows must be exactly the twelve static OAuth models, in order"
+                    "expanded rows must be exactly the eleven static OAuth models, in order"
                 );
             }
             other => panic!("expected static Ready rows without fetching, got {other:?}"),
@@ -349,11 +348,11 @@ mod tests {
     /// Anthropic credentials and failed everywhere else — on a clean CI runner
     /// the first row is `azure-openai`.
     ///
-    /// Load semantics stay out of scope here because they are provider-class
-    /// dependent (live-catalog providers go to `Loading`, static-OAuth ones to
-    /// a `Ready` row set without fetching). Those are covered exactly by
+    /// The outcome is provider-class dependent (a live-catalog provider asks
+    /// for a fetch, the source-controlled one opens from static rows), so it
+    /// follows the row too. The rows themselves are pinned by
     /// `expanding_anthropic_still_requests_live_catalog` and the static-OAuth
-    /// test above; this one pins the routing.
+    /// test above.
     #[test]
     fn ctrl_e_opens_expanded_provider_browser() {
         // Host state is read TWICE (the expectation below, then again inside
@@ -377,7 +376,16 @@ mod tests {
             KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL),
             "claude-opus-4-7",
         );
-        assert_eq!(outcome, InputOutcome::ExpandProvider(expected.clone()));
+        // A host whose first logged-in provider is the source-controlled one
+        // (`openai-codex`, no Anthropic login) opens it from its static rows:
+        // no `ExpandProvider`, so no catalog fetch. Asserting `ExpandProvider`
+        // for every row failed on exactly those hosts, every run.
+        let want = if expected == crate::tui::models::SOURCE_CONTROLLED_PROVIDER {
+            InputOutcome::None
+        } else {
+            InputOutcome::ExpandProvider(expected.clone())
+        };
+        assert_eq!(outcome, want);
         let expanded = state.expanded.expect("expanded state");
         assert_eq!(expanded.provider_key, expected);
         assert_eq!(expanded.search, "");

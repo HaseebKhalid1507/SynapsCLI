@@ -2299,7 +2299,7 @@ mod disclosure_tests {
         let no_key = "no credential is configured for its provider";
         let level = "its provider refuses the chat's reasoning level for it";
         let opus = "claude-opus-5-5";
-        let codex = "openai-codex/gpt-5.5";
+        let codex = "openai-codex/gpt-5.6-terra";
         let luna = "openai-codex/gpt-6-luna";
         let groq = "groq/llama-3.3-70b-versatile";
         let own = |m: &str| (m.to_string(), None);
@@ -2420,7 +2420,7 @@ mod disclosure_tests {
     async fn provider_small_compaction_asks_the_codex_chats_own_model_not_luna() {
         let _base = crate::test_env::BaseDirGuard::new();
         for (own, asked) in [
-            ("openai-codex/gpt-5.5", "openai-codex/gpt-5.5"),
+            ("openai-codex/gpt-5.6-terra", "openai-codex/gpt-5.6-terra"),
             ("openai-codex/gpt-6.1-sol", "openai-codex/gpt-6.1-sol"),
             ("claude-opus-5-5", "claude-haiku-5-5"),
         ] {

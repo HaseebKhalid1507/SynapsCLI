@@ -329,7 +329,7 @@ fn remove_favorite_compat(id: &str) {
 /// when the Models modal opens (logged-in OAuth discovery).
 ///
 /// `openai-codex` is intentionally absent: its picker rows are hardcoded to
-/// the twelve source-controlled OAuth slugs (`codex_static_catalog_models`)
+/// the eleven source-controlled OAuth slugs (`codex_static_catalog_models`)
 /// and must never be replaced by live `/models` results.
 pub(crate) fn auto_refresh_catalog_providers() -> &'static [&'static str] {
     &["anthropic"]
@@ -340,7 +340,7 @@ pub(crate) fn auto_refresh_catalog_providers() -> &'static [&'static str] {
 /// ANY /models surface (main sections, /settings picker, expanded browser).
 const SOURCE_CONTROLLED_PROVIDER: &str = "openai-codex";
 
-/// The twelve static OpenAI Codex OAuth models as expanded-browser entries,
+/// The eleven static OpenAI Codex OAuth models as expanded-browser entries,
 /// provider-qualified, in catalog order (`codex_static_catalog_models`).
 pub(crate) fn codex_static_expanded_entries() -> Vec<ExpandedModelEntry> {
     synaps_cli::runtime::openai::catalog::codex_static_catalog_models()
@@ -361,7 +361,7 @@ pub(crate) fn codex_static_expanded_entries() -> Vec<ExpandedModelEntry> {
 }
 
 /// Central invariant: canonicalize a model-list result before it reaches any
-/// state. For `openai-codex` the result is ALWAYS the twelve static OAuth
+/// state. For `openai-codex` the result is ALWAYS the eleven static OAuth
 /// entries — live rows, injected rows, and fetch errors alike are replaced.
 /// All other providers (Anthropic included) pass through unchanged.
 pub(crate) fn canonicalize_model_list_result(
@@ -417,7 +417,7 @@ pub(crate) fn catalog_override_rows(
     models: &[ExpandedModelEntry],
 ) -> ProviderCatalogOverride {
     if provider_key == SOURCE_CONTROLLED_PROVIDER {
-        // openai-codex sections/pickers are hardcoded to the twelve static
+        // openai-codex sections/pickers are hardcoded to the eleven static
         // OAuth slugs — override rows must never exist for it.
         return Vec::new();
     }
@@ -748,7 +748,7 @@ fn provider_model_selections(
 fn provider_model_tier(provider_key: &str, model_id: &str) -> &'static str {
     match (provider_key, model_id) {
         ("openai-codex", "gpt-6.2-sol" | "gpt-6.1-sol" | "gpt-5.6-sol") => "S+",
-        ("openai-codex", "gpt-5.6-terra" | "gpt-5.5") => "A",
+        ("openai-codex", "gpt-5.6-terra") => "A",
         ("openai-codex", "gpt-5.6-luna") => "B+",
         _ => "",
     }
@@ -1699,6 +1699,29 @@ mod tests {
         assert!(all_ids.contains(&"openrouter/google/gemma-3-27b-it"));
     }
 
+    /// The Anthropic seed rows (the Favorites view's static source) list
+    /// Opus 5.6 and Sonnet 5.6, and adding them re-tiers no existing row.
+    #[test]
+    fn anthropic_static_models_list_claude_5_6_without_retiering() {
+        let provider = dev_model_providers()
+            .into_iter()
+            .find(|provider| provider.key == "anthropic")
+            .expect("Anthropic provider");
+        let seeds = provider_static_model_seeds(&provider);
+        let tier = |id: &str| {
+            seeds
+                .iter()
+                .find(|(model_id, _, _)| model_id == id)
+                .map(|(_, _, tier)| tier.as_str())
+        };
+        assert_eq!(tier("claude-sonnet-5-5"), Some("S+"));
+        assert_eq!(tier("claude-fable-5-2"), Some("S"));
+        assert_eq!(tier("claude-fable-5-1"), Some("S"));
+        assert_eq!(tier("claude-opus-5-6"), Some("A"));
+        assert_eq!(tier("claude-sonnet-5-6"), Some("A"));
+        assert_eq!(tier("claude-opus-5-5"), Some("A"));
+    }
+
     #[test]
     fn openai_codex_static_models_have_exact_tier_labels() {
         let provider = dev_model_providers()
@@ -1716,7 +1739,6 @@ mod tests {
         assert_eq!(tier("gpt-5.6-sol"), Some("S+"));
         assert_eq!(tier("gpt-5.6-terra"), Some("A"));
         assert_eq!(tier("gpt-5.6-luna"), Some("B+"));
-        assert_eq!(tier("gpt-5.5"), Some("A"));
     }
 
     #[test]
@@ -1744,7 +1766,6 @@ mod tests {
         assert_eq!(tier("gpt-5.6-sol"), Some("S+"));
         assert_eq!(tier("gpt-5.6-terra"), Some("A"));
         assert_eq!(tier("gpt-5.6-luna"), Some("B+"));
-        assert_eq!(tier("gpt-5.5"), Some("A"));
     }
 
     #[test]
@@ -1949,18 +1970,17 @@ mod tests {
         assert_eq!(
             codex_ids,
             vec![
+                "openai-codex/gpt-6.3-astra",
                 "openai-codex/gpt-6.2-sol",
                 "openai-codex/gpt-6.2-astra",
                 "openai-codex/gpt-6.1-sol",
+                "openai-codex/gpt-6.1-terra",
                 "openai-codex/gpt-6-astra",
+                "openai-codex/gpt-6-sol",
                 "openai-codex/gpt-6-luna",
                 "openai-codex/gpt-5.6-sol",
                 "openai-codex/gpt-5.6-terra",
                 "openai-codex/gpt-5.6-luna",
-                "openai-codex/gpt-5.5",
-                "openai-codex/gpt-5.4",
-                "openai-codex/gpt-5.4-mini",
-                "openai-codex/gpt-5.3-codex-spark",
             ]
         );
         assert!(!codex_ids.contains(&"openai-codex/o3"));
@@ -2005,7 +2025,10 @@ mod tests {
             .iter()
             .find(|s| s.provider_key == "openai-codex")
             .expect("codex section");
-        assert!(codex.entries.iter().any(|e| e.id == "openai-codex/gpt-5.5"));
+        assert!(codex
+            .entries
+            .iter()
+            .any(|e| e.id == "openai-codex/gpt-6.3-astra"));
     }
 
     #[test]
@@ -2103,7 +2126,7 @@ mod tests {
         );
     }
 
-    /// (c) The openai-codex picker rows are exactly the twelve source-controlled
+    /// (c) The openai-codex picker rows are exactly the eleven source-controlled
     /// OAuth slugs, in catalog order — regardless of any injected override.
     #[test]
     fn openai_codex_picker_rows_are_exactly_the_eleven_static_oauth_slugs() {
@@ -2121,37 +2144,35 @@ mod tests {
         assert_eq!(
             ids,
             vec![
+                "gpt-6.3-astra",
                 "gpt-6.2-sol",
                 "gpt-6.2-astra",
                 "gpt-6.1-sol",
+                "gpt-6.1-terra",
                 "gpt-6-astra",
+                "gpt-6-sol",
                 "gpt-6-luna",
                 "gpt-5.6-sol",
                 "gpt-5.6-terra",
                 "gpt-5.6-luna",
-                "gpt-5.5",
-                "gpt-5.4",
-                "gpt-5.4-mini",
-                "gpt-5.3-codex-spark",
             ],
-            "openai-codex picker rows must be exactly the twelve hardcoded OAuth slugs, in order"
+            "openai-codex picker rows must be exactly the eleven hardcoded OAuth slugs, in order"
         );
     }
 
     fn codex_static_qualified_ids() -> Vec<&'static str> {
         vec![
+            "openai-codex/gpt-6.3-astra",
             "openai-codex/gpt-6.2-sol",
             "openai-codex/gpt-6.2-astra",
             "openai-codex/gpt-6.1-sol",
+            "openai-codex/gpt-6.1-terra",
             "openai-codex/gpt-6-astra",
+            "openai-codex/gpt-6-sol",
             "openai-codex/gpt-6-luna",
             "openai-codex/gpt-5.6-sol",
             "openai-codex/gpt-5.6-terra",
             "openai-codex/gpt-5.6-luna",
-            "openai-codex/gpt-5.5",
-            "openai-codex/gpt-5.4",
-            "openai-codex/gpt-5.4-mini",
-            "openai-codex/gpt-5.3-codex-spark",
         ]
     }
 
@@ -2175,7 +2196,7 @@ mod tests {
 
     /// (d) Central invariant: a live/injected openai-codex list result must
     /// not affect main-section overrides NOR the expanded 'e' browser rows.
-    /// Expanded OpenAI rows are exactly the twelve static OAuth models, in
+    /// Expanded OpenAI rows are exactly the eleven static OAuth models, in
     /// catalog order — dynamic IDs never appear anywhere in /models.
     #[test]
     fn injected_openai_codex_result_cannot_affect_overrides_or_expanded_rows() {
@@ -2207,7 +2228,7 @@ mod tests {
                 assert_eq!(
                     ids,
                     codex_static_qualified_ids(),
-                    "expanded OpenAI Codex rows must be exactly the twelve static OAuth slugs"
+                    "expanded OpenAI Codex rows must be exactly the eleven static OAuth slugs"
                 );
             }
             other => panic!("expected static Ready rows, got {other:?}"),
@@ -2215,7 +2236,7 @@ mod tests {
     }
 
     /// (e) A failed live fetch for openai-codex also resolves to the static
-    /// twelve — the expanded browser is source-controlled, never an error/
+    /// eleven — the expanded browser is source-controlled, never an error/
     /// loading surface for this provider.
     #[test]
     fn openai_codex_expanded_error_result_falls_back_to_static_rows() {

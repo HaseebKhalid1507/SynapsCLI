@@ -764,6 +764,36 @@ mod anthropic_reasoning_body_tests {
         }
     }
 
+    /// Opus 5.6 and Sonnet 5.6 return 400 on `thinking: {type: "disabled"}`
+    /// and on a `budget_tokens` shape. They get the adaptive shape with the
+    /// named effort, and Off omits `thinking` (which the API accepts).
+    #[test]
+    fn claude_5_6_bodies_use_adaptive_thinking_and_named_effort() {
+        for model in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+            for (level, effort) in [
+                (ReasoningLevel::Low, "low"),
+                (ReasoningLevel::Medium, "medium"),
+                (ReasoningLevel::High, "high"),
+                (ReasoningLevel::XHigh, "xhigh"),
+            ] {
+                let v = body_json(model, 4096, level);
+                assert_eq!(
+                    v["thinking"],
+                    json!({"type": "adaptive", "display": "summarized"}),
+                    "{model} {level}"
+                );
+                assert_eq!(v["output_config"], json!({"effort": effort}), "{model}");
+            }
+            let off = body_json(model, 4096, ReasoningLevel::Off);
+            assert!(off.get("thinking").is_none(), "{model}");
+            assert!(off.get("output_config").is_none(), "{model}");
+            let text =
+                serde_json::to_string(&body_json(model, 4096, ReasoningLevel::High)).unwrap();
+            assert!(!text.contains("budget_tokens"), "{model}");
+            assert!(!text.contains("\"disabled\""), "{model}");
+        }
+    }
+
     /// Max/Ultra must be rejected upstream by mutation validation; reaching
     /// the Anthropic RequestBody with one is a logic error — surfaced loudly
     /// in debug builds (release keeps the safe legacy-budget fallback).

@@ -60,10 +60,9 @@ Opt-in. `live` / `on` / `true` / `1` / `yes` attaches OpenAI's hosted
   client attaching on a later turn does not.
 - **Which requests.** Foreground turns. Subagent workers also need
   `SYNAPS_CODEX_WEB_SEARCH_WORKERS=1`; internal turns never get it.
-- **Which models.** Every Codex model except `gpt-5.3-codex-spark`
-  (text-only; the built-in table excludes it). Synaps sends full Responses
-  requests, so upstream's `use_responses_lite` (a request-format switch in
-  codex-rs) and `supports_search_tool` (tool_search) are not consulted. If
+- **Which models.** Every Codex model Synaps offers. Synaps sends full
+  Responses requests, so upstream's `use_responses_lite` (a request-format
+  switch in codex-rs) and `supports_search_tool` (tool_search) are not consulted. If
   the backend answers a request carrying the hosted tool with a 400 that
   points at it (`param: tools`, `tools[<web_search index>]…` (web_search is
   always the last tool), or a tool-rejection code), Synaps resends that

@@ -358,6 +358,16 @@ impl SessionActor {
     /// commands.rs:123-158: tools-backed (non-interactive) plugin command on
     /// THE runtime's tool set. Reply `{kind:"plugin_output", status, stdout,
     /// stderr}` or `{kind:"error", text}`.
+    ///
+    /// An interactive (extension-backed) command comes from a socket client,
+    /// which has no extension host of its own (the in-process TUI runs it on
+    /// its manager). It runs on this host's extension, as in the in-process
+    /// dispatch: a plugin with `session.drive` arms the driver
+    /// ([`Self::driver_start`], whose refusals are notices) and the reply is
+    /// `{kind:"interactive_output", events:[], driver:true}`; any other runs
+    /// `command.invoke` and replies with what [`interactive_command_reply`]
+    /// collected. Daemon feature
+    /// [`interactive_plugin_commands`](super::wire::FEATURE_INTERACTIVE_PLUGIN_COMMANDS).
     pub(crate) async fn plugin_command(
         &mut self,
         from: Option<ClientId>,
@@ -366,43 +376,71 @@ impl SessionActor {
         name: String,
         arg: String,
     ) {
-        let value = match Self::find_plugin_command(&plugin, &name) {
+        let value = match find_plugin_command(self.host.command_registry(), &plugin, &name) {
             None => serde_json::json!({
                 "kind": "error",
                 "text": format!("unknown plugin command /{plugin}:{name}"),
             }),
-            Some(cmd) => match crate::skills::commands::execute_plugin_command_with_tools(
-                &cmd,
-                &arg,
-                self.runtime.tools_shared(),
-                // The command is this chat's: an extension tool it runs is
-                // told the chat and its folder and given its memory
-                // binding, as in a turn; a shell command gets the
-                // session's environment.
-                self.runtime.command_chat(),
-            )
-            .await
-            {
-                Ok(output) => serde_json::json!({
-                    "kind": "plugin_output",
-                    "status": output.status,
-                    "stdout": output.stdout,
-                    "stderr": output.stderr,
-                }),
-                Err(e) => serde_json::json!({ "kind": "error", "text": e.to_string() }),
+            Some(cmd) => match &cmd.backend {
+                crate::skills::registry::RegisteredPluginCommandBackend::Interactive {
+                    plugin_extension_id,
+                } => {
+                    self.interactive_plugin_command(plugin_extension_id, &cmd.name, arg)
+                        .await
+                }
+                _ => match crate::skills::commands::execute_plugin_command_with_tools(
+                    &cmd,
+                    &arg,
+                    self.runtime.tools_shared(),
+                    // The command is this chat's: an extension tool it runs is
+                    // told the chat and its folder and given its memory
+                    // binding, as in a turn; a shell command gets the
+                    // session's environment.
+                    self.runtime.command_chat(),
+                )
+                .await
+                {
+                    Ok(output) => serde_json::json!({
+                        "kind": "plugin_output",
+                        "status": output.status,
+                        "stdout": output.stdout,
+                        "stderr": output.stderr,
+                    }),
+                    Err(e) => serde_json::json!({ "kind": "error", "text": e.to_string() }),
+                },
             },
         };
         self.reply(from, SessionEventWire::QueryResult { id, value });
     }
 
-    fn find_plugin_command(
-        plugin: &str,
+    /// The interactive half of [`Self::plugin_command`]: extension `ext`'s
+    /// command `name`.
+    async fn interactive_plugin_command(
+        &mut self,
+        ext: &str,
         name: &str,
-    ) -> Option<Arc<crate::skills::registry::RegisteredPluginCommand>> {
-        let host = crate::host::EngineHost::current()?;
-        match host.command_registry().resolve(&format!("{plugin}:{name}")) {
-            crate::skills::registry::Resolution::PluginCommand(c) => Some(c),
-            _ => None,
+        arg: String,
+    ) -> serde_json::Value {
+        // Not `read().await`: a reload holding the manager would stall this
+        // actor (`driver_start` answers the same way).
+        let looked_up = self.host.ext_manager().try_read().ok().map(|manager| {
+            (
+                manager.has_session_drive(ext),
+                manager.user_action_handler(ext),
+            )
+        });
+        match looked_up {
+            None => serde_json::json!({
+                "kind": "error",
+                "text": "extensions are loading or busy — try again shortly",
+            }),
+            Some((true, _)) => {
+                self.driver_start(ext.to_string(), name.to_string(), arg);
+                serde_json::json!({ "kind": "interactive_output", "events": [], "driver": true })
+            }
+            Some((false, handler)) => {
+                interactive_command_reply(handler, name, &arg, INTERACTIVE_COMMAND_TIMEOUT).await
+            }
         }
     }
 
@@ -521,6 +559,88 @@ impl SessionActor {
     }
 }
 
+/// `/plugin:name` in this host's command registry, if it is a plugin command.
+fn find_plugin_command(
+    registry: &crate::skills::registry::CommandRegistry,
+    plugin: &str,
+    name: &str,
+) -> Option<Arc<crate::skills::registry::RegisteredPluginCommand>> {
+    match registry.resolve(&format!("{plugin}:{name}")) {
+        crate::skills::registry::Resolution::PluginCommand(c) => Some(c),
+        _ => None,
+    }
+}
+
+/// Longest the actor waits for an interactive plugin command
+/// ([`interactive_command_reply`]). A process extension times
+/// `command.invoke` out after 30 s itself; this bounds any other handler,
+/// since the actor serves nothing else meanwhile.
+pub(crate) const INTERACTIVE_COMMAND_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(60);
+
+/// Run interactive plugin command `name` on `handler` (`command.invoke`,
+/// arguments split on whitespace as the TUI does) and build the reply for
+/// a client with no extension host:
+/// `{kind:"interactive_output", events, notice?, error?}`. `events` are
+/// the retained `command.output` events ([`CommandOutputEvent`] JSON, in
+/// order), `notice` is the output budget's limit notice as `{message,
+/// error}`, and `error` the invoke's own error. The client renders them
+/// as the in-process TUI renders the same command's output. `task.*`
+/// progress stays here: a task that outlives the command would get no
+/// further updates over the socket. A handler that cannot be had, or a
+/// command still running after `timeout`, is `{kind:"error", text}`.
+///
+/// [`CommandOutputEvent`]: crate::extensions::commands::CommandOutputEvent
+pub(crate) async fn interactive_command_reply(
+    handler: Result<Arc<dyn crate::extensions::runtime::ExtensionHandler>, String>,
+    name: &str,
+    arg: &str,
+    timeout: std::time::Duration,
+) -> serde_json::Value {
+    use crate::extensions::invoke_output::{invoke_event_channel, InvokeOutputBudget};
+    use crate::extensions::runtime::InvokeCommandEvent;
+    let handler = match handler {
+        Ok(handler) => handler,
+        Err(text) => return serde_json::json!({ "kind": "error", "text": text }),
+    };
+    let args: Vec<String> = arg.split_whitespace().map(str::to_owned).collect();
+    let request_id = uuid::Uuid::new_v4().to_string();
+    // As `ExtensionManager::invoke_command_collected`, but on a handler
+    // taken out of the manager: the manager's lock is not held meanwhile.
+    let (sink, collector) = invoke_event_channel(InvokeOutputBudget::default());
+    let invoke = async {
+        tokio::join!(
+            handler.invoke_command(name, args, &request_id, sink),
+            collector.collect()
+        )
+    };
+    let Ok((result, report)) = tokio::time::timeout(timeout, invoke).await else {
+        return serde_json::json!({
+            "kind": "error",
+            "text": format!("no reply in {timeout:?}"),
+        });
+    };
+    let notice = report
+        .limit_notice()
+        .map(|n| serde_json::json!({ "message": n.message, "error": n.severity_error }));
+    let events: Vec<serde_json::Value> = report
+        .events
+        .into_iter()
+        .filter_map(|event| match event {
+            InvokeCommandEvent::Output(output) => serde_json::to_value(output).ok(),
+            InvokeCommandEvent::Task(_) => None,
+        })
+        .collect();
+    let mut value = serde_json::json!({ "kind": "interactive_output", "events": events });
+    if let Some(notice) = notice {
+        value["notice"] = notice;
+    }
+    if let Err(error) = result {
+        value["error"] = error.into();
+    }
+    value
+}
+
 /// Of the workers that had no cancel requested before a `/workers cancel`,
 /// those that have one now. A worker that left the registry meanwhile
 /// (reaped at a turn end that raced the command) was not cancelled by it.
@@ -594,6 +714,258 @@ mod tests {
             agent_core::reasoning::ReasoningLevel::High
         );
         assert!(runtime.is_reasoning_explicit());
+    }
+}
+
+#[cfg(test)]
+mod plugin_command_tests {
+    //! A socket client's interactive plugin command: what the actor finds
+    //! and what it replies ([`super::interactive_command_reply`]).
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use crate::extensions::commands::CommandOutputEvent;
+    use crate::extensions::invoke_output::InvokeEventSink;
+    use crate::extensions::runtime::{ExtensionHandler, InvokeCommandEvent};
+    use crate::extensions::tasks::{TaskEvent, TaskKind};
+    use serde_json::json;
+
+    /// Sends `events`, then answers `result`; `hang` never answers.
+    struct Scripted {
+        events: Vec<InvokeCommandEvent>,
+        result: Result<serde_json::Value, String>,
+        hang: bool,
+        /// `(command, args)` of the last invoke.
+        seen: std::sync::Mutex<Option<(String, Vec<String>)>>,
+    }
+
+    impl Scripted {
+        fn new(
+            events: Vec<InvokeCommandEvent>,
+            result: Result<serde_json::Value, String>,
+        ) -> Arc<Self> {
+            Arc::new(Scripted {
+                events,
+                result,
+                hang: false,
+                seen: Default::default(),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ExtensionHandler for Scripted {
+        fn id(&self) -> &str {
+            "scripted"
+        }
+        async fn handle(
+            &self,
+            _event: &crate::extensions::hooks::events::HookEvent,
+        ) -> crate::extensions::hooks::events::HookResult {
+            Default::default()
+        }
+        async fn shutdown(&self) {}
+        async fn invoke_command(
+            &self,
+            command: &str,
+            args: Vec<String>,
+            _request_id: &str,
+            sink: InvokeEventSink,
+        ) -> Result<serde_json::Value, String> {
+            *self.seen.lock().unwrap() = Some((command.to_string(), args));
+            for event in self.events.clone() {
+                let _ = sink.send(event).await;
+            }
+            if self.hang {
+                std::future::pending::<()>().await;
+            }
+            self.result.clone()
+        }
+    }
+
+    fn handler(h: &Arc<Scripted>) -> Result<Arc<dyn ExtensionHandler>, String> {
+        Ok(Arc::clone(h) as Arc<dyn ExtensionHandler>)
+    }
+
+    fn out(event: CommandOutputEvent) -> InvokeCommandEvent {
+        InvokeCommandEvent::Output(event)
+    }
+
+    async fn reply(h: &Arc<Scripted>, arg: &str) -> serde_json::Value {
+        super::interactive_command_reply(handler(h), "demo", arg, Duration::from_secs(10)).await
+    }
+
+    /// The output events, in order and as the wire spells them; task
+    /// progress is left out; no notice or error when there is none.
+    #[tokio::test]
+    async fn the_reply_carries_the_output_events_in_order() {
+        let h = Scripted::new(
+            vec![
+                out(CommandOutputEvent::Text {
+                    content: "hello".into(),
+                }),
+                InvokeCommandEvent::Task(TaskEvent::Start {
+                    id: "t".into(),
+                    label: "Task".into(),
+                    kind: TaskKind::Generic,
+                }),
+                out(CommandOutputEvent::System {
+                    content: "note".into(),
+                }),
+                out(CommandOutputEvent::Error {
+                    content: "bad".into(),
+                }),
+                out(CommandOutputEvent::Table {
+                    headers: vec!["a".into()],
+                    rows: vec![vec!["1".into()]],
+                }),
+                out(CommandOutputEvent::Done),
+                InvokeCommandEvent::Task(TaskEvent::Done {
+                    id: "t".into(),
+                    error: None,
+                }),
+            ],
+            Ok(json!({"ok": true})),
+        );
+        let v = reply(&h, "  one   two ").await;
+        assert_eq!(
+            v,
+            json!({
+                "kind": "interactive_output",
+                "events": [
+                    {"kind": "text", "content": "hello"},
+                    {"kind": "system", "content": "note"},
+                    {"kind": "error", "content": "bad"},
+                    {"kind": "table", "headers": ["a"], "rows": [["1"]]},
+                    {"kind": "done"},
+                ],
+            })
+        );
+        let seen = h.seen.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            Some((
+                "demo".to_string(),
+                vec!["one".to_string(), "two".to_string()]
+            ))
+        );
+    }
+
+    /// The invoke's own error comes with whatever output it sent first.
+    #[tokio::test]
+    async fn an_invoke_error_keeps_the_output_before_it() {
+        let h = Scripted::new(
+            vec![out(CommandOutputEvent::Text {
+                content: "partial".into(),
+            })],
+            Err("extension crashed".into()),
+        );
+        let v = reply(&h, "").await;
+        assert_eq!(v["kind"], "interactive_output");
+        assert_eq!(v["events"], json!([{"kind": "text", "content": "partial"}]));
+        assert_eq!(v["error"], "extension crashed");
+        assert!(v.get("notice").is_none(), "{v}");
+    }
+
+    /// No handler (the extension is not loaded): an error reply, no invoke.
+    #[tokio::test]
+    async fn an_unknown_extension_is_an_error() {
+        let v = super::interactive_command_reply(
+            Err("unknown extension 'gone'".into()),
+            "demo",
+            "",
+            Duration::from_secs(10),
+        )
+        .await;
+        assert_eq!(
+            v,
+            json!({"kind": "error", "text": "unknown extension 'gone'"})
+        );
+    }
+
+    /// A handler that never answers cannot hold the actor past the timeout.
+    #[tokio::test]
+    async fn a_command_that_never_answers_times_out() {
+        let h = Arc::new(Scripted {
+            events: vec![out(CommandOutputEvent::Text {
+                content: "started".into(),
+            })],
+            result: Ok(json!({})),
+            hang: true,
+            seen: Default::default(),
+        });
+        let v = tokio::time::timeout(
+            Duration::from_secs(10),
+            super::interactive_command_reply(handler(&h), "demo", "", Duration::from_millis(50)),
+        )
+        .await
+        .expect("bounded by its own timeout");
+        assert_eq!(v, json!({"kind": "error", "text": "no reply in 50ms"}));
+    }
+
+    /// Output past the retained budget is cut, and the reply says so.
+    #[tokio::test]
+    async fn output_over_the_budget_comes_with_a_notice() {
+        let chunk = "x".repeat(4096);
+        let events = (0..100)
+            .map(|_| {
+                out(CommandOutputEvent::Text {
+                    content: chunk.clone(),
+                })
+            })
+            .chain([out(CommandOutputEvent::Done)])
+            .collect();
+        let h = Scripted::new(events, Ok(json!({})));
+        let v = reply(&h, "").await;
+        assert_eq!(v["kind"], "interactive_output");
+        let kept = v["events"].as_array().unwrap().len();
+        assert!(kept < 101, "kept {kept}");
+        assert!(
+            v["notice"]["message"]
+                .as_str()
+                .is_some_and(|m| !m.is_empty()),
+            "{v}"
+        );
+        assert_eq!(v["notice"]["error"], false);
+        assert!(v.get("error").is_none(), "{v}");
+    }
+
+    /// Only a plugin command is found: an unknown name, an unknown plugin
+    /// and a builtin are not.
+    #[test]
+    fn only_a_plugin_command_is_found() {
+        let manifest: crate::skills::manifest::PluginManifest = serde_json::from_value(json!({
+            "name": "alpha",
+            "commands": [
+                {"name": "talk", "interactive": true},
+                {"name": "run", "command": "echo"}
+            ]
+        }))
+        .unwrap();
+        let plugin = crate::skills::Plugin {
+            name: "alpha".into(),
+            root: std::env::temp_dir(),
+            marketplace: None,
+            version: None,
+            description: None,
+            extension: None,
+            manifest: Some(manifest),
+        };
+        let registry = crate::skills::registry::CommandRegistry::new_with_plugins(
+            crate::skills::BUILTIN_COMMANDS,
+            Vec::new(),
+            vec![plugin],
+        );
+        let found = super::find_plugin_command(&registry, "alpha", "talk").expect("talk");
+        assert!(matches!(
+            &found.backend,
+            crate::skills::registry::RegisteredPluginCommandBackend::Interactive { plugin_extension_id }
+                if plugin_extension_id == "alpha"
+        ));
+        assert!(super::find_plugin_command(&registry, "alpha", "run").is_some());
+        assert!(super::find_plugin_command(&registry, "alpha", "nope").is_none());
+        assert!(super::find_plugin_command(&registry, "beta", "talk").is_none());
+        assert!(super::find_plugin_command(&registry, "alpha", "help").is_none());
     }
 }
 
