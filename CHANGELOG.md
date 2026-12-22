@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- **Config writes keep lines added by other programs.** A line another
+  program added to `config` while Synaps was writing it could be lost. The
+  write now starts over when the file changed, and stops with an error, the
+  file left as it is, if it keeps changing or can't be read.
+
 ## [0.13.1] — 2026-12-21
 
 Several clients can now reconnect to the same session at once without
