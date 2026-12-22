@@ -79,6 +79,10 @@ and the model picker adds Claude Opus and Sonnet 5.6 and GPT-6.3 Astra.
 
 ### Fixed
 
+- **TLS security:** Synaps now requires `rustls` 0.23.47 or later in the
+  0.23 series for provider HTTPS requests and the auth broker's TLS listener.
+  This includes the [four security fixes in 0.23.46](https://github.com/rustls/rustls/releases/tag/v/0.23.46)
+  and an additional [TLS 1.3 fix in 0.23.47](https://github.com/rustls/rustls/releases/tag/v/0.23.47).
 - **Worker timeouts** (#472). An explicit `timeout` on a worker call,
   including `0`, takes precedence over `turn_budget.worker.max_elapsed_secs`.
   Hitting the wall-clock budget reports a timeout rather than a provider
