@@ -2683,22 +2683,55 @@ pub fn write_config_value(key: &str, value: &str) -> std::io::Result<()> {
     write_config_value_locked(key, value)
 }
 
+/// How often a write starts over because another program changed the file.
+const CONFIG_WRITE_ATTEMPTS: usize = 5;
+
 /// The RMW body; caller holds [`ConfigLock`].
 fn write_config_value_locked(key: &str, value: &str) -> std::io::Result<()> {
     let path = resolve_write_path("config");
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
-    let out = replace_config_line(&existing, key, value);
+    update_config_file(&path, |existing| replace_config_line(existing, key, value))
+}
 
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, out)?;
-    // Config may contain API keys — restrict to owner-only
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+/// The config text, empty when there is no file. Any other failure is an
+/// error: writing over a file that can't be read would drop its lines.
+fn read_config_text(path: &std::path::Path) -> std::io::Result<String> {
+    match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        read => read,
     }
-    std::fs::rename(&tmp, &path)?;
-    Ok(())
+}
+
+/// Replace the file at `path` with `change` of its text.
+///
+/// [`ConfigLock`] only stops other Synaps writers. Any other program may add
+/// a line at any time, so the file is read again just before the rename; if
+/// it changed, the write starts over from the new text, and after
+/// [`CONFIG_WRITE_ATTEMPTS`] it is refused with nothing written. A change in
+/// the instant between that read and the rename can still be lost.
+fn update_config_file(
+    path: &std::path::Path,
+    mut change: impl FnMut(&str) -> String,
+) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    let mut existing = read_config_text(path)?;
+    for _ in 0..CONFIG_WRITE_ATTEMPTS {
+        std::fs::write(&tmp, change(&existing))?;
+        // Config may contain API keys — restrict to owner-only
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        }
+        let current = read_config_text(path)?;
+        if current == existing {
+            return std::fs::rename(&tmp, path);
+        }
+        existing = current;
+    }
+    let _ = std::fs::remove_file(&tmp);
+    Err(std::io::Error::other(
+        "config not written: another program keeps changing the file; try again",
+    ))
 }
 
 /// `existing` with the first `key = …` line replaced by `key = value` (or
@@ -4914,6 +4947,62 @@ context_window = 200k\n\
             let mode = std::fs::metadata(&lock).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn config_update_keeps_a_line_added_while_it_writes() {
+        let home = make_test_home("external-line");
+        let cfg = home.join(".synaps-cli/config");
+        std::fs::write(&cfg, "model = a\n").unwrap();
+        let mut calls = 0;
+        update_config_file(&cfg, |existing| {
+            calls += 1;
+            if calls == 1 {
+                std::fs::write(&cfg, "model = a\nother.key = 1\n").unwrap();
+            }
+            replace_config_line(existing, "theme", "dracula")
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(
+            std::fs::read_to_string(&cfg).unwrap(),
+            "model = a\nother.key = 1\ntheme = dracula\n"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn config_update_is_refused_while_the_file_keeps_changing() {
+        let home = make_test_home("external-busy");
+        let cfg = home.join(".synaps-cli/config");
+        let mut calls = 0;
+        let err = update_config_file(&cfg, |existing| {
+            calls += 1;
+            std::fs::write(&cfg, format!("n = {calls}\n")).unwrap();
+            replace_config_line(existing, "theme", "dracula")
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("keeps changing"), "{err}");
+        assert_eq!(calls, CONFIG_WRITE_ATTEMPTS);
+        assert_eq!(
+            std::fs::read_to_string(&cfg).unwrap(),
+            format!("n = {calls}\n")
+        );
+        assert!(!cfg.with_extension("tmp").exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn config_update_leaves_an_unreadable_file_alone() {
+        let home = make_test_home("not-text");
+        let cfg = home.join(".synaps-cli/config");
+        std::fs::write(&cfg, b"model = \xff\n").unwrap();
+        update_config_file(&cfg, |existing| {
+            replace_config_line(existing, "theme", "x")
+        })
+        .unwrap_err();
+        assert_eq!(std::fs::read(&cfg).unwrap(), b"model = \xff\n");
         let _ = std::fs::remove_dir_all(&home);
     }
 
