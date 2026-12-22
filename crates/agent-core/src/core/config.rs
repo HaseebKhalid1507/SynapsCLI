@@ -4998,10 +4998,8 @@ context_window = 200k\n\
         let home = make_test_home("not-text");
         let cfg = home.join(".synaps-cli/config");
         std::fs::write(&cfg, b"model = \xff\n").unwrap();
-        update_config_file(&cfg, |existing| {
-            replace_config_line(existing, "theme", "x")
-        })
-        .unwrap_err();
+        update_config_file(&cfg, |existing| replace_config_line(existing, "theme", "x"))
+            .unwrap_err();
         assert_eq!(std::fs::read(&cfg).unwrap(), b"model = \xff\n");
         let _ = std::fs::remove_dir_all(&home);
     }
