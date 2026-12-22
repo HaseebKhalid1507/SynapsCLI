@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Claude Opus 5.6 and Claude Sonnet 5.6.** `anthropic/claude-opus-5-6`
+  and `anthropic/claude-sonnet-5-6` are in the known-model list, so the
+  model picker and the favorites list show them, `subagent_model_authorize`
+  can grant them, and image/PDF attachments and effort settings work on
+  them. Both use adaptive thinking (low to xhigh effort) and the 1M context
+  window. Costs are shown at the documented $4 / $20 (Opus 5.6) and $2 / $10
+  (Sonnet 5.6) per million tokens, with cache reads at 0.05×. The default
+  model is unchanged.
+
 ### Fixed
 
 - **Codex retries an overloaded server before output starts.** If an accepted

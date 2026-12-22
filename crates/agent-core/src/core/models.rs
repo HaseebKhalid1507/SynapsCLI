@@ -6,7 +6,9 @@ pub const KNOWN_MODELS: &[(&str, &str)] = &[
     ("claude-fable-5-2", "Fable 5.2 — most capable"),
     ("claude-fable-5-1", "Fable 5.1"),
     ("claude-fable-5", "Fable 5"),
-    ("claude-opus-5-5", "Opus 5.5 — most capable Opus"),
+    ("claude-opus-5-6", "Opus 5.6 — most capable Opus"),
+    ("claude-sonnet-5-6", "Sonnet 5.6"),
+    ("claude-opus-5-5", "Opus 5.5"),
     ("claude-opus-4-7", "Opus 4.7"),
     ("claude-opus-4-6", "Opus 4.6 — previous flagship"),
     ("claude-sonnet-4-6", "Sonnet 4.6"),
@@ -335,12 +337,36 @@ mod tests {
         assert_eq!(default_model(), KNOWN_MODELS[0].0);
     }
 
+    /// Opus 5.6 and Sonnet 5.6: exact dash ids, adaptive thinking, 1M
+    /// window and tool search, as their model overviews list. Adding them
+    /// must not change the default or the rows the picker tiers by index.
+    #[test]
+    fn claude_5_6_models_are_known_and_leave_the_default_alone() {
+        for id in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+            assert!(KNOWN_MODELS.iter().any(|(k, _)| *k == id), "{id}");
+            assert!(model_supports_adaptive_thinking(id), "{id}");
+            assert!(model_supports_1m(id), "{id}");
+            assert!(model_supports_tool_search(id), "{id}");
+        }
+        for id in ["claude-opus-5.6", "claude-sonnet-5.6"] {
+            assert!(!KNOWN_MODELS.iter().any(|(k, _)| *k == id), "{id}");
+        }
+        assert_eq!(default_model(), "claude-sonnet-5-5");
+        let first: Vec<&str> = KNOWN_MODELS[..3].iter().map(|(id, _)| *id).collect();
+        assert_eq!(
+            first,
+            ["claude-sonnet-5-5", "claude-fable-5-2", "claude-fable-5-1"]
+        );
+    }
+
     #[test]
     fn known_models_has_expected_ids() {
         let ids: Vec<&str> = KNOWN_MODELS.iter().map(|(id, _)| *id).collect();
         assert!(ids.contains(&"claude-fable-5-2"));
         assert!(ids.contains(&"claude-fable-5-1"));
         assert!(ids.contains(&"claude-fable-5"));
+        assert!(ids.contains(&"claude-opus-5-6"));
+        assert!(ids.contains(&"claude-sonnet-5-6"));
         assert!(ids.contains(&"claude-opus-5-5"));
         assert!(ids.contains(&"claude-opus-4-7"));
         assert!(ids.contains(&"claude-sonnet-5-5"));
