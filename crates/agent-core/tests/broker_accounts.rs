@@ -732,7 +732,6 @@ async fn runtime_broker_cache_retains_limits_but_separates_profiles_and_principa
         &cache.clone(),
         reqwest::Client::new(),
     );
-    assert!(Arc::ptr_eq(&a, &b));
     a.report_cooldown(&named(OAuthProviderId::Anthropic, "a"), None, "limit")
         .await
         .unwrap();
@@ -747,7 +746,6 @@ async fn runtime_broker_cache_retains_limits_but_separates_profiles_and_principa
         .is_some());
     let _other_home = install_store();
     let c = broker_from_source(&CredentialSource::Local, &cache, reqwest::Client::new());
-    assert!(!Arc::ptr_eq(&b, &c));
     assert!(c
         .accounts(OAuthProviderId::Anthropic)
         .await
@@ -763,6 +761,76 @@ async fn runtime_broker_cache_retains_limits_but_separates_profiles_and_principa
         reqwest::Client::new(),
     );
     assert!(!Arc::ptr_eq(&c, &remote));
+}
+
+/// Callers share account state through the token cache, never an HTTP client:
+/// a subagent's connections end with its runtime, so another caller that
+/// reused them would fail with "error sending request".
+#[tokio::test]
+#[serial_test::serial]
+async fn each_caller_of_the_shared_local_broker_sends_with_its_own_client() {
+    use agent_core::auth::{broker_from_source, CredentialSource};
+    let _home = install_store();
+    let seen: Arc<Mutex<Vec<String>>> = Default::default();
+    let log = seen.clone();
+    let app = Router::new().route(
+        "/models",
+        get(move |headers: HeaderMap| {
+            let log = log.clone();
+            async move {
+                let caller = headers["x-caller"].to_str().unwrap().to_string();
+                log.lock().unwrap().push(caller);
+                Json(json!({"data": []}))
+            }
+        }),
+    );
+    let upstream = spawn(app).await;
+    std::env::set_var("LOCAL_ENDPOINT", &upstream);
+    let client = |name: &'static str| {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-caller", reqwest::header::HeaderValue::from_static(name));
+        reqwest::Client::builder()
+            .default_headers(headers)
+            .build()
+            .unwrap()
+    };
+    let cache = TokenCache::new();
+    let foreground = broker_from_source(&CredentialSource::Local, &cache, client("foreground"));
+    let worker = broker_from_source(&CredentialSource::Local, &cache, client("worker"));
+    for broker in [&foreground, &worker, &foreground] {
+        let response = broker
+            .proxy(ProxyRequest {
+                provider: "local".into(),
+                method: ProxyMethod::Get,
+                path: "/models".into(),
+                body: None,
+                stream: false,
+                body_bytes: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(response.status, 200);
+    }
+    std::env::remove_var("LOCAL_ENDPOINT");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["foreground", "worker", "foreground"]
+    );
+
+    // A limit the worker meets still cools the account for everyone.
+    worker
+        .report_cooldown(&named(OAuthProviderId::Anthropic, "a"), None, "limit")
+        .await
+        .unwrap();
+    assert!(foreground
+        .accounts(OAuthProviderId::Anthropic)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.label == "a")
+        .unwrap()
+        .cooldown_until
+        .is_some());
 }
 
 #[tokio::test]

@@ -17,6 +17,11 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **Subagents no longer share HTTP connections with other sessions through
+  the credential broker.** On providers served by the local broker (such as a
+  local OpenAI-compatible server), a request could fail with "error sending
+  request" when the subagent that opened the connection had just ended. Each
+  runtime now uses its own HTTP client; accounts and cooldowns stay shared.
 - **Codex retries an overloaded server before output starts.** If an accepted
   request fails in the response stream, Synaps retries that request with the
   same account and backoff budget, without rerunning completed tools. If the
