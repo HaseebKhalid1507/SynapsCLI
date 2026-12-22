@@ -242,6 +242,7 @@ mod tests {
                 id,
                 message,
                 attachments,
+                ..
             } => {
                 assert_eq!(id, "abc");
                 assert_eq!(message, "hello");

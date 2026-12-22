@@ -151,6 +151,12 @@ pub enum RpcCommand {
         /// the field is absent from the JSON frame.
         #[serde(default)]
         attachments: Vec<RpcAttachment>,
+        /// Optional role-context scope. When a role context is bound to the
+        /// session, a mismatching scope refuses the prompt before any model
+        /// call. Ignored when nothing is bound. Omitted from the wire when
+        /// absent so existing frames stay byte-identical.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<RoleScope>,
     },
 
     /// Send a follow-up message continuing the current conversation turn.
@@ -235,11 +241,45 @@ pub enum RpcCommand {
         id: Option<String>,
     },
 
+    /// Bind verified lead-recorded role context (data, not instructions) to
+    /// the session. Schema `synaps.rpc.role_context/1`.
+    #[serde(rename = "role_context")]
+    RoleContext {
+        /// Correlation id.
+        id: String,
+        project: String,
+        role: String,
+        goal: String,
+        revision: String,
+        /// Newest first, 1..=3 edges.
+        edges: Vec<RoleEdge>,
+    },
+
     /// Instruct the rpc child to exit cleanly.
     ///
     /// No `id` field — the child does not send a `Response` for shutdown.
     #[serde(rename = "shutdown")]
     Shutdown,
+}
+
+/// One revision edge of a [`RpcCommand::RoleContext`] frame. Unknown fields
+/// reject the whole frame.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RoleEdge {
+    pub from: String,
+    pub to: String,
+    pub paths: Vec<String>,
+    pub tests: u64,
+}
+
+/// Optional scope carried by a prompt frame.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RoleScope {
+    pub project: String,
+    pub role: String,
+    pub goal: String,
+    pub revision: String,
 }
 
 // ---------------------------------------------------------------------------

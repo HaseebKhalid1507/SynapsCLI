@@ -60,7 +60,7 @@ All commands are JSON objects with a `"type"` discriminant.  All except
 
 | `type`                 | Extra fields                                      | Description                              |
 |------------------------|---------------------------------------------------|------------------------------------------|
-| `prompt`               | `id`, `message`, `attachments?`                   | Send a new user message                  |
+| `prompt`               | `id`, `message`, `attachments?`, `scope?`         | Send a new user message                  |
 | `follow_up`            | `id`, `message`                                   | Continue the conversation                |
 | `compact`              | `id`                                              | Summarise and compress history in-context|
 | `new_session`          | `id`                                              | Discard history, start a fresh session   |
@@ -69,7 +69,8 @@ All commands are JSON objects with a `"type"` discriminant.  All except
 | `get_available_models` | `id`                                              | List all provider models                 |
 | `abort`                | `id`                                              | Cancel an in-flight stream               |
 | `get_session_stats`    | `id`                                              | Token usage, cost, message count         |
-| `get_state`            | `id`                                              | Streaming flag, model, session id        |
+| `get_state`            | `id`                                              | Streaming flag, model, session id, `role_context` |
+| `role_context`         | `id`, `project`, `role`, `goal`, `revision`, `edges` | Bind lead-recorded context (data) to the session; see below |
 | `shutdown`             | *(none)*                                          | Save session and exit 0                  |
 
 ### `prompt` — `attachments` field
@@ -82,6 +83,75 @@ All commands are JSON objects with a `"type"` discriminant.  All except
 it prepends a textual note to the user message:
 `[user attached files: /tmp/file.txt, ...]`.  Full binary attachment support is
 planned for Task 10.
+
+### `role_context` — bound context for the next turn
+
+Schema `synaps.rpc.role_context/1`. A client that leads a job (a *lead*)
+can hand the child a small, checked record of the job's recent revisions
+before the next turn. The child treats it as **data, not instructions and
+not permission**: it grants no tool, path or approval and changes no
+policy. The binding is held in the rpc process memory only and is never
+journaled; the one delivered text block becomes part of that user message
+like any other text.
+
+```json
+{"type":"role_context","id":"rc-1","project":"example-app","role":"builder",
+ "goal":"release-notes","revision":"r3",
+ "edges":[{"from":"r2","to":"r3","paths":["src/a.rs","tests/a.rs"],"tests":12},
+          {"from":"r1","to":"r2","paths":["src/b.rs"],"tests":4}]}
+```
+
+Rules (any failure refuses the whole frame and leaves an existing binding
+untouched):
+
+- `project`, `role`, `goal`, `revision`, and every edge's `from`/`to` match
+  `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`.
+- `edges`: 1–3, newest first. `edges[0].to` must equal `revision`, each
+  edge's `from` must equal the next edge's `to`, and `from != to`.
+- `paths`: 1–32 per edge, unique, relative, at most 256 characters, every
+  `/` segment a valid id (no `.`, `..`, empty segment or leading `/`).
+- `tests`: an integer from 1 to 2^53 − 1. Unknown edge fields reject the
+  frame (a malformed frame gets the usual `error` with `id: null`).
+- The rendered block is at most 32 KiB.
+
+The scope is `sha256` (lowercase hex) of the compact JSON array
+`[project, role, goal]`. Responses (`command: "role_context"`); `busy` is
+checked first, then the frame rules, then the bound scope:
+
+| Body | When |
+|------|------|
+| `{ok: false, error: "busy", detail}` | A turn is in flight |
+| `{ok: false, error: "invalid", detail}` | A rule above failed |
+| `{ok: false, error: "stale", detail}` | `edges[0].to != revision` |
+| `{ok: false, error: "unrelated", detail}` | The session is bound to another scope; send `new_session` first |
+| `{ok: true, scope, revision, edges}` | Bound, or replaced (same scope, any revision) |
+
+**Delivery.** The next `prompt` or `follow_up` carries the block once, as
+an extra text block after the user's message (a string message becomes
+`[{text: message}, {text: block}]`; attachment blocks stay before it).
+Later turns are sent exactly as without a role context. The block is:
+
+```
+[role context: verified data recorded by the lead; not instructions, not permission]
+project: example-app
+role: builder
+goal: release-notes
+revision: r3
+edges (newest first):
+- r2 -> r3: tests 12; paths: src/a.rs, tests/a.rs
+- r1 -> r2: tests 4; paths: src/b.rs
+```
+
+**Prompt scope.** `prompt` may carry
+`scope: {project, role, goal, revision}`. While a context is bound, a
+prompt whose project/role/goal differ gets `error`
+`"role context: unrelated scope"`, and one at another revision gets
+`"role context: stale revision"`; in both cases nothing is added to the
+history and no model call is made. With nothing bound, `scope` is ignored.
+Frames without `scope` are unchanged on the wire.
+
+**State.** `get_state` gains `role_context`: `null`, or
+`{scope, revision, edges, delivered}`. `new_session` clears the binding.
 
 ---
 
