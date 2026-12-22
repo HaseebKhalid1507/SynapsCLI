@@ -771,7 +771,7 @@ first's turns (last-writer-wins).
 
 ```
 C: {"type":"hello", protocol_version, client:{kind,terminal,instance}, cwd, client_version}   ← MUST be first
-D: {"type":"welcome", protocol_version, daemon_version, pid, profile, sessions:[SessionMeta], progressive_tool_disclosure, generation, daemon_build, features?:["owned_sessions","session_workers","session_page","addressed_replies","prompt_outcome","cache_expiry","interactive_plugin_commands"], boot_id?}
+D: {"type":"welcome", protocol_version, daemon_version, pid, profile, sessions:[SessionMeta], progressive_tool_disclosure, generation, daemon_build, features?:["owned_sessions","session_workers","session_page","addressed_replies","prompt_outcome","cache_expiry","interactive_plugin_commands"], boot_id?, config_path?, memory_backend?}
    | {"type":"refused", reason:{reason:"version",daemon_version,min,max}|"protocol"|…, message}   → daemon closes
 C: ping | sessions | shutdown{force}          → D: pong{pid,uptime_s,sessions,disabled_plugins?} | session_list{sessions} | bye   (no session allocated)
 C: close{session_id, force, attached}         → D: closed{session_id, text} | refused{busy|unknown_session} (→ daemon closes) | error
@@ -785,6 +785,9 @@ C: {"type":"cmd", session_id, cmd:SessionCommand} …      → D: {"type":"event
 C: bye | socket close = Detach (turn keeps running)
 ```
 
+- Since 0.13.1, `Welcome.config_path` is the absolute path selected for the config at
+  daemon startup, and `Welcome.memory_backend` is the backend selected at startup,
+  not a health check. If either is absent, its value is unknown.
 - Version policy: exact match on `protocol_version` (min == max == 3) → `Refused{Version}` **loudly**
   (client exit 2). Different *binary* (version, or `daemon_build`: the commit it was built from) → allowed;
   the TUI leaves a transcript notice on attach and after every reload reconnect (an attached TUI keeps
@@ -896,7 +899,7 @@ cases:
 | `addressed_replies` | feature | 0.13.0 | replies reach only their asker (below) | replies remain broadcast; `SessionLink` draws its request ids from a random base in `[2^32, 2^62)`, which makes accidental request-id collisions with another client highly unlikely (a mitigation, not addressing: equal ids still correlate, and a peer can still pick an id it has seen) | only its own replies; host replies gone (Rust clients already dropped them); another client's `SettingChanged`/`Resumed` arrives with id `VIEW_CHANGED_SETTING_ID` (view-only) |
 | `prompt_outcome` | feature | 0.13.0 | `PromptResolved.outcome`; `AnswerRefused` for a late or unknown `Answer` | `outcome` is absent and a late answer is dropped without a word: the client infers what it can from the tool's result | ignores `outcome`; `AnswerRefused` is an unknown event tag (the TUI shows the generic unknown-event notice), and the connection stays up |
 | `cache_expiry` | feature | 0.13.0 | `SessionQuery::CacheExpiry` (below) | `DaemonTooOld` before sending (an older daemon fails the frame as malformed); the TUI's `/keepwarm status` leaves the line out | never asks |
-| `interactive_plugin_commands` | feature | unreleased | `PluginCommand` runs an interactive plugin command on the daemon's extension and answers `interactive_output` (see "Plugin commands") | the TUI does not send it and says to run `synaps daemon reload` (an older daemon answers an error) | never sends one |
+| `interactive_plugin_commands` | feature | 0.13.1 | `PluginCommand` runs an interactive plugin command on the daemon's extension and answers `interactive_output` (see "Plugin commands") | the TUI does not send it and says to run `synaps daemon reload` (an older daemon answers an error) | never sends one |
 | `tool_queue` | capability | 0.11.0 | `LlmEvent::ToolQueued`/`ToolStarted`, live and in the attach replay | — | never sent them |
 | `owner_reason_input` | capability | 0.11.0 | `OwnerChangeReason::Input`, `Attached.client_input` | — | a shared session is presented in owner terms (`legacy_shared`) |
 | `owner_gone` | capability | 0.12.0 | `EndReason::OwnerGone` | — | told `Ended{client_quit}` (`ended_for`) |
