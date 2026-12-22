@@ -137,7 +137,7 @@ mod actor {
                 ),
                 SessionEventWire::Cleared { session_id } => eprintln!(
                     "session cleared → {}",
-                    &session_id[..8.min(session_id.len())]
+                    crate::cmd::id_prefix(&session_id)
                 ),
                 // B2: spawned compaction reports through typed events — each
                 // rendered exactly once (the inline loop's three lines).
@@ -324,7 +324,7 @@ mod actor {
             "synaps {} | {} | session {}",
             env!("CARGO_PKG_VERSION"),
             snap.view.model,
-            &session_id[..8.min(session_id.len())]
+            crate::cmd::id_prefix(&session_id)
         );
         if snap.meta.continued {
             eprintln!(
@@ -516,7 +516,7 @@ mod actor {
                                         eprintln!(
                                             "{}{} {} ({}, ${:.4})",
                                             marker,
-                                            &s.id[..8],
+                                            crate::cmd::id_prefix(&s.id),
                                             s.title,
                                             s.model,
                                             s.session_cost
@@ -544,7 +544,7 @@ mod actor {
                                 .await;
                             let ctx = r.reply(&mut t, id2).await;
                             let sid = st["session"].as_str().unwrap_or("");
-                            eprintln!("session: {}", &sid[..8.min(sid.len())]);
+                            eprintln!("session: {}", crate::cmd::id_prefix(sid));
                             eprintln!("model: {}", st["model"].as_str().unwrap_or(""));
                             eprintln!(
                                 "tokens: {}↑ {}↓",
@@ -618,7 +618,7 @@ mod actor {
 
         eprintln!(
             "session saved: {} (${:.4})",
-            &session_id[..8.min(session_id.len())],
+            crate::cmd::id_prefix(&session_id),
             r.cost
         );
 

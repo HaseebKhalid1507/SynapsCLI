@@ -669,6 +669,94 @@ async fn journal_mode_tool_loop_keeps_the_hooked_prompt_and_never_resnapshots() 
     a.end().await;
 }
 
+/// #414: the same tool loop with an extension whose `before_message` answer
+/// is `forget: true`. The provider gets the content once, with the prompt;
+/// the tool round's request has none. Nothing the session saves (the
+/// journal, the session file) or publishes holds it; the marker is saved on
+/// the prompt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn journal_mode_tool_loop_with_a_forget_inject_saves_only_the_marker() {
+    use agent_engine::extensions::hooks::events::{HookEvent, HookKind, HookResult};
+    struct Forget;
+    #[async_trait::async_trait]
+    impl agent_engine::extensions::runtime::ExtensionHandler for Forget {
+        fn id(&self) -> &str {
+            "axel"
+        }
+        async fn handle(&self, _event: &HookEvent) -> HookResult {
+            serde_json::from_value(serde_json::json!(
+                {"action": "inject", "content": "FORGET-SCENARIO", "forget": true}
+            ))
+            .unwrap()
+        }
+        async fn shutdown(&self) {}
+    }
+    const MARKER: &str = "axel context was shown here for one turn and not kept";
+
+    let guard = HomeGuard::new();
+    std::fs::write(guard.base_dir().join("config"), "session_persistence = journal\n").unwrap();
+    let tool = sse_tool_call("echo_fixture", "toolu_scn2");
+    let bodies: &'static [&'static str] = Box::leak(Box::new([tool, ANTHROPIC_SSE]));
+    let (url, hits, sent) = spawn_stub(Script::SeqSse(bodies)).await;
+    std::env::set_var("SYNAPS_ANTHROPIC_BASE_URL", &url);
+    let host = host_with_echo_tool().await;
+    let mut perms = agent_engine::extensions::permissions::PermissionSet::new();
+    perms.grant(HookKind::BeforeMessage.required_permission());
+    host.parts()
+        .hook_bus
+        .subscribe(HookKind::BeforeMessage, Arc::new(Forget), None, None, perms)
+        .await
+        .unwrap();
+
+    let mut a = Run::with(&host, true).await;
+    a.submit("call the tool").await;
+    a.drive_to_idle().await;
+    a.flushed().await;
+    assert_eq!(hits.load(Ordering::SeqCst), 2, "tool round + final round");
+
+    // On the wire: once, with the prompt.
+    let sent: Vec<String> = sent
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .collect();
+    assert!(sent[0].contains("FORGET-SCENARIO"), "the prompt's request carries it");
+    assert!(sent[0].contains(MARKER));
+    assert!(sent[1].contains("fixture-ok"), "the second request is the tool round");
+    assert!(!sent[1].contains("FORGET-SCENARIO"), "the tool round carries none");
+    assert!(sent[1].contains(MARKER), "the marker is history");
+
+    // Saved and published: the marker, never the content.
+    assert_eq!(a.api_messages.len(), 4, "prompt, tool_use, tool_result, reply");
+    assert!(a.contents()[0].contains(MARKER), "{:?}", a.contents());
+    assert!(a.seen.iter().all(|s| !s.contains("FORGET-SCENARIO")), "an event holds it");
+    let mut saw_marker = false;
+    let mut files = 0;
+    for entry in std::fs::read_dir(guard.base_dir().join("sessions")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            let bytes = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
+            assert!(!bytes.contains("FORGET-SCENARIO"), "{} holds forget content", path.display());
+            saw_marker |= bytes.contains(MARKER);
+            files += 1;
+        }
+    }
+    assert!(files >= 2, "the session file and its journal: {files}");
+    assert!(saw_marker, "the marker is saved");
+    let id = a.handle.journal_id();
+    let loaded =
+        synaps_cli::core::session_journal::load_session_in_dir(&guard.base_dir().join("sessions"), &id)
+            .unwrap();
+    assert_eq!(
+        serde_json::to_value(&loaded.api_messages).unwrap(),
+        serde_json::to_value(&a.api_messages).unwrap()
+    );
+    assert_eq!(loaded.api_messages[0]["_synaps_hooked"], 1, "the marker block");
+    a.end().await;
+}
+
 /// A cancelled turn writes the journal at most twice: the prompt
 /// checkpoint before the first request and one at the abort. Two cancelled
 /// turns, checked after each.

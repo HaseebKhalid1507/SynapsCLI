@@ -20,7 +20,7 @@
 # Opting a Codex account into activation is an explicit, per-account,
 # per-unit decision. Edit ExecStart (drop-in: `systemctl --user edit
 # synaps-quota-keeper`) and append, for exactly the accounts you mean:
-#   --activate openai-codex@astra2 --model gpt-5.4-mini
+#   --activate openai-codex@astra2 --model gpt-6-luna
 # Activation is only allowed on the host that owns auth.json (local
 # credential source); a remote broker source stays poll-only. Run exactly
 # ONE keeper per auth.json — the per-account locks are host-local.

@@ -2,6 +2,147 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.13.1] — 2026-12-21
+
+Several clients can now reconnect to the same session at once without
+receiving each other's replies. The attached TUI picks up plugin commands
+and keybindings, Codex retries an overloaded stream before output starts,
+and the model picker adds Claude Opus and Sonnet 5.6 and GPT-6.3 Astra.
+
+### Upgrade notes
+
+- **Windows: keep your old executable.** Use it to hand off or stop a
+  running 0.13.0 daemon **before** replacing it. The new client refuses
+  unlabelled pipes, even for `daemon reload`. On Linux and macOS, reload
+  after installing. Let workers finish first, then restart attached TUIs.
+- **Check model settings.** The default is now Sonnet 5.5. Four retired
+  Codex IDs are listed under Removed. If your quota-keeper uses
+  `--model gpt-5.4-mini`, change it to `--model gpt-6-luna` before restart.
+- **Extensions:** a `before_message` part marked `"forget": true` now
+  accompanies its message once, not every tool round. Only use a saved
+  part for content that belongs in persistent history.
+- **Daemon and extension protocols** remain at versions 3 and 1. See the
+  [0.13.1 upgrade guide](https://github.com/HaseebKhalid1507/SynapsCLI/blob/v0.13.1/docs/upgrading/0.13.1.md)
+  for migration steps, including the Windows hand-off.
+
+### Added
+
+- **Claude Opus and Sonnet 5.6** (#487) work in the picker, favorites and
+  worker authorization, with image and PDF input and adaptive effort from
+  `low` to `xhigh`. Use `anthropic/claude-opus-5-6` or
+  `anthropic/claude-sonnet-5-6`. A 1M window is available with
+  `context_window = 1m`. Input/output prices per million tokens are
+  $4 / $20 for Opus and $2 / $10 for Sonnet, with cache reads at 0.05×.
+
+- **Daemon clients** can read the startup config path and selected memory
+  backend from `Welcome.config_path` and `Welcome.memory_backend` (#453).
+  Older daemons omit these fields. Rust clients can read them from
+  `Connected::startup`.
+
+- `synaps daemon --disable-plugin NAME` (#481, repeatable) starts the daemon
+  without one plugin for this launch only, as if it were in
+  `disabled_plugins`, without changing the config. `--detach` and
+  `daemon reload` keep it; `daemon status` and `pong` report it when set.
+  See [docs/daemon-mode.md](https://github.com/HaseebKhalid1507/SynapsCLI/blob/v0.13.1/docs/daemon-mode.md#starting-without-a-plugin---disable-plugin).
+
+- **Plugin commands and keybinds work in the daemon TUI** (#480). The TUI on the
+  daemon socket (`synaps`, `synaps --attach`) now reads the plugin
+  manifests when it attaches, so plugin slash commands and plugin
+  keybinds exist there as they do in-process. `disabled_plugins` applies,
+  and a key in the `keybinds` config wins over a plugin's. The commands
+  run on the daemon: an interactive one (`"interactive": true`) on the
+  daemon's extension, whose output the TUI shows as before; one from a
+  `session.drive` plugin arms its driver. `PluginCommand` answers
+  `{kind: "interactive_output", events, notice?, error?}` for these;
+  feature `interactive_plugin_commands`. Against an older daemon the TUI
+  does not send them and says to run `synaps daemon reload`.
+  `SYNAPS_ATTACH_PLUGINS=0` keeps the old client (builtin commands and
+  your keybinds only).
+
+- **GPT-6.3 Astra, GPT-6.1 Terra and GPT-6 Sol join the Codex models** (#477).
+  Their reasoning levels, defaults and image input follow the live Codex
+  catalog (GPT-6.3 Astra also takes audio). GPT-6.3 Astra is handled like
+  GPT-6.2: Off is sent as `low`, the system prompt is the first developer
+  message, and its window is 1,050,000 tokens. The Codex catalog is now
+  requested as client 0.177.1, the first version that lists GPT-6.3 Astra.
+  GPT-6.3 Astra, GPT-6.2 Astra, GPT-6.2 Sol, GPT-6.1 Terra, GPT-6 Sol and
+  GPT-6 Luna are priced at OpenAI's list price.
+
+### Changed
+
+- **Claude Sonnet 5.5 is the default model** (#477), replacing Sonnet 4.6.
+  It supports adaptive thinking, image and PDF input and a 1M window with
+  `context_window = 1m`. Explicit model settings are unchanged.
+- **GPT-6.2 Astra defaults to low reasoning**, as the live Codex catalog
+  says (was medium). GPT-5.6 Sol is priced at $5 / $30 now that its
+  promotional price has ended.
+
+### Fixed
+
+- **TLS security:** Synaps now requires `rustls` 0.23.47 or later in the
+  0.23 series for provider HTTPS requests and the auth broker's TLS listener.
+  This includes the [four security fixes in 0.23.46](https://github.com/rustls/rustls/releases/tag/v/0.23.46)
+  and an additional [TLS 1.3 fix in 0.23.47](https://github.com/rustls/rustls/releases/tag/v/0.23.47).
+- **Worker timeouts** (#472). An explicit `timeout` on a worker call,
+  including `0`, takes precedence over `turn_budget.worker.max_elapsed_secs`.
+  Hitting the wall-clock budget reports a timeout rather than a provider
+  failure. Other budget limits still apply.
+- **Codex account selection** recognizes the `promax` plan when choosing
+  an account with capacity (#478).
+- **OpenAI-compatible telemetry** (#479). With basic or full telemetry,
+  Chat Completions, Responses and Codex now log each attempt that entered
+  the stream once, including canceled and retried attempts. Records include
+  provider request IDs and separate cache reads and writes when reported.
+- **Windows file tools** (#475) interpret Git Bash drive paths such as
+  `/c/Users` consistently with `bash`. With Git for Windows installed they
+  also follow its `/tmp` and root mappings. `~` falls back to `USERPROFILE`.
+- **Codex retries an overloaded stream before output starts** (#486). A
+  retry uses the same account and backoff budget and does not rerun
+  completed tools. After any output, Synaps reports the overload instead.
+- **Windows daemon and session pipes check both peers** (#400). A new
+  client refuses a pipe without an integrity label, even for `daemon reload`.
+  Use the previous executable to request a graceful hand-off or stop before
+  switching binaries. See the [Windows upgrade instructions](https://github.com/HaseebKhalid1507/SynapsCLI/blob/v0.13.1/docs/daemon-mode.md#upgrading-a-windows-daemon-without-a-pipe-label).
+  Ctrl+Break now requests a clean daemon shutdown.
+- **Concurrent attaches** (#464, fixes #457). Each client now gets its own
+  ID, snapshot or refusal, even when several clients reconnect to a parked
+  session at once. An attach waits at most two extra seconds for an answer
+  already in progress. If a client gives up, the daemon skips the attach or
+  detaches the orphan, retrying for up to half a second if the session is
+  busy. Abandoned owned sessions end without waiting for a reconnection.
+- **Request traces** (#465). `request-trace.jsonl` and `synaps trace export`
+  keep the original failure and HTTP status instead of showing the retry
+  twice when the writer falls behind.
+- **An extension widget or theme file with a non-ASCII colour value no
+  longer crashes the TUI** (#467). A colour such as `#1é345` closed the TUI at
+  once. It is now skipped like any other invalid colour.
+- **A Bedrock reply that included one very large piece of output, such as a
+  big tool call, no longer fails partway through with an upstream error** (#468).
+- `/sessions` and the other `synaps chat` / `synaps attach` lines that show a
+  short session id no longer crash when the id is short or not plain ASCII (#469).
+- Tab-completing a slash command no longer crashes the TUI when the matching
+  commands differ at an accented or other non-ASCII letter.
+- **Memory use** (#470). Builds with jemalloc now return unused pages to
+  the OS when a session parks, on `synaps daemon purge` and when an attached
+  TUI goes idle. The daemon logs a failed purge instead of ignoring it.
+- **One-time extension context** (#474). A `"forget": true` part of a
+  `before_message` injection accompanies only the request that first carries
+  that message and retries of that request. It no longer appears as fresh
+  user input after each tool call. A steer gets its own context. The marker
+  is saved as before, the content is not, and saved parts are unchanged.
+
+### Removed
+
+- **GPT-5.5, GPT-5.4, GPT-5.4 Mini and GPT-5.3-Codex-Spark are no longer
+  offered for `openai-codex`.** The Codex backend rejects them for ChatGPT
+  accounts (`model_not_found`). Their GitHub Copilot rows are unchanged.
+  A config, `subagent_model` or saved session that names one of them now
+  fails before sending at any named reasoning level ("no capability
+  metadata"); switch it to another Codex model. A quota-keeper set up with
+  the previously documented `--model gpt-5.4-mini` now fails at startup and,
+  under systemd's `Restart=on-failure`, restarts every 30 seconds: change the
+  drop-in to `--model gpt-6-luna`.
+
 ## [0.13.0] — 2026-11-27
 
 Several clients can share a daemon session safely: a reply reaches only the

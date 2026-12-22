@@ -569,14 +569,9 @@ pub fn parse_anthropic_catalog_models(body: &str) -> Result<Vec<CatalogModel>, s
 /// mode manifest (`anthropic_mode_capabilities`).
 pub fn anthropic_static_capability(model_id: &str) -> Option<ReasoningSupport> {
     match model_id {
-        "claude-opus-5-5"
-        | "claude-opus-4-7"
-        | "claude-fable-5"
-        | "claude-fable-5-1"
-        | "claude-fable-5-2"
-        | "claude-haiku-5-5" => {
-            Some(ReasoningSupport::AnthropicAdaptive { adaptive: true })
-        }
+        "claude-opus-5-6" | "claude-sonnet-5-6" | "claude-sonnet-5-5" | "claude-opus-5-5"
+        | "claude-opus-4-7" | "claude-fable-5" | "claude-fable-5-1" | "claude-fable-5-2"
+        | "claude-haiku-5-5" => Some(ReasoningSupport::AnthropicAdaptive { adaptive: true }),
         "claude-sonnet-4-6" | "claude-opus-4-6" | "claude-haiku-4-5-20251001" => {
             Some(ReasoningSupport::AnthropicAdaptive { adaptive: false })
         }
@@ -657,6 +652,9 @@ mod tests {
             // Opus 5.5 is a known native model (adaptive effort, vision) but
             // has no evidence-backed Max/UltraCode row yet.
             "anthropic/claude-opus-5-5",
+            // Likewise Opus 5.6 and Sonnet 5.6.
+            "anthropic/claude-opus-5-6",
+            "anthropic/claude-sonnet-5-6",
             "openai/claude-fable-5",
             "claude-fable-5",
             "anthropic/fable-5",
@@ -818,7 +816,14 @@ mod tests {
 
     #[test]
     fn static_capability_covers_exact_known_models_only() {
-        for id in ["claude-opus-5-5", "claude-opus-4-7", "claude-fable-5"] {
+        for id in [
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
+            "claude-sonnet-5-5",
+            "claude-opus-5-5",
+            "claude-opus-4-7",
+            "claude-fable-5",
+        ] {
             assert_eq!(
                 anthropic_static_capability(id),
                 Some(ReasoningSupport::AnthropicAdaptive { adaptive: true }),
@@ -844,6 +849,9 @@ mod tests {
             "claude-opus-5.5",
             "claude-opus-5-5-preview",
             "opus-5-5",
+            "claude-opus-5.6",
+            "claude-sonnet-5-6-preview",
+            "sonnet-5-6",
             "",
         ] {
             assert_eq!(anthropic_static_capability(id), None, "{id}");

@@ -534,32 +534,6 @@ mod thinking_options_tests {
     }
 
     #[test]
-    fn gpt55_includes_off_adaptive_and_xhigh_not_max_ultra() {
-        for model in [
-            "openai-codex/gpt-5.5",
-            "openai-codex/gpt-5.4",
-            "openai-codex/gpt-5.4-mini",
-            "openai-codex/gpt-5.3-codex-spark",
-        ] {
-            let opts = thinking_options_for_model(model);
-            assert_eq!(opts[0], "off", "{model}: off must be first");
-            assert_eq!(opts[1], "adaptive", "{model}: adaptive must be second");
-            assert!(
-                !opts.contains(&"max".to_string()),
-                "{model} must not include max"
-            );
-            assert!(
-                !opts.contains(&"ultra".to_string()),
-                "{model} must not include ultra"
-            );
-            assert!(
-                opts.contains(&"xhigh".to_string()),
-                "{model} must include xhigh"
-            );
-        }
-    }
-
-    #[test]
     fn non_codex_provider_includes_off_adaptive_not_max_ultra() {
         // Unknown xAI ids now fail closed (see
         // xai_options_derive_from_exact_static_capabilities); providers

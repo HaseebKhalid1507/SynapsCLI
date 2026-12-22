@@ -243,6 +243,15 @@ pub struct DaemonState {
 }
 
 impl DaemonState {
+    /// The reply to `Ping` and `Purge`.
+    pub fn pong(&self) -> crate::session::wire::DaemonFrame {
+        crate::session::wire::DaemonFrame::Pong {
+            pid: std::process::id(),
+            uptime_s: self.uptime_s(),
+            sessions: self.live_sessions().len(),
+        }
+    }
+
     pub fn uptime_s(&self) -> u64 {
         self.started.elapsed().as_secs()
     }
@@ -720,12 +729,17 @@ fn daemon_launch(
     }
 }
 
+/// Spawn without per-launch plugin exclusions (0.13.0 API).
+pub fn spawn_detached(opts: &DaemonOpts) -> anyhow::Result<u32> {
+    spawn_detached_with_plugins(opts, &[])
+}
+
 /// Parent side: `current_exe daemon --foreground …` in its own session
 /// (`setsid`), stdout → null, stderr → pipe; waits ≤ [`SPAWN_READY_TIMEOUT`]
 /// (15 s: the daemon's ≤ 10 s extension wait plus margin) for `R` on the
 /// ready pipe. EOF before `R` = child died → error with its stderr tail.
 #[cfg(unix)]
-pub fn spawn_detached(opts: &DaemonOpts) -> anyhow::Result<u32> {
+pub fn spawn_detached_with_plugins(opts: &DaemonOpts, disabled_plugins: &[String]) -> anyhow::Result<u32> {
     use std::io::Read;
     use std::os::unix::process::CommandExt;
 
@@ -745,6 +759,7 @@ pub fn spawn_detached(opts: &DaemonOpts) -> anyhow::Result<u32> {
     if opts.allow_legacy_mcp {
         cmd_args.push("--allow-legacy-mcp".into());
     }
+    cmd_args.extend(disable_plugin_args(disabled_plugins));
     // Scope wrapping execs in place: PID, ready FD and stdio remain intact.
     // Separate scopes do not protect against ancestor/global OOM.
     let mut effective_env = crate::process_scope::inherited_env();
@@ -873,7 +888,7 @@ pub fn spawn_detached(opts: &DaemonOpts) -> anyhow::Result<u32> {
 /// is set is the pipe's EOF-before-`R`) and a hidden-console, own-group,
 /// job-breakaway spawn instead of `setsid` ([`win::spawn_detached`]).
 #[cfg(windows)]
-pub fn spawn_detached(opts: &DaemonOpts) -> anyhow::Result<u32> {
+pub fn spawn_detached_with_plugins(opts: &DaemonOpts, disabled_plugins: &[String]) -> anyhow::Result<u32> {
     let exe = std::env::current_exe()?;
     let mut cmd_args: Vec<std::ffi::OsString> = vec!["daemon".into(), "--foreground".into()];
     if let Some(p) = &opts.profile {
@@ -888,6 +903,7 @@ pub fn spawn_detached(opts: &DaemonOpts) -> anyhow::Result<u32> {
     if opts.allow_legacy_mcp {
         cmd_args.push("--allow-legacy-mcp".into());
     }
+    cmd_args.extend(disable_plugin_args(disabled_plugins));
     let mut effective_env = crate::process_scope::inherited_env();
     crate::process_scope::set_env(&mut effective_env, "SYNAPS_DAEMON", "1");
     effective_env.retain(|(k, _)| k != READY_FD_ENV && k != READY_EVENT_ENV);
@@ -1038,11 +1054,21 @@ fn autospawn_idle_exit_from(v: Option<&str>, cfg_secs: u64) -> Option<Duration> 
 /// Default idle grace for auto-spawned daemons.
 pub const AUTOSPAWN_IDLE_EXIT: Duration = Duration::from_secs(10);
 
+/// `--disable-plugin NAME` per name, for a child or successor daemon's argv.
+pub fn disable_plugin_args(names: &[String]) -> Vec<std::ffi::OsString> {
+    names.iter().flat_map(|n| ["--disable-plugin".into(), n.into()]).collect()
+}
 
 /// `synaps daemon --foreground` body: gate → boot host (cached MCP
 /// descriptors only) → extension discovery once → start → background MCP
-/// discovery → wait for SIGTERM/SIGINT/Shutdown frame/idle.
+/// discovery → wait for SIGTERM/SIGINT (Windows: Ctrl+C, Ctrl+Break, console
+/// close)/Shutdown frame/idle.
 pub async fn run_foreground(opts: DaemonOpts) -> anyhow::Result<()> {
+    run_foreground_with_plugins(opts, &[]).await
+}
+
+/// Like [`run_foreground`], with launch-only `--disable-plugin` names.
+pub async fn run_foreground_with_plugins(opts: DaemonOpts, disabled_plugins: &[String]) -> anyhow::Result<()> {
     if !enabled() {
         anyhow::bail!("{DISABLED_NOTICE} (exit {EXIT_REFUSED})");
     }
@@ -1051,6 +1077,9 @@ pub async fn run_foreground(opts: DaemonOpts) -> anyhow::Result<()> {
     // replaced it, so nothing below ever runs beside it.
     #[cfg(windows)]
     reload::take_over_from_env(&opts.paths())?;
+    // --disable-plugin: set before the host boot below registers skills or
+    // discovers extensions.
+    crate::extensions::launch_disabled::set(disabled_plugins);
     // Background MCP discovery: a hung/dead MCP server must never delay the
     // ready byte (the spawner waits only SPAWN_READY_TIMEOUT).
     let host = EngineHost::boot_and_install(crate::HostOpts {
@@ -1087,6 +1116,16 @@ pub async fn run_foreground(opts: DaemonOpts) -> anyhow::Result<()> {
         opts.factory = Some(host_factory(&host));
     }
     let mcp_host = Arc::clone(&host);
+    // Console events end the daemon like SIGTERM; registered before it
+    // accepts (see `win::ConsoleEvents`).
+    #[cfg(windows)]
+    let console = match win::ConsoleEvents::register() {
+        Ok(c) => Some(c),
+        Err(e) => {
+            tracing::warn!("daemon: console events not handled: {e}");
+            None
+        }
+    };
     let daemon = Daemon::start(host, opts).await?;
     // Accepting and ready: now discover uncached MCP servers. New servers'
     // tools join the shared registry when it finishes (see
@@ -1104,10 +1143,29 @@ pub async fn run_foreground(opts: DaemonOpts) -> anyhow::Result<()> {
                 _ = state.shutdown.cancelled() => return,
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
+            let mut console = console;
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {}
+                ev = async {
+                    match console.as_mut() {
+                        Some(c) => c.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    tracing::info!("daemon: {ev}");
+                    // Windows ends the process about 5 s after a close,
+                    // logoff or shutdown event, whatever the daemon is still
+                    // doing; the winding-down of the sessions may not finish.
+                    // Take the registry file down first, so a client never
+                    // finds `daemon.json` for a daemon that is gone
+                    // (`Daemon::wait` repeats it: harmless).
+                    let lock = state.lock_fd.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(lock) = lock.as_ref() {
+                        state.meta.cleanup(lock);
+                    }
+                }
                 _ = state.shutdown.cancelled() => return,
             }
         }

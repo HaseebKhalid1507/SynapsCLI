@@ -431,7 +431,17 @@ pub(crate) async fn handle_input_action(
                     }
                 }
                 CommandAction::PluginCommand { command, arg } => {
-                    if let synaps_cli::skills::registry::RegisteredPluginCommandBackend::Interactive {
+                    let interactive = matches!(
+                        command.backend,
+                        synaps_cli::skills::registry::RegisteredPluginCommandBackend::Interactive { .. }
+                    );
+                    if interactive && is_socket {
+                        // No extension host here: the daemon runs it, and
+                        // routes a `session.drive` plugin to its driver as
+                        // the arm below does.
+                        commands::execute_socket_interactive_plugin_command(&command, &arg, app, link)
+                            .await;
+                    } else if let synaps_cli::skills::registry::RegisteredPluginCommandBackend::Interactive {
                         plugin_extension_id,
                     } = &command.backend
                     {

@@ -1524,7 +1524,7 @@ mod tests {
     const DAY: u64 = 24 * HOUR;
     const WEEK: u64 = 7 * DAY;
     const NOW: u64 = 1_800_000_000_000;
-    const MODEL: &str = "gpt-5.4-mini";
+    const MODEL: &str = "gpt-6-luna";
 
     // A structurally valid JWT-shaped token carrying a chatgpt_account_id
     // claim. Not a real credential.
@@ -1873,7 +1873,7 @@ mod tests {
 
     #[test]
     fn model_validation_requires_catalog_id() {
-        assert_eq!(validate_codex_model("gpt-5.4-mini").unwrap(), "gpt-5.4-mini");
+        assert_eq!(validate_codex_model("gpt-6-luna").unwrap(), "gpt-6-luna");
         assert_eq!(validate_codex_model("openai-codex/gpt-6-astra").unwrap(), "gpt-6-astra");
         assert!(validate_codex_model("").is_err());
         assert!(validate_codex_model("gpt-99-imaginary").is_err());
@@ -2572,7 +2572,7 @@ mod tests {
         let act = CodexActivator::new(h.broker.clone(), url).unwrap();
         let cred = parse_account_arg("openai-codex@astra2").unwrap();
         let seat = qk::AccountIdentity::seat_fingerprint(OAuthProviderId::OpenAiCodex, &seat_id("astra2")).unwrap();
-        let outcome = act.activate(&cred, &seat, "gpt-5.4-mini", Duration::from_secs(5)).await;
+        let outcome = act.activate(&cred, &seat, "gpt-6-luna", Duration::from_secs(5)).await;
         assert_eq!(outcome, qk::AttemptOutcome::Sent { http_status: 200 });
         let (path, head, body) = server.await.unwrap();
         assert!(path.starts_with("POST /codex/responses "), "{path}");
@@ -2582,7 +2582,7 @@ mod tests {
         assert!(lower.contains("openai-beta: responses=experimental"));
         assert!(lower.contains("originator: synaps"));
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(v, activation_body("gpt-5.4-mini", &activation_plan("gpt-5.4-mini").unwrap()));
+        assert_eq!(v, activation_body("gpt-6-luna", &activation_plan("gpt-6-luna").unwrap()));
         assert!(v.get("tools").is_none());
         assert!(v.get("max_output_tokens").is_none());
         // token vend used the SAME credential the keeper tracks
@@ -2598,7 +2598,7 @@ mod tests {
         let (url, server) = one_shot_server(200, big).await;
         let act = CodexActivator::new(h.broker.clone(), url).unwrap();
         assert!(matches!(
-            act.activate(&cred, &seat, "gpt-5.4-mini", Duration::from_secs(5)).await,
+            act.activate(&cred, &seat, "gpt-6-luna", Duration::from_secs(5)).await,
             qk::AttemptOutcome::Ambiguous { reason } if reason.contains("drain cap")
         ));
         server.await.unwrap();
@@ -2690,13 +2690,13 @@ mod tests {
         ] {
             let (url, server) = one_shot_server(status, "{}").await;
             let act = CodexActivator::new(h.broker.clone(), url).unwrap();
-            assert_eq!(act.activate(&cred, &seat, "gpt-5.4-mini", Duration::from_secs(5)).await, expect);
+            assert_eq!(act.activate(&cred, &seat, "gpt-6-luna", Duration::from_secs(5)).await, expect);
             server.await.unwrap();
         }
         let (url, server) = one_shot_server(503, "busy").await;
         let act = CodexActivator::new(h.broker.clone(), url).unwrap();
         assert!(matches!(
-            act.activate(&cred, &seat, "gpt-5.4-mini", Duration::from_secs(5)).await,
+            act.activate(&cred, &seat, "gpt-6-luna", Duration::from_secs(5)).await,
             qk::AttemptOutcome::Ambiguous { .. }
         ));
         server.await.unwrap();
@@ -2707,7 +2707,7 @@ mod tests {
         let dead = "http://127.0.0.1:0/codex/responses".to_string();
         let act = CodexActivator::new(h.broker.clone(), dead).unwrap();
         assert!(matches!(
-            act.activate(&cred, &seat, "gpt-5.4-mini", Duration::from_secs(2)).await,
+            act.activate(&cred, &seat, "gpt-6-luna", Duration::from_secs(2)).await,
             qk::AttemptOutcome::NotSent { stage: qk::NotSentStage::Connect, .. }
         ));
         // Unknown account → token vend fails → NotSent, no request.
@@ -2715,7 +2715,7 @@ mod tests {
         let (url, server) = one_shot_server(200, "").await;
         let act = CodexActivator::new(h.broker.clone(), url).unwrap();
         assert!(matches!(
-            act.activate(&ghost, &seat, "gpt-5.4-mini", Duration::from_secs(2)).await,
+            act.activate(&ghost, &seat, "gpt-6-luna", Duration::from_secs(2)).await,
             qk::AttemptOutcome::NotSent { stage: qk::NotSentStage::TokenVend, .. }
         ));
         server.abort();
@@ -2724,14 +2724,14 @@ mod tests {
         let anthropic = parse_account_arg("anthropic").unwrap();
         let act = CodexActivator::new(h.broker.clone(), "http://127.0.0.1:9/x".into()).unwrap();
         assert!(matches!(
-            act.activate(&anthropic, &seat, "gpt-5.4-mini", Duration::from_secs(1)).await,
+            act.activate(&anthropic, &seat, "gpt-6-luna", Duration::from_secs(1)).await,
             qk::AttemptOutcome::NotSent { stage: qk::NotSentStage::Unsupported, .. }
         ));
         assert_eq!(h.broker.token_calls.lock().unwrap().len(), before);
         // Weak/absent expected seat → NotSent before any token vend.
         let act = CodexActivator::new(h.broker.clone(), "http://127.0.0.1:9/x".into()).unwrap();
         assert!(matches!(
-            act.activate(&cred, "id:astra200", "gpt-5.4-mini", Duration::from_secs(1)).await,
+            act.activate(&cred, "id:astra200", "gpt-6-luna", Duration::from_secs(1)).await,
             qk::AttemptOutcome::NotSent { stage: qk::NotSentStage::IdentityMismatch, .. }
         ));
         assert_eq!(h.broker.token_calls.lock().unwrap().len(), before);
@@ -2748,7 +2748,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/codex/responses", listener.local_addr().unwrap());
         let act = CodexActivator::new(h.broker.clone(), url).unwrap();
-        let outcome = act.activate(&cred, &tracked, "gpt-5.4-mini", Duration::from_secs(2)).await;
+        let outcome = act.activate(&cred, &tracked, "gpt-6-luna", Duration::from_secs(2)).await;
         assert!(
             matches!(outcome, qk::AttemptOutcome::NotSent { stage: qk::NotSentStage::IdentityMismatch, .. }),
             "{outcome:?}"
@@ -2758,7 +2758,7 @@ mod tests {
         assert!(waited.is_err(), "no request may reach the provider on a seat mismatch");
         // A token with no account-id claim is also refused before sending.
         h.broker.drop_token_claim("astra2");
-        let outcome = act.activate(&cred, &tracked, "gpt-5.4-mini", Duration::from_secs(2)).await;
+        let outcome = act.activate(&cred, &tracked, "gpt-6-luna", Duration::from_secs(2)).await;
         assert!(matches!(outcome, qk::AttemptOutcome::NotSent { stage: qk::NotSentStage::AccountId, .. }));
     }
 

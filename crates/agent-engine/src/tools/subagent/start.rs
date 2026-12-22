@@ -146,9 +146,10 @@ impl Tool for SubagentStartTool {
         let session_allow_all = ctx.capabilities.session_allow_all.clone();
         let telemetry = ctx.capabilities.telemetry.clone();
         let workspace = super::WorkerWorkspace::from_capabilities(&ctx.capabilities);
-        let timeout_secs = params["timeout"]
-            .as_u64()
-            .unwrap_or(ctx.limits.subagent_timeout);
+        // The call's own `timeout` is the worker's wall-clock limit, over
+        // the worker time budget (`worker_turn_budget`).
+        let call_timeout = params["timeout"].as_u64();
+        let timeout_secs = call_timeout.unwrap_or(ctx.limits.subagent_timeout);
 
         let label = super::subagent_label(agent_name.as_deref(), params["name"].as_str());
         let telemetry = telemetry.map(|t| t.for_worker(&label, &handle_id));
@@ -291,6 +292,7 @@ impl Tool for SubagentStartTool {
                             session_allow_all.as_ref(),
                             telemetry.as_ref(),
                             &workspace,
+                            call_timeout,
                         );
                         runtime.set_system_prompt(super::compose_system_prompt(system_prompt));
                         runtime.set_model(model_a.clone());
@@ -412,10 +414,7 @@ impl Tool for SubagentStartTool {
                 let s = state_for_finalizer
                     .read()
                     .unwrap_or_else(|p| p.into_inner());
-                let preview = match s.status.failure_reason() {
-                    Some(reason) => format!("ERROR: {reason}"),
-                    None => s.partial_text.chars().take(120).collect(),
-                };
+                let preview = super::finalize::done_preview(&s);
                 let _ = tx.send(crate::StreamEvent::Agent(AgentEvent::SubagentDone {
                     subagent_id,
                     agent_name: label_for_finalizer.clone(),

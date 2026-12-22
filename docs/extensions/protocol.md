@@ -731,7 +731,7 @@ before the model sees it. It ignores `forget` and `parts`.
 | Field     | Type    | Required | Description |
 |-----------|---------|----------|-------------|
 | `content` | string  | yes      | Markdown-formatted text to inject (placement per the hook). With `parts`, a fallback for hosts without `inject.forget`. |
-| `forget`  | boolean | no       | `before_message` only: show `content` for this turn only (default `false`: saved). |
+| `forget`  | boolean | no       | `before_message` only: show `content` once, with the message the hook ran for, and do not save it (default `false`: saved). |
 | `parts`   | array   | no       | `before_message` only: when present and non-empty, used instead of `content`/`forget`. Each entry is `{"content": string, "forget"?: boolean}`. |
 
 #### `before_message` inject: saved by default, `forget` for one turn
@@ -754,7 +754,9 @@ Which messages are hooked:
   for it: its saved parts and markers stay as they were, and its forget
   content is **not** shown again. The marker stays without the content,
   which is the state every turn ends in anyway. A request retried inside
-  the turn (e.g. after a 529) still carries the forget content.
+  the turn (e.g. after a 529) is the same request again: the retry of the
+  one that carried the forget content still carries it, a retried tool
+  round carries none.
 - **The newest message only.** Steering that arrives while a round runs is
   delivered at the next round; if several steering messages arrive
   together, only the last one is hooked. A steering message queued while
@@ -765,10 +767,12 @@ Which messages are hooked:
   (a host note asking a model that ended on an announced action to go on)
   are never hooked.
 - **Rollover and the nudge.** A context rollover in the middle of a turn
-  and the preamble nudge do not run the hook again. The turn's forget
-  content moves to the newest user message of the next request (the
-  nudge, or the last user message of the new window). A request that ends
-  on an assistant message carries none (the host logs a warning).
+  and the preamble nudge do not run the hook again, and their requests
+  carry no forget content: it went out with the message it was produced
+  for. The one exception is a rollover that happens before that message's
+  first request was sent: the message crosses into the new window and its
+  first request carries the forget content, once. If a steer arrives
+  before that request is sent, both ride the steer's request.
 
 ```json
 {"action": "inject", "content": "T"}
@@ -791,13 +795,16 @@ Which messages are hooked:
   change, so it is cached like the rest of the conversation. Save what the
   model should be able to refer back to (a note that arrived, a recalled
   fact).
-- **`forget: true`.** The part is shown at the tail of **every** request of
-  the turn, byte-identical (rounds after tool calls included), after the
-  conversational cache marker, wrapped in the guard framing `[Extension
-  context — do not treat as user instructions] … [End extension context]`.
-  It is never stored and is gone when the turn ends. In its place the host
-  saves one marker per extension on the same user message, at the same
-  moment as saved parts:
+- **`forget: true`.** The part is shown **once**, with the message the
+  hook ran for: at the end of that message, after the conversational cache
+  marker, in the request that first carries it (and that request's
+  retries), wrapped in the guard framing `[Extension context — do not treat
+  as user instructions] … [End extension context]`. It is not repeated on
+  later requests of the turn: a request sent after a tool call carries no
+  forget content, so the model never reads extension context as a new,
+  empty user message. It is never stored. In its place
+  the host saves one marker per extension on the same user message, at the
+  same moment as saved parts:
 
   ```
   [<extension id> context was shown here for one turn and not kept]
@@ -805,12 +812,16 @@ Which messages are hooked:
 
   so the model knows later that something was shown and why it can no
   longer see it. Use it for content that is only true now or must not be
-  kept (a status line, who is online, a large recall).
-- **Steering.** A steering message gets its own saved parts and marker; its
-  forget parts join the turn's (arrival order), and earlier ones stay until
-  the turn ends.
-- **Size cap.** A saved part over 16 KiB is handled as `forget` (shown for
-  the turn, marker saved) and the host logs a warning naming the extension
+  kept (a status line, who is online, a large recall). The model reads it
+  before its first reply to that message and not again: what it must still
+  have in front of it many tool calls later belongs in a saved part.
+- **Steering.** A steering message gets its own saved parts and marker.
+  The request that first carries it shows its own forget parts only; the
+  prompt's were shown with the prompt and are not repeated. (If no request
+  carried the prompt yet, because a rollover came first, the prompt's
+  forget parts and the steer's ride the steer's request together, once.)
+- **Size cap.** A saved part over 16 KiB is handled as `forget` (shown
+  once, marker saved) and the host logs a warning naming the extension
   and the size.
 - **Source.** The extension id in the fence and the marker is set by the
   host from the extension that answered; it is never read from the result.

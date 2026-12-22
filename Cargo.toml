@@ -60,7 +60,7 @@ url = "2"
 # HTTP server deps (`synaps auth-broker`)
 axum = "0.7"
 axum-server = { version = "0.8", features = ["tls-rustls"] }
-rustls = { version = "0.23", features = ["ring"], default-features = false }
+rustls = { version = "0.23.47", features = ["ring"], default-features = false }
 rustls-pki-types = "1"
 tower = { version = "0.4", features = ["limit"] }
 unicode-width = "0.2.0"
@@ -128,17 +128,21 @@ signal-hook = { version = "0.3", features = ["iterator"] }
 [target.'cfg(all(unix, not(target_env = "musl")))'.dependencies]
 tikv-jemallocator = { version = "0.6", features = ["background_threads"] }
 
+# tests/daemon_console_events.rs: send a console control event to the daemon.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
+
 [workspace]
 members = ["crates/agent-core", "crates/agent-engine", "crates/agent-tui"]
 resolver = "2"
 
 [workspace.package]
-version = "0.13.0"
+version = "0.13.1"
 
 [workspace.dependencies]
-agent-core   = { path = "crates/agent-core",   version = "0.13.0", package = "synaps-core" }
+agent-core   = { path = "crates/agent-core",   version = "0.13.1", package = "synaps-core" }
 # default-features = false: the hardened gate. The root `synaps` package re-enables
 # `command-exec` through its own default feature; `--no-default-features` drops it
 # for EVERY member (workspace inheritance cannot re-enable defaults per member).
-agent-engine = { path = "crates/agent-engine", version = "0.13.0", package = "synaps-engine", default-features = false }
-agent-tui    = { path = "crates/agent-tui",    version = "0.13.0", package = "synaps-tui" }
+agent-engine = { path = "crates/agent-engine", version = "0.13.1", package = "synaps-engine", default-features = false }
+agent-tui    = { path = "crates/agent-tui",    version = "0.13.1", package = "synaps-tui" }

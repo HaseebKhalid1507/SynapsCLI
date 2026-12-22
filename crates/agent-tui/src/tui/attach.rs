@@ -2,9 +2,17 @@
 //! [--no-confirm-answers]` — the TUI
 //! over `SocketTransport` (PLAN-phase3 A4). Client diet: no `EngineHost`,
 //! no `Runtime`, no `ExtensionManager`, no MCP, no skills index — config,
-//! builtin commands, keybinds, the render thread and the event stream only.
-//! Plugin commands / interactive plugin commands are not available over the
-//! socket yet (`Query{Commands}` is phase 4).
+//! builtin commands, plugin commands and keybinds, the render thread and
+//! the event stream only.
+//!
+//! The plugin manifests are read here (not the skills index) for their
+//! slash commands and keybinds, with `disabled_plugins` and the user's
+//! `keybinds` applied as in-process ([`synaps_cli::skills::load_client_registries`]).
+//! A plugin command runs on the daemon (`PluginCommand`): an interactive
+//! one on the daemon's extension (daemon feature
+//! `interactive_plugin_commands`), the others on the session's tools.
+//! `SYNAPS_ATTACH_PLUGINS=0` (or `false`/`off`/`no`) keeps the
+//! builtin-only client.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -302,6 +310,43 @@ pub fn attach_mode(observe: bool, takeover: bool) -> AttachMode {
     }
 }
 
+/// `SYNAPS_ATTACH_PLUGINS`: ON unless `0`/`false`/`off`/`no` (as
+/// `SYNAPS_DAEMON`). Off, the client registers the builtin commands and the
+/// user's keybinds only, as before plugin commands ran over the socket.
+fn attach_plugins_enabled() -> bool {
+    attach_plugins_from(std::env::var("SYNAPS_ATTACH_PLUGINS").ok().as_deref())
+}
+
+fn attach_plugins_from(v: Option<&str>) -> bool {
+    !matches!(
+        v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+/// The client's command and keybind registries: with `plugins`, the
+/// builtins plus the enabled plugins' commands and keys under the user's
+/// (as the in-process boot builds them); without, the builtins and the
+/// user's keybinds only.
+fn client_registries(
+    config: &synaps_cli::SynapsConfig,
+    plugins: bool,
+    launch_disabled: &[String],
+) -> (
+    Arc<CommandRegistry>,
+    synaps_cli::skills::keybinds::KeybindRegistry,
+) {
+    if plugins {
+        return synaps_cli::skills::load_client_registries(config, launch_disabled);
+    }
+    let registry = Arc::new(CommandRegistry::new(BUILTIN_COMMANDS, Vec::new()));
+    let mut keybinds = synaps_cli::skills::keybinds::KeybindRegistry::new();
+    if !config.keybinds.is_empty() {
+        keybinds.register_user(&config.keybinds);
+    }
+    (registry, keybinds)
+}
+
 /// The version-skew notice for this daemon, once per daemon build: a
 /// reconnect to the same daemon binary (a crash restart, a `daemon reload`
 /// onto the same build) does not post it again (04-tui M8).
@@ -391,7 +436,7 @@ pub async fn run_attached(mut opts: AttachOpts) -> Result<()> {
     let hello = Hello::new(ClientKind::Tui)
         .with_name(client_name)
         .with_history(HistoryMode::from_env_or(HistoryMode::attach_client_default()));
-    let conn = match SocketTransport::connect(&paths.sock, hello).await {
+    let mut conn = match SocketTransport::connect(&paths.sock, hello).await {
         Ok(c) => c,
         Err(TransportError::Version { client, daemon }) => {
             return Err(cfg_err(format!(
@@ -463,6 +508,18 @@ pub async fn run_attached(mut opts: AttachOpts) -> Result<()> {
         eprintln!("{n}");
     }
 
+    // A separate client cannot see the daemon's per-launch flags in its
+    // config. Ask the same connection before attaching; old Pong frames
+    // deserialize with an empty list. Never persist these transient names.
+    let plugins = attach_plugins_enabled();
+    let launch_disabled = if plugins {
+        conn.ping_with_plugins()
+            .await
+            .map_err(|e| cfg_err(format!("read daemon plugin exclusions: {e}")))?
+            .1
+    } else {
+        Vec::new()
+    };
     let (transport, snapshot) = SocketTransport::attach(conn, attach)
         .await
         .map_err(|e| cfg_err(format!("attach: {e}")))?;
@@ -481,13 +538,9 @@ pub async fn run_attached(mut opts: AttachOpts) -> Result<()> {
     // The decode transient of `Attached` is garbage now — give it back (§4.4).
     super::client_diet::purge_arenas("purge:attached");
 
-    // ── Client diet: config + builtin commands + keybinds, nothing else ──
+    // ── Client diet: config + commands + keybinds, nothing else ──
     let config = synaps_cli::load_config();
-    let registry = Arc::new(CommandRegistry::new(BUILTIN_COMMANDS, Vec::new()));
-    let mut keybinds = synaps_cli::skills::keybinds::KeybindRegistry::new();
-    if !config.keybinds.is_empty() {
-        keybinds.register_user(&config.keybinds);
-    }
+    let (registry, keybinds) = client_registries(&config, plugins, &launch_disabled);
     let keybind_registry = Arc::new(std::sync::RwLock::new(keybinds));
     let system_prompt_path = synaps_cli::config::resolve_read_path("system.md");
     ladder("config", &"");
@@ -598,6 +651,44 @@ pub async fn run_attached(mut opts: AttachOpts) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `SYNAPS_ATTACH_PLUGINS` is on unless set to an off word.
+    #[test]
+    fn attach_plugins_is_on_unless_turned_off() {
+        for on in [
+            None,
+            Some(""),
+            Some("1"),
+            Some("yes"),
+            Some("on"),
+            Some("whatever"),
+        ] {
+            assert!(attach_plugins_from(on), "{on:?}");
+        }
+        for off in ["0", "false", "off", "no", " OFF ", "No"] {
+            assert!(!attach_plugins_from(Some(off)), "{off:?}");
+        }
+    }
+
+    /// Plugins off: the builtins and the user's keybinds, nothing read
+    /// from disk.
+    #[test]
+    fn without_plugins_the_client_has_builtins_and_user_keys() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let config = synaps_cli::SynapsConfig {
+            keybinds: [("F6".to_string(), "/help".to_string())].into(),
+            ..Default::default()
+        };
+        let (registry, keys) = client_registries(&config, false, &[]);
+        assert!(registry.plugins().is_empty());
+        assert!(registry.plugin_help_entries().is_empty());
+        let f6 = keys
+            .match_key(KeyCode::F(6), KeyModifiers::NONE)
+            .expect("the user's F6");
+        assert_eq!(f6.source, synaps_cli::skills::keybinds::KeybindSource::User);
+        assert_eq!(keys.custom_binds().len(), 1);
+    }
+
 
     /// The line a TUI leaves on stderr when its daemon session ended under
     /// it names the session and how to continue it; a session that never

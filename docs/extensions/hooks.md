@@ -58,10 +58,11 @@ Unsupported result actions are ignored fail-open and logged as warnings.
   content is **saved** by default: written once into the stored
   conversation on the user message the hook ran for, fenced with the
   extension id, and ordinary history from then on. `"forget": true` (or a
-  `forget` entry in `parts`) shows it at the tail of every request of the
-  turn instead, never stored, and saves a marker `[<extension id> context
-  was shown here for one turn and not kept]`. A saved part over 16 KiB is
-  handled as `forget`. A message is hooked once, ever (also when no
+  `forget` entry in `parts`) shows it once instead, with the message the
+  hook ran for: it is not repeated on later requests of the turn (the
+  rounds after tool calls), never stored, and a marker `[<extension id>
+  context was shown here for one turn and not kept]` is saved. A saved
+  part over 16 KiB is handled as `forget`. A message is hooked once, ever (also when no
   handler was registered then): a resend or resumed turn does not run the
   hook again (forget content is not shown again; the marker stays). Only the newest user message is hooked (the last of
   several steers; a rollover or the preamble nudge does not re-hook).

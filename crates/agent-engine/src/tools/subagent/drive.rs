@@ -7,7 +7,8 @@
 //!   timeout reports lead with the worker's latest word, not its first;
 //! - on timeout, cancels the worker and drains its stream briefly, because the
 //!   runtime only sends the final history when the turn ends (cancel included);
-//! - treats `timeout_secs == 0` as "no time limit".
+//! - treats `timeout_secs == 0` as "no time limit";
+//! - treats a stop by the worker's wall-clock turn budget as a timeout too.
 
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
@@ -63,6 +64,8 @@ struct ResponseMarks {
 enum Flow {
     Continue,
     Done,
+    /// The worker's wall-clock turn budget ended the run.
+    OutOfTime,
     Failed(String),
 }
 
@@ -71,6 +74,7 @@ impl WorkerDrive {
         let mut totals = Totals::default();
         let mut tool_count = 0u32;
         let mut marks = ResponseMarks::default();
+        let started = std::time::Instant::now();
         let mut deadline = (self.timeout_secs > 0)
             .then(|| Box::pin(tokio::time::sleep(Duration::from_secs(self.timeout_secs))));
 
@@ -81,6 +85,15 @@ impl WorkerDrive {
                     match self.on_event(event, &mut tool_count, &mut marks, &mut totals) {
                         Flow::Continue => {}
                         Flow::Done => break,
+                        Flow::OutOfTime => {
+                            let secs = started.elapsed().as_secs();
+                            tracing::info!(
+                                subagent_id = self.subagent_id,
+                                elapsed_secs = secs,
+                                "worker stopped by its wall-clock turn budget: timed out"
+                            );
+                            return Ok(self.time_out(stream, tool_count, totals, secs).await);
+                        }
                         Flow::Failed(reason) => return Err(reason),
                     }
                 }
@@ -90,7 +103,7 @@ impl WorkerDrive {
                         None => std::future::pending::<()>().await,
                     }
                 } => {
-                    return Ok(self.time_out(stream, tool_count, totals).await);
+                    return Ok(self.time_out(stream, tool_count, totals, self.timeout_secs).await);
                 }
             }
         }
@@ -206,6 +219,9 @@ impl WorkerDrive {
                 crate::core::rpc_dispatch::merge_split(&mut totals.cache_5m, cache_creation_5m);
                 crate::core::rpc_dispatch::merge_split(&mut totals.cache_1h, cache_creation_1h);
             }
+            StreamEvent::Session(SessionEvent::Error(e)) if super::is_wall_clock_stop(&e) => {
+                return Flow::OutOfTime
+            }
             StreamEvent::Session(SessionEvent::Error(e)) => {
                 return Flow::Failed(format!(
                     "provider request failed [{}]: {}",
@@ -219,13 +235,15 @@ impl WorkerDrive {
         Flow::Continue
     }
 
-    /// Stop a worker that ran out of time: cancel it, collect its final history,
-    /// and replace the output with a report that leads with its latest progress.
+    /// Stop a worker that ran out of time after `secs` (its `timeout`, or its
+    /// wall-clock turn budget): cancel it, collect its final history, and
+    /// replace the output with a report that leads with its latest progress.
     async fn time_out(
         &self,
         mut stream: WorkerStream,
         tool_count: u32,
         totals: Totals,
+        secs: u64,
     ) -> SubagentResult {
         self.state.write().unwrap_or_else(|p| p.into_inner()).status = SubagentStatus::TimedOut;
         self.cancel.cancel();
@@ -248,7 +266,7 @@ impl WorkerDrive {
         let text = {
             let mut s = self.state.write().unwrap_or_else(|p| p.into_inner());
             let report = super::archive::timeout_report(
-                self.timeout_secs,
+                secs,
                 tool_count,
                 &s,
                 s.history.is_some(),
