@@ -150,12 +150,13 @@ async fn read_frame_into(reader: &mut Reader, line: &mut String) -> std::io::Res
 }
 
 /// Writer task: owns the write half; bounded queue = per-client backpressure.
-fn spawn_writer(mut w: ServerWriteHalf) -> (mpsc::Sender<DaemonFrame>, tokio::task::JoinHandle<()>) {
+fn spawn_writer(mut w: ServerWriteHalf, startup: DaemonStartup) -> (mpsc::Sender<DaemonFrame>, tokio::task::JoinHandle<()>) {
     let (tx, mut rx) = mpsc::channel::<DaemonFrame>(CMD_CHAN_CAP);
+    let disabled_plugins = crate::extensions::launch_disabled::names();
     let task = tokio::spawn(async move {
         while let Some(frame) = rx.recv().await {
             let bye = matches!(frame, DaemonFrame::Bye { .. } | DaemonFrame::Refused { .. });
-            match encode_line(&frame) {
+            match encode_control(&frame, &startup, &disabled_plugins) {
                 Ok(line) => {
                     if w.write_all(line.as_bytes()).await.is_err() {
                         break;
@@ -189,7 +190,10 @@ pub async fn serve(state: Arc<DaemonState>, stream: ServerStream, shutdown: Canc
     let peer = crate::ipc::PeerHandle::of(&stream);
     let (r, w) = crate::ipc::split_server(stream);
     let mut reader = BufReader::new(r);
-    let (tx, writer) = spawn_writer(w);
+    let (tx, writer) = spawn_writer(w, DaemonStartup {
+        config_path: state.host.started_config_path().map(str::to_owned),
+        memory_backend: Some(state.host.started_memory_backend().to_owned()),
+    });
     let mut line = String::new();
 
     // ── handshake: first frame MUST be Hello ──
@@ -266,8 +270,6 @@ pub async fn serve(state: Arc<DaemonState>, stream: ServerStream, shutdown: Canc
         daemon_build: crate::session::wire::build_id().to_string(),
         features: crate::session::wire::daemon_features(),
         boot_id: state.boot_id.clone(),
-        config_path: state.host.started_config_path().map(str::to_owned),
-        memory_backend: Some(state.host.started_memory_backend().to_owned()),
     };
     if tx.send(DaemonFrame::Welcome(welcome)).await.is_err() {
         return;
@@ -391,7 +393,7 @@ pub async fn serve(state: Arc<DaemonState>, stream: ServerStream, shutdown: Canc
             }
             // C2: jemalloc purge in the daemon (bench hygiene); reply Pong.
             Ok(Read::Frame(ClientFrame::Purge)) => {
-                if let Err(e) = agent_core::core::memstat::purge_arenas() {
+                if let Err(e) = agent_core::core::memstat::try_purge_arenas() {
                     tracing::warn!(error = %e, "daemon: jemalloc purge failed");
                 }
                 let _ = tx
@@ -594,19 +596,29 @@ pub async fn serve(state: Arc<DaemonState>, stream: ServerStream, shutdown: Canc
     let _owner_alive_guard = owner.then(|| owner_alive.clone().drop_guard());
     let owner_bind = owner_claim.map(|claim| OwnerBind { claim, alive: owner_alive.clone() });
 
+    let attach_budget = if handle.lifecycle() == SessionLifecycle::Parked { ATTACH_TIMEOUT_PARKED } else { ATTACH_TIMEOUT };
+    let legacy = match handle.external_attach_lock() {
+        Some(lock) => match tokio::time::timeout(attach_budget, lock.lock()).await {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                let _ = tx.send(DaemonFrame::Error { session_id: Some(handle.id.clone()), message: "attach queue timed out".into() }).await;
+                return;
+            }
+        },
+        None => None,
+    };
     let mut rx = handle.subscribe();
     // Other connections attach to this session at the same time: the ticket
     // is what makes the answer below this connection's own.
     let ticket = AttachTicket::new();
-    let attach = SessionCommand::Attach { client: hello.client.clone(), mode, owner: owner_bind, ticket: Some(ticket.clone()) };
-    if let Err(e) = handle.send(attach).await {
+    if let Err(e) = handle.send_attach(hello.client.clone(), mode, owner_bind, ticket.clone()) {
         let _ = tx.send(DaemonFrame::Error { session_id: Some(handle.id.clone()), message: format!("attach: {e}") }).await;
         let _ = tx.send(DaemonFrame::Bye { reason: None }).await;
         let _ = writer.await;
         return;
     }
-    let attach_budget = if handle.lifecycle() == SessionLifecycle::Parked { ATTACH_TIMEOUT_PARKED } else { ATTACH_TIMEOUT };
     let attached = await_attach(&handle, &mut rx, &ticket, attach_budget).await;
+    drop(legacy);
     let (client, snapshot) = match attached {
         AttachAnswer::Attached(client, snapshot) => (client, snapshot),
         AttachAnswer::Refused(message) => {

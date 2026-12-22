@@ -11,8 +11,7 @@ use tokio::sync::broadcast;
 use super::handle::SessionHandle;
 use super::types::{
     deliver, Addressed, AttachMode, AttachSnapshot, AttachTicket, Audience, ClientId, ClientInput, ClientMeta,
-    Envelope, Roster,
-    SessionCommand, SessionEventWire, SessionId, SessionMeta, Subscriber,
+    Envelope, Roster, SessionCommand, SessionEventWire, SessionId, SessionMeta, Subscriber,
 };
 use super::view::RuntimeView;
 
@@ -309,8 +308,8 @@ pub(crate) async fn await_attach(
             }
         }
     }
-    fn mine(env: Envelope, to: Audience) -> Option<AttachAnswer> {
-        if env.audience != to {
+    fn mine(env: Envelope, to: Option<Audience>) -> Option<AttachAnswer> {
+        if to.is_some_and(|address| env.audience != address) {
             return None;
         }
         match env.event {
@@ -320,7 +319,7 @@ pub(crate) async fn await_attach(
         }
     }
     use broadcast::error::{RecvError, TryRecvError};
-    let to = ticket.audience();
+    let to = handle.external_attach_lock().is_none().then(|| ticket.audience());
     let mut give_up = GiveUp { handle, ticket, taken: false };
     let mut deadline = tokio::time::Instant::now() + budget;
     let mut answering = false;
@@ -371,26 +370,24 @@ impl LocalTransport {
         Self::attach_with(handle, meta, AttachMode::Mirror).await
     }
 
-    /// Attach in-process: sends Attach, awaits the Attached envelope
-    /// (bounded 5 s), returns the transport + snapshot.
+    /// Attach in-process: serialize untagged custom-actor handshakes, then
+    /// send Attach and wait for the snapshot. Built-in actors run concurrently.
     pub async fn attach_with(
         handle: SessionHandle,
         meta: ClientMeta,
         mode: AttachMode,
     ) -> Result<(Self, AttachSnapshot), TransportError> {
+        let legacy = match handle.external_attach_lock() {
+            Some(lock) => Some(tokio::time::timeout(ATTACH_TIMEOUT_PARKED, lock.lock()).await
+                .map_err(|_| TransportError::Protocol("attach queue timed out".into()))?),
+            None => None,
+        };
         // Subscribe BEFORE sending so the Attached reply cannot be missed.
         // The answer is addressed to this Attach's ticket: other attaches
         // may be in flight on the same handle (the daemon's connections).
         let mut rx = handle.subscribe();
         let ticket = AttachTicket::new();
-        handle
-            .send(SessionCommand::Attach {
-                client: meta,
-                mode,
-                owner: None,
-                ticket: Some(ticket.clone()),
-            })
-            .await?;
+        handle.send_attach(meta, mode, None, ticket.clone())?;
 
         let timeout = if handle.lifecycle() == super::types::SessionLifecycle::Parked {
             ATTACH_TIMEOUT_PARKED
@@ -404,6 +401,7 @@ impl LocalTransport {
             AttachAnswer::TimedOut => return Err(TransportError::Protocol("attach timed out".into())),
             AttachAnswer::Lost => return Err(TransportError::Protocol("attach: the answer was lost".into())),
         };
+        drop(legacy);
         let meta = snapshot.meta.clone();
         Ok((
             Self {
@@ -622,6 +620,31 @@ mod tests {
         m
     }
 
+    /// A 0.13.0 custom actor receives Addressed and replies without tickets.
+    /// Two transports must not both accept the first broadcast refusal.
+    #[tokio::test]
+    async fn custom_actor_attach_replies_remain_unambiguous() {
+        use crate::session::handle::echo;
+        let id = SessionId::from("custom");
+        let (handle, mut ep) = SessionHandle::new(echo::meta_for(&id), echo::view_for());
+        let first = LocalTransport::attach(handle.clone(), ClientMeta::new(ClientKind::Tui));
+        let second = LocalTransport::attach(handle.clone(), ClientMeta::new(ClientKind::Attach));
+        let actor = async {
+            for seq in 0..2 {
+                let Addressed { from: None, cmd: SessionCommand::Attach { client, mode: _, owner: None } } =
+                    ep.cmd_rx.recv().await.unwrap() else { panic!("expected a host attach") };
+                tokio::task::yield_now().await;
+                assert!(ep.cmd_rx.is_empty());
+                let message = format!("{:?}", client.kind);
+                let reply = SessionEventWire::AttachRefused { message };
+                ep.events.send(Envelope::new(id.clone(), seq, chrono::Utc::now(), reply)).unwrap();
+            }
+        };
+        let (a, b, ()) = tokio::join!(first, second, actor);
+        assert!(matches!(a, Err(TransportError::Refused(m)) if m == "Tui"));
+        assert!(matches!(b, Err(TransportError::Refused(m)) if m == "Attach"));
+    }
+
     /// #457: a waiter takes the answer to its own Attach. `b` subscribed
     /// before `a`'s answer was emitted, so that answer is the first one on
     /// its stream; it is another client's id and a snapshot built for
@@ -634,14 +657,7 @@ mod tests {
         assert!(snap_a.display_tail.is_none(), "a full client's snapshot");
 
         let ticket = AttachTicket::new();
-        handle
-            .send(SessionCommand::Attach {
-                client: digest_meta(),
-                mode: AttachMode::Mirror,
-                owner: None,
-                ticket: Some(ticket.clone()),
-            })
-            .await
+        handle.send_attach(digest_meta(), AttachMode::Mirror, None, ticket.clone())
             .unwrap();
         let AttachAnswer::Attached(b, snap_b) = await_attach(&handle, &mut rx_b, &ticket, ATTACH_TIMEOUT).await else {
             panic!("b's attach is answered");
@@ -697,14 +713,7 @@ mod tests {
 
         // b's own Attach gets its own refusal.
         let ticket_b = AttachTicket::new();
-        handle
-            .send(SessionCommand::Attach {
-                client: digest_meta(),
-                mode: AttachMode::Mirror,
-                owner: None,
-                ticket: Some(ticket_b.clone()),
-            })
-            .await
+        handle.send_attach(digest_meta(), AttachMode::Mirror, None, ticket_b.clone())
             .unwrap();
         assert!(matches!(await_attach(&handle, &mut rx_b, &ticket_b, ATTACH_TIMEOUT).await, AttachAnswer::Refused(_)));
         assert!(ticket_b.is_sent() && ticket_b.client().is_none(), "a refusal is marked sent and names no client");
@@ -721,14 +730,7 @@ mod tests {
         assert!(gone.abandon());
         assert!(!gone.answer(Some(ClientId(1))), "abandoned first: never answered");
         assert_eq!(gone.client(), None);
-        handle
-            .send(SessionCommand::Attach {
-                client: ClientMeta::new(ClientKind::Tui),
-                mode: AttachMode::Mirror,
-                owner: None,
-                ticket: Some(gone),
-            })
-            .await
+        handle.send_attach(ClientMeta::new(ClientKind::Tui), AttachMode::Mirror, None, gone)
             .unwrap();
         // The next attach is the session's first client.
         let (t, _) = LocalTransport::attach(handle.clone(), ClientMeta::new(ClientKind::Tui)).await.unwrap();
@@ -754,14 +756,7 @@ mod tests {
     async fn answered_unread(handle: &SessionHandle) -> (AttachTicket, ClientId) {
         let mut watch = handle.subscribe();
         let ticket = AttachTicket::new();
-        handle
-            .send(SessionCommand::Attach {
-                client: ClientMeta::new(ClientKind::Tui),
-                mode: AttachMode::Mirror,
-                owner: None,
-                ticket: Some(ticket.clone()),
-            })
-            .await
+        handle.send_attach(ClientMeta::new(ClientKind::Tui), AttachMode::Mirror, None, ticket.clone())
             .unwrap();
         loop {
             if let SessionEventWire::ClientJoined { client, .. } = watch.recv().await.unwrap().event {

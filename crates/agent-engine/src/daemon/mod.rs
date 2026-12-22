@@ -182,10 +182,6 @@ pub struct DaemonOpts {
     pub runtime_dir: Option<PathBuf>,
     /// Test seam / A1 hook: how `Attach::Create` builds a session.
     pub factory: Option<SessionFactory>,
-    /// `--disable-plugin NAME` (repeatable): plugins this launch does not
-    /// load ([`crate::extensions::launch_disabled`]). Forwarded to a
-    /// detached child; a reload keeps it.
-    pub disabled_plugins: Vec<String>,
 }
 
 impl DaemonOpts {
@@ -253,7 +249,6 @@ impl DaemonState {
             pid: std::process::id(),
             uptime_s: self.uptime_s(),
             sessions: self.live_sessions().len(),
-            disabled_plugins: crate::extensions::launch_disabled::names(),
         }
     }
 
@@ -734,12 +729,17 @@ fn daemon_launch(
     }
 }
 
+/// Spawn without per-launch plugin exclusions (0.13.0 API).
+pub fn spawn_detached(opts: &DaemonOpts) -> anyhow::Result<u32> {
+    spawn_detached_with_plugins(opts, &[])
+}
+
 /// Parent side: `current_exe daemon --foreground …` in its own session
 /// (`setsid`), stdout → null, stderr → pipe; waits ≤ [`SPAWN_READY_TIMEOUT`]
 /// (15 s: the daemon's ≤ 10 s extension wait plus margin) for `R` on the
 /// ready pipe. EOF before `R` = child died → error with its stderr tail.
 #[cfg(unix)]
-pub fn spawn_detached(opts: &DaemonOpts) -> anyhow::Result<u32> {
+pub fn spawn_detached_with_plugins(opts: &DaemonOpts, disabled_plugins: &[String]) -> anyhow::Result<u32> {
     use std::io::Read;
     use std::os::unix::process::CommandExt;
 
@@ -759,7 +759,7 @@ pub fn spawn_detached(opts: &DaemonOpts) -> anyhow::Result<u32> {
     if opts.allow_legacy_mcp {
         cmd_args.push("--allow-legacy-mcp".into());
     }
-    cmd_args.extend(disable_plugin_args(&opts.disabled_plugins));
+    cmd_args.extend(disable_plugin_args(disabled_plugins));
     // Scope wrapping execs in place: PID, ready FD and stdio remain intact.
     // Separate scopes do not protect against ancestor/global OOM.
     let mut effective_env = crate::process_scope::inherited_env();
@@ -888,7 +888,7 @@ pub fn spawn_detached(opts: &DaemonOpts) -> anyhow::Result<u32> {
 /// is set is the pipe's EOF-before-`R`) and a hidden-console, own-group,
 /// job-breakaway spawn instead of `setsid` ([`win::spawn_detached`]).
 #[cfg(windows)]
-pub fn spawn_detached(opts: &DaemonOpts) -> anyhow::Result<u32> {
+pub fn spawn_detached_with_plugins(opts: &DaemonOpts, disabled_plugins: &[String]) -> anyhow::Result<u32> {
     let exe = std::env::current_exe()?;
     let mut cmd_args: Vec<std::ffi::OsString> = vec!["daemon".into(), "--foreground".into()];
     if let Some(p) = &opts.profile {
@@ -903,7 +903,7 @@ pub fn spawn_detached(opts: &DaemonOpts) -> anyhow::Result<u32> {
     if opts.allow_legacy_mcp {
         cmd_args.push("--allow-legacy-mcp".into());
     }
-    cmd_args.extend(disable_plugin_args(&opts.disabled_plugins));
+    cmd_args.extend(disable_plugin_args(disabled_plugins));
     let mut effective_env = crate::process_scope::inherited_env();
     crate::process_scope::set_env(&mut effective_env, "SYNAPS_DAEMON", "1");
     effective_env.retain(|(k, _)| k != READY_FD_ENV && k != READY_EVENT_ENV);
@@ -1064,6 +1064,11 @@ pub fn disable_plugin_args(names: &[String]) -> Vec<std::ffi::OsString> {
 /// discovery → wait for SIGTERM/SIGINT (Windows: Ctrl+C, Ctrl+Break, console
 /// close)/Shutdown frame/idle.
 pub async fn run_foreground(opts: DaemonOpts) -> anyhow::Result<()> {
+    run_foreground_with_plugins(opts, &[]).await
+}
+
+/// Like [`run_foreground`], with launch-only `--disable-plugin` names.
+pub async fn run_foreground_with_plugins(opts: DaemonOpts, disabled_plugins: &[String]) -> anyhow::Result<()> {
     if !enabled() {
         anyhow::bail!("{DISABLED_NOTICE} (exit {EXIT_REFUSED})");
     }
@@ -1074,7 +1079,7 @@ pub async fn run_foreground(opts: DaemonOpts) -> anyhow::Result<()> {
     reload::take_over_from_env(&opts.paths())?;
     // --disable-plugin: set before the host boot below registers skills or
     // discovers extensions.
-    crate::extensions::launch_disabled::set(&opts.disabled_plugins);
+    crate::extensions::launch_disabled::set(disabled_plugins);
     // Background MCP discovery: a hung/dead MCP server must never delay the
     // ready byte (the spawner waits only SPAWN_READY_TIMEOUT).
     let host = EngineHost::boot_and_install(crate::HostOpts {

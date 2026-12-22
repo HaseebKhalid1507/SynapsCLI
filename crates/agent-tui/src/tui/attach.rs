@@ -513,10 +513,10 @@ pub async fn run_attached(mut opts: AttachOpts) -> Result<()> {
     // deserialize with an empty list. Never persist these transient names.
     let plugins = attach_plugins_enabled();
     let launch_disabled = if plugins {
-        conn.ping()
+        conn.ping_with_plugins()
             .await
             .map_err(|e| cfg_err(format!("read daemon plugin exclusions: {e}")))?
-            .disabled_plugins
+            .1
     } else {
         Vec::new()
     };

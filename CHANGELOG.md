@@ -21,9 +21,7 @@ and the model picker adds Claude Opus and Sonnet 5.6 and GPT-6.3 Astra.
 - **Extensions:** a `before_message` part marked `"forget": true` now
   accompanies its message once, not every tool round. Only use a saved
   part for content that belongs in persistent history.
-- **Rust consumers:** the public API has source-breaking changes, including
-  `SessionCommand::Attach` and `Audience`. The daemon and extension
-  protocols remain at versions 3 and 1. See the
+- **Daemon and extension protocols** remain at versions 3 and 1. See the
   [0.13.1 upgrade guide](https://github.com/HaseebKhalid1507/SynapsCLI/blob/v0.13.1/docs/upgrading/0.13.1.md)
   for migration steps, including the Windows hand-off.
 
@@ -38,7 +36,8 @@ and the model picker adds Claude Opus and Sonnet 5.6 and GPT-6.3 Astra.
 
 - **Daemon clients** can read the startup config path and selected memory
   backend from `Welcome.config_path` and `Welcome.memory_backend` (#453).
-  Older daemons omit these fields.
+  Older daemons omit these fields. Rust clients can read them from
+  `Connected::startup`.
 
 - `synaps daemon --disable-plugin NAME` (#481, repeatable) starts the daemon
   without one plugin for this launch only, as if it were in
@@ -77,10 +76,6 @@ and the model picker adds Claude Opus and Sonnet 5.6 and GPT-6.3 Astra.
 - **GPT-6.2 Astra defaults to low reasoning**, as the live Codex catalog
   says (was medium). GPT-5.6 Sol is priced at $5 / $30 now that its
   promotional price has ended.
-- **Rust API:** `SessionCommand::Attach` has a new `ticket` field (use
-  `ticket: None` in ordinary constructors) and `Audience` has a new
-  `Attach` variant. See the upgrade guide for changes to `Welcome`, `Pong`,
-  the Codex helper, stream cancellation and `purge_arenas()`.
 
 ### Fixed
 

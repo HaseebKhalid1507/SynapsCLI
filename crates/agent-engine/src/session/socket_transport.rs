@@ -74,6 +74,7 @@ pub struct Connected {
     writer: mpsc::Sender<ClientFrame>,
     writer_task: tokio::task::JoinHandle<()>,
     pub welcome: Welcome,
+    pub startup: DaemonStartup,
     /// Remembered for `reconnect`.
     path: PathBuf,
     hello: Hello,
@@ -86,8 +87,6 @@ pub struct Pong {
     pub pid: u32,
     pub uptime_s: u64,
     pub sessions: usize,
-    /// `--disable-plugin` names (empty: none, or a daemon that predates it).
-    pub disabled_plugins: Vec<String>,
 }
 
 /// What `synaps auth state` got from the daemon.
@@ -217,24 +216,24 @@ impl Connected {
             .send(ClientFrame::Hello(hello))
             .await
             .map_err(|_| TransportError::Closed)?;
-        let frame = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(&mut reader, &mut buf))
+        let reply = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame_as::<ControlReply>(&mut reader, &mut buf))
             .await
             .map_err(|_| TransportError::Protocol("handshake timed out".into()))??;
+        let ControlReply { frame, startup, .. } = reply.ok_or(TransportError::Closed)?;
         match frame {
-            Some(DaemonFrame::Welcome(welcome)) => {
+            DaemonFrame::Welcome(welcome) => {
                 if welcome.protocol_version != client_version {
                     return Err(TransportError::Version { client: client_version, daemon: welcome.protocol_version });
                 }
-                Ok(Self { reader, writer, writer_task, welcome, path: path.to_path_buf(), hello: hello_copy, buf, req: 0 })
+                Ok(Self { reader, writer, writer_task, welcome, startup, path: path.to_path_buf(), hello: hello_copy, buf, req: 0 })
             }
-            Some(DaemonFrame::Refused { reason: RefuseReason::Version { daemon_version, .. }, .. }) => {
+            DaemonFrame::Refused { reason: RefuseReason::Version { daemon_version, .. }, .. } => {
                 Err(TransportError::Version { client: client_version, daemon: daemon_version })
             }
-            Some(DaemonFrame::Refused { reason, message }) => {
+            DaemonFrame::Refused { reason, message } => {
                 Err(TransportError::Protocol(format!("refused ({reason:?}): {message}")))
             }
-            Some(other) => Err(TransportError::Protocol(format!("expected welcome, got {other:?}"))),
-            None => Err(TransportError::Closed),
+            other => Err(TransportError::Protocol(format!("expected welcome, got {other:?}"))),
         }
     }
 
@@ -247,9 +246,19 @@ impl Connected {
     }
 
     pub async fn ping(&mut self) -> Result<Pong, TransportError> {
-        match self.request(ClientFrame::Ping).await? {
-            DaemonFrame::Pong { pid, uptime_s, sessions, disabled_plugins } => {
-                Ok(Pong { pid, uptime_s, sessions, disabled_plugins })
+        self.ping_with_plugins().await.map(|(pong, _)| pong)
+    }
+
+    /// Read per-launch exclusions without extending the public `Pong` literal.
+    pub async fn ping_with_plugins(&mut self) -> Result<(Pong, Vec<String>), TransportError> {
+        self.writer.send(ClientFrame::Ping).await.map_err(|_| TransportError::Closed)?;
+        let reply = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame_as::<ControlReply>(&mut self.reader, &mut self.buf))
+            .await
+            .map_err(|_| TransportError::Protocol("reply timed out".into()))??
+            .ok_or(TransportError::Closed)?;
+        match reply.frame {
+            DaemonFrame::Pong { pid, uptime_s, sessions } => {
+                Ok((Pong { pid, uptime_s, sessions }, reply.disabled_plugins))
             }
             other => Err(TransportError::Protocol(format!("expected pong, got {other:?}"))),
         }
@@ -285,12 +294,10 @@ impl Connected {
         }
     }
 
-    /// `Purge` → the daemon runs `memstat::purge_arenas()`; replies `Pong`.
+    /// `Purge` → the daemon runs `memstat::try_purge_arenas()`; replies `Pong`.
     pub async fn purge(&mut self) -> Result<Pong, TransportError> {
         match self.request(ClientFrame::Purge).await? {
-            DaemonFrame::Pong { pid, uptime_s, sessions, disabled_plugins } => {
-                Ok(Pong { pid, uptime_s, sessions, disabled_plugins })
-            }
+            DaemonFrame::Pong { pid, uptime_s, sessions } => Ok(Pong { pid, uptime_s, sessions }),
             DaemonFrame::Error { message, .. } => Err(TransportError::Protocol(message)),
             other => Err(TransportError::Protocol(format!("expected pong, got {other:?}"))),
         }
@@ -824,8 +831,12 @@ impl SocketTransport {
     // ── control fast path helpers (fresh connection each) ──
 
     pub async fn ping(path: &Path) -> Result<Pong, TransportError> {
+        Self::ping_with_plugins(path).await.map(|(pong, _)| pong)
+    }
+
+    pub async fn ping_with_plugins(path: &Path) -> Result<(Pong, Vec<String>), TransportError> {
         let mut c = Connected::connect(path, Hello::new(ClientKind::Attach)).await?;
-        let p = c.ping().await;
+        let p = c.ping_with_plugins().await;
         c.bye().await;
         p
     }
@@ -1297,11 +1308,9 @@ mod tests {
                         daemon_build: String::new(),
                         features: Vec::new(),
                         boot_id: String::new(),
-                        config_path: None,
-                        memory_backend: None,
                     })
                 }
-                ClientFrame::Ping => DaemonFrame::Pong { pid: 1, uptime_s: 0, sessions: 0, disabled_plugins: Vec::new() },
+                ClientFrame::Ping => DaemonFrame::Pong { pid: 1, uptime_s: 0, sessions: 0 },
                 ClientFrame::Attach(_) => DaemonFrame::Attached(AttachedWire::new(
                     ClientId(7),
                     AttachSnapshot {
@@ -1666,8 +1675,6 @@ mod tests {
                 daemon_build: String::new(),
                 features: Vec::new(),
                 boot_id: String::new(),
-                config_path: None,
-                memory_backend: None,
             });
             w.write_all(encode_line(&welcome).unwrap().as_bytes()).await.unwrap();
             line.clear();
@@ -1709,8 +1716,6 @@ mod tests {
                 daemon_build: String::new(),
                 features: Vec::new(),
                 boot_id: String::new(),
-                config_path: None,
-                memory_backend: None,
             });
             w.write_all(encode_line(&welcome).unwrap().as_bytes())
                 .await
@@ -1752,8 +1757,6 @@ mod tests {
             daemon_build: String::new(),
             features,
             boot_id: String::new(),
-            config_path: None,
-            memory_backend: None,
         });
         w.write_all(encode_line(&welcome).unwrap().as_bytes()).await.unwrap();
         let mut sent = Vec::new();

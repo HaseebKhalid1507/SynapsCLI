@@ -130,6 +130,13 @@ pub fn codex_static_capability(model_id: &str) -> Option<ReasoningSupport> {
     })
 }
 
+/// Exact 6.2 identity (0.13.0 API). For request behavior, use
+/// [`has_gpt_6_2_quirks`], which also covers 6.3 Astra.
+pub fn is_gpt_6_2_model(model: &str) -> bool {
+    let id = model.strip_prefix("openai-codex/").unwrap_or(model);
+    matches!(id, "gpt-6.2-sol" | "gpt-6.2-astra")
+}
+
 /// Models with the GPT-6.2 request quirks: GPT-6.2 and GPT-6.3-Astra (bare
 /// id or `openai-codex/`-qualified, exact ids only). Their API rejects
 /// `reasoning.effort: none` (use `low` for none/minimal) and appends the
@@ -139,7 +146,7 @@ pub fn codex_static_capability(model_id: &str) -> Option<ReasoningSupport> {
 /// turns until the instructions moved into the input.
 pub fn has_gpt_6_2_quirks(model: &str) -> bool {
     let id = model.strip_prefix("openai-codex/").unwrap_or(model);
-    matches!(id, "gpt-6.3-astra" | "gpt-6.2-sol" | "gpt-6.2-astra")
+    id == "gpt-6.3-astra" || is_gpt_6_2_model(model)
 }
 
 /// Whether `model_id` must never be sent an effort below `low` (`none` /

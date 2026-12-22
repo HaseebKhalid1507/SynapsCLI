@@ -79,7 +79,7 @@ fn res(r: &memstat::MallctlResult) -> &str {
 
 /// `arena.<all>.purge` and one ladder line at `stage`.
 pub fn purge_arenas(stage: &'static str) {
-    match memstat::purge_arenas() {
+    match memstat::try_purge_arenas() {
         Ok(()) => memstat::ladder(stage, &""),
         Err(e) => memstat::ladder(stage, &format_args!("purge_err={e:?}")),
     }
@@ -165,7 +165,7 @@ impl IdlePurge {
                 let n = self.delay.map(|d| d.as_secs()).unwrap_or(0);
                 memstat::ladder("idle+N", &format_args!("n={n}"));
                 purge_arenas("purged");
-            } else if let Err(e) = memstat::purge_arenas() {
+            } else if let Err(e) = memstat::try_purge_arenas() {
                 memstat::ladder("purge", &format_args!("purge_err={e:?}"));
             }
         }
