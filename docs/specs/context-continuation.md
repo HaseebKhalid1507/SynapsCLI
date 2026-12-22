@@ -86,15 +86,18 @@ The 2/3-of-pressure ceiling caps only *optional* retention. The mandatory set
 rollover thresholds. That case is not handled by selection: hard admission
 still refuses a request that does not fit, and a successor that cannot shrink
 by more than 1,024 tokens is reported as an unproductive rollover and deferred
-(item 3), so it does not loop.
+(item 3), so it does not loop. A rollover whose archive cannot be saved is
+deferred the same way: the history is unchanged, the turn goes on, and the
+rollover is tried again after the same cooldown. At hard capacity or a time
+checkpoint a failed archive still ends the turn, with the history kept.
 
 User-facing pressure notices show only the estimated token count, not internal
 phase names or task-planning instructions. `/context status` reports the
 configured capacity, current window, and effective thresholds.
 
 Auto mode alone is not a pressure signal. Model advisories are request-local and
-sent only when the current state changes (preparation, bounded finish, or an
-unproductive rollover), not on every tool round. The one exception is a due
+sent only when the current state changes (preparation, bounded finish, an
+unproductive rollover, or a failed archive), not on every tool round. The one exception is a due
 rollover waiting on workers: that reminder rides every deferred round, because a
 single notice scrolls out of attention while the wait goes on. UI notices stay
 edge-triggered. Normal/disabled assessments and committed rollovers clear stale
