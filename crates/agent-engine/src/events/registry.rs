@@ -313,11 +313,14 @@ fn write_registration(reg: &SessionRegistration, dir: &std::path::Path) -> Resul
             if !meta.file_type().is_file() {
                 return Err("not a regular session card".into());
             }
-            let old: SessionRegistration =
-                serde_json::from_str(&std::fs::read_to_string(&path).map_err(|e| e.to_string())?)
-                    .map_err(|e| e.to_string())?;
-            if !valid_card(&path, &old) || old.session_id != reg.session_id {
-                return Err("refusing to replace a foreign session card".into());
+            let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+            // A power cut can leave a card with no data. It names no session, so it is replaced.
+            if !text.trim_matches('\0').is_empty() {
+                let old: SessionRegistration =
+                    serde_json::from_str(&text).map_err(|e| e.to_string())?;
+                if !valid_card(&path, &old) || old.session_id != reg.session_id {
+                    return Err("refusing to replace a foreign session card".into());
+                }
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -337,6 +340,8 @@ fn write_registration(reg: &SessionRegistration, dir: &std::path::Path) -> Resul
     let result = (|| {
         let mut file = options.open(&tmp)?;
         file.write_all(json.as_bytes())?;
+        // Without this a power cut after the rename can leave an empty card.
+        file.sync_all()?;
         drop(file);
         std::fs::rename(&tmp, &path)
     })();
@@ -830,6 +835,26 @@ mod tests {
 
     fn dir_buf(tmp: &TempDir) -> PathBuf {
         tmp.path().to_path_buf()
+    }
+
+    /// A power cut left a card with no data, and the session could not start again.
+    #[test]
+    fn a_card_with_no_data_is_replaced_and_a_foreign_one_is_not() {
+        let tmp = tmp_registry();
+        let path = tmp.path().join("lost.json");
+        let reg = make_reg("lost", None, std::process::id());
+        for lost in ["", "\0\0\0\0"] {
+            std::fs::write(&path, lost).unwrap();
+            register_session_in(&reg, tmp.path()).unwrap();
+            let card = std::fs::read_to_string(&path).unwrap();
+            let card: SessionRegistration = serde_json::from_str(&card).unwrap();
+            assert_eq!(card.session_id, "lost");
+        }
+        for foreign in ["{", " ", "notes"] {
+            std::fs::write(&path, foreign).unwrap();
+            assert!(register_session_in(&reg, tmp.path()).is_err(), "{foreign:?}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), foreign);
+        }
     }
 
     #[test]
