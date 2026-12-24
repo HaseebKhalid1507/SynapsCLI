@@ -558,6 +558,8 @@ async fn crash_after_a_tool_round_keeps_the_round_and_the_partial_reply() {
 
 /// A crash while a command runs: the call itself can't be kept, so the
 /// history names its tool, and the agent knows that it may have started.
+/// Needs `bash`: without it the call fails at once and nothing is running.
+#[cfg(feature = "command-exec")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn crash_while_a_tool_runs_leaves_a_note_that_names_it() {
