@@ -318,6 +318,7 @@ mod tests {
         TurnDraft {
             base_len,
             partial_text: "partial".into(),
+            tools: Vec::new(),
         }
     }
 

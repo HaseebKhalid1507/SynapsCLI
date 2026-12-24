@@ -82,7 +82,7 @@ pub(crate) struct TurnDraftState {
     /// Text streamed in the in-flight response so far.
     text: String,
     /// Tools the in-flight response has called (complete `ToolUse`s), which
-    /// may be running. Not persisted.
+    /// may be running. Persisted at once: a crash cuts them too.
     tools: Vec<String>,
     /// Changed since the last flush.
     dirty: bool,
@@ -3249,8 +3249,8 @@ impl SessionActor {
 
     fn turn_draft_reset_text(&mut self) {
         let d = &mut self.turn_draft;
-        d.tools.clear();
-        if !d.text.is_empty() {
+        if !d.text.is_empty() || !d.tools.is_empty() {
+            d.tools.clear();
             d.text.clear();
             d.dirty = true;
         }
@@ -3289,7 +3289,9 @@ impl SessionActor {
                 self.turn_draft_reset_text()
             }
             crate::LlmEvent::ToolUse { tool_name, .. } => {
-                self.turn_draft.tools.push(tool_name.clone())
+                self.turn_draft.tools.push(tool_name.clone());
+                self.turn_draft.dirty = true;
+                self.flush_turn_draft();
             }
             _ => {}
         }
@@ -3316,6 +3318,7 @@ impl SessionActor {
             agent_core::core::session_draft::TurnDraft {
                 base_len: self.turn_draft.base_len,
                 partial_text: self.turn_draft.text.clone(),
+                tools: self.turn_draft.tools.clone(),
             },
         );
     }
