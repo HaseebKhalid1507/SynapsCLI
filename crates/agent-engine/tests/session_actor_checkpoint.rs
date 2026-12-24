@@ -556,6 +556,38 @@ async fn crash_after_a_tool_round_keeps_the_round_and_the_partial_reply() {
     end(&mut b).await;
 }
 
+/// A crash while a command runs: the call itself can't be kept, so the
+/// history names its tool, and the agent knows that it may have started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn crash_while_a_tool_runs_leaves_a_note_that_names_it() {
+    let _h = Home::new();
+    let round = sse_read_round("toolu_b1")
+        .replace("\"name\":\"read\"", "\"name\":\"bash\"")
+        .replace("path", "command")
+        .replace("/nonexistent/synaps-checkpoint-fixture", "sleep 30");
+    let bodies: &'static [&'static str] = Box::leak(Box::new([&*round.leak(), SSE_PREFIX]));
+    let (url, _) = stub_seq_endless_last(bodies).await;
+    std::env::set_var("SYNAPS_ANTHROPIC_BASE_URL", &url);
+    let host = host().await;
+    let handle = host.create_session(persist_cfg()).await.unwrap();
+    let id = handle.journal_id();
+    let (mut a, _) = LocalTransport::attach(handle.clone(), ClientMeta::new(ClientKind::Test))
+        .await
+        .unwrap();
+    a.send(submit("run it")).await.unwrap();
+    draft_until(&id, |d| d.is_some_and(|d| d.base_len == 1 && d.tools == ["bash"])).await;
+    crash_mid_turn(&mut a, &handle, &id).await;
+
+    let (mut b, snap) = continue_session(&host, &id).await;
+    let msgs = &snap.conversation.api_messages;
+    let texts: Vec<String> = msgs.iter().map(text).collect();
+    assert_eq!(texts.len(), 3, "{msgs:#?}");
+    assert!(texts[1].contains("`bash` was running. It may have already started"), "{texts:?}");
+    assert_eq!(texts[2], InterruptReason::Crash.marker());
+    end(&mut b).await;
+}
+
 /// `/resume` into a session that crashed mid-turn recovers it the same way
 /// (it now takes the session lock first, as NewSession does).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -740,6 +772,7 @@ async fn stale_draft_of_a_completed_turn_is_just_removed() {
         &TurnDraft {
             base_len: 1,
             partial_text: "hi".into(),
+            tools: Vec::new(),
         },
     )
     .unwrap();
