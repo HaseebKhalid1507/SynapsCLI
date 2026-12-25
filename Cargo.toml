@@ -79,6 +79,8 @@ clap_complete = "4.5.67"
 agent-engine = { workspace = true, features = ["testing"] }
 serial_test = "3.4.0"
 tempfile = "3"
+# tests/sdk_contract.rs: the SDK against the real protocol and a real daemon.
+synaps-agent-sdk = { path = "crates/synaps-sdk" }
 rcgen = { version = "0.14", default-features = true }
 
 [lib]
@@ -133,7 +135,7 @@ tikv-jemallocator = { version = "0.6", features = ["background_threads"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
 
 [workspace]
-members = ["crates/agent-core", "crates/agent-engine", "crates/agent-tui"]
+members = ["crates/agent-core", "crates/agent-engine", "crates/agent-tui", "crates/synaps-sdk"]
 resolver = "2"
 
 [workspace.package]
