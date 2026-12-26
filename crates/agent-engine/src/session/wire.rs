@@ -106,6 +106,10 @@ pub const FEATURE_CACHE_EXPIRY: &str = "cache_expiry";
 /// error, so a client checks this first and asks for a reload instead.
 pub const FEATURE_INTERACTIVE_PLUGIN_COMMANDS: &str = "interactive_plugin_commands";
 
+/// `Welcome.features` entry: this daemon answers `SessionQuery::AuthStatus`
+/// and the three code sign-in queries (`AuthLoginStart`/`Status`/`Cancel`).
+pub const FEATURE_AUTH_CODE_LOGIN: &str = "auth_code_login";
+
 /// `CatalogPage.limit` when absent, and its ceiling.
 pub const CATALOG_PAGE_DEFAULT_LIMIT: u32 = 50;
 pub const CATALOG_PAGE_MAX_LIMIT: u32 = 200;
@@ -129,6 +133,7 @@ pub fn daemon_features() -> Vec<String> {
         FEATURE_PROMPT_OUTCOME.to_string(),
         FEATURE_CACHE_EXPIRY.to_string(),
         FEATURE_INTERACTIVE_PLUGIN_COMMANDS.to_string(),
+        FEATURE_AUTH_CODE_LOGIN.to_string(),
     ]
 }
 /// Exact-match policy today (`min == max == PROTOCOL_VERSION`).

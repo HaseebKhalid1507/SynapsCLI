@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- **Code sign-in for `openai-codex` over the daemon socket**: a daemon client can read the sign-in
+  status and start, follow and cancel a device code sign-in (`auth_code_login`; see
+  [credential resolution](docs/providers/credential-resolution.md#5-code-sign-in-over-the-daemon-socket-openai-codex)).
+
 ## [0.13.1] — 2026-12-21
 
 Several clients can now reconnect to the same session at once without

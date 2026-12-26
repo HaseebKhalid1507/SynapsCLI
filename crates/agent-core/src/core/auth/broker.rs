@@ -2144,6 +2144,14 @@ impl LocalBroker {
         self
     }
 
+    /// Test seam: as above, for Codex token refreshes.
+    #[doc(hidden)]
+    pub fn with_openai_codex_token_url_for_tests(mut self, url: impl Into<String>) -> Self {
+        self.refresh_endpoints =
+            std::mem::take(&mut self.refresh_endpoints).with_openai_codex_token_url_for_tests(url);
+        self
+    }
+
     /// Capacity-based selection for `provider` regardless of the configured
     /// selector (used by the broker daemon when a remote client's own policy
     /// is `auto`). Fails closed like [`access_token_pinned_for`].

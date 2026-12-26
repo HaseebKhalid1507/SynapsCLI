@@ -4866,8 +4866,16 @@ impl SessionActor {
         if let SessionQuery::CacheExpiry = query {
             return self.ask_cache_expiry(from, id);
         }
-        // Status/View never wake a parked session (the idle probe must not).
-        if self.is_parked() {
+        // Status/View never wake a parked session (the idle probe must not),
+        // and neither do the sign-in queries (`session::auth_query`).
+        let is_auth = matches!(
+            query,
+            SessionQuery::AuthStatus { .. }
+                | SessionQuery::AuthLoginStart { .. }
+                | SessionQuery::AuthLoginStatus { .. }
+                | SessionQuery::AuthLoginCancel { .. }
+        );
+        if self.is_parked() && !is_auth {
             let value = match query {
                 SessionQuery::Status => serde_json::json!({
                     "session": self.journal_id_now(),
@@ -4975,6 +4983,10 @@ impl SessionActor {
                     "should_compact": a.should_compact(),
                 })
             }
+            SessionQuery::AuthStatus { .. }
+            | SessionQuery::AuthLoginStart { .. }
+            | SessionQuery::AuthLoginStatus { .. }
+            | SessionQuery::AuthLoginCancel { .. } => self.auth_answer(from, &query),
             SessionQuery::ContextReport => {
                 use crate::engine::commands::{context_command, CommandResult};
                 match context_command(&self.runtime, Some(&self.conv.api_messages)) {
