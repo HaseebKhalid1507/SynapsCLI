@@ -11,7 +11,7 @@ use super::{
 };
 
 const PROVIDER: &str = "openai-codex";
-const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+pub(super) const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const AUTHORIZE_URL: &str = "https://auth.openai.com/oauth/authorize";
 const TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 const CALLBACK_PORT: u16 = 1455;
@@ -170,9 +170,12 @@ pub(crate) async fn token_request_at(
         .await
         .map_err(|e| RefreshFailure::transport(format!("Token request failed: {}", e)))?;
 
+    let cap = super::kimi_code::MAX_RESPONSE_BODY_BYTES;
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = super::kimi_code::read_body_capped(resp, cap)
+            .await
+            .unwrap_or_default();
         return Err(RefreshFailure::status(
             status.as_u16(),
             // Only the RFC 6749 error fields: a proxy may echo the request,
@@ -185,12 +188,15 @@ pub(crate) async fn token_request_at(
         ));
     }
 
-    resp.json()
+    let bad =
+        |e: String| RefreshFailure::bad_response(format!("Failed to parse token response: {}", e));
+    let body = super::kimi_code::read_body_capped(resp, cap)
         .await
-        .map_err(|e| RefreshFailure::bad_response(format!("Failed to parse token response: {}", e)))
+        .map_err(|e| bad(e.to_string()))?;
+    serde_json::from_str(&body).map_err(|e| bad(e.to_string()))
 }
 
-fn credentials_from_token(
+pub(super) fn credentials_from_token(
     token: CodexTokenResponse,
 ) -> std::result::Result<OAuthCredentials, String> {
     let account_id = extract_account_id(&token.access_token)

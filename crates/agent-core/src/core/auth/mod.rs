@@ -22,6 +22,7 @@ mod browser;
 mod callback;
 pub mod cloud;
 pub mod cloud_login;
+pub mod codex_code_login;
 mod credential_source;
 pub mod github_copilot;
 pub mod google_vertex;
