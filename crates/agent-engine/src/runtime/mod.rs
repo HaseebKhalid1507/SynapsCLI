@@ -1775,6 +1775,11 @@ impl Runtime {
         auth_status_for_source(&self.credential_source, provider)
     }
 
+    /// Whether a broker serves this runtime's credentials.
+    pub(crate) fn uses_remote_credentials(&self) -> bool {
+        self.credential_source.is_remote()
+    }
+
     pub fn http_client(&self) -> &Client {
         &self.client
     }

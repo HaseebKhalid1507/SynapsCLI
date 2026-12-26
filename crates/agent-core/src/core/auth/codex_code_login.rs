@@ -194,6 +194,14 @@ impl CodeLogin {
         }
     }
 
+    /// A sign-in is starting or pending.
+    pub fn is_running(&self) -> bool {
+        let current = self.lock();
+        current
+            .as_ref()
+            .is_some_and(|a| a.status.state.is_running())
+    }
+
     /// `None`: no such sign-in (never started here, or replaced since).
     pub fn status(&self, login_id: &str) -> Option<CodeLoginStatus> {
         self.lock()

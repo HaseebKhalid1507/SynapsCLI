@@ -1688,6 +1688,18 @@ pub enum SessionQuery {
     /// `{provider, source:"remote"}` when a broker serves credentials. Never
     /// carries a token, key, account id or path (auth::local_status).
     AuthStatus { provider: String },
+    /// Start a code sign-in for `provider` (only `openai-codex`) or return the
+    /// running one: `{login_id, provider, state:"starting"}`, at once. One per
+    /// daemon, shared by its sessions, and it outlives the one that asked.
+    /// Refusals: `{error: "not_owner" | "unsupported_provider" |
+    /// "remote_source"}` (`auth::codex_code_login`).
+    AuthLoginStart { provider: String },
+    /// `{login_id, provider, state}`: `starting`, `pending` (with `user_code`,
+    /// `verification_url`, `expires_at_ms`), `signed_in`, `expired`,
+    /// `cancelled` or `failed` (with `reason`); else `{error:"unknown_login"}`.
+    AuthLoginStatus { login_id: String },
+    /// Cancel a running sign-in; answers like [`Self::AuthLoginStatus`].
+    AuthLoginCancel { login_id: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2315,6 +2327,18 @@ mod tests {
             serde_json::to_value(&q).unwrap(),
             serde_json::json!({"query":"auth_status","provider":"openai-codex"})
         );
+    }
+
+    #[test]
+    fn auth_login_query_wire_shapes() {
+        for body in [
+            r#"{"query":"auth_login_start","provider":"openai-codex"}"#,
+            r#"{"query":"auth_login_status","login_id":"abc"}"#,
+            r#"{"query":"auth_login_cancel","login_id":"abc"}"#,
+        ] {
+            let q: SessionQuery = serde_json::from_str(body).unwrap();
+            assert_eq!(serde_json::to_string(&q).unwrap(), body);
+        }
     }
 
     #[test]

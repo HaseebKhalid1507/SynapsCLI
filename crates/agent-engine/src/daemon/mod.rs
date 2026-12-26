@@ -632,6 +632,10 @@ pub async fn daemon_is_idle(state: &DaemonState) -> bool {
     if state.restoring.load(Ordering::SeqCst) {
         return false;
     }
+    // A sign-in continues after the client that asked for it has left.
+    if state.host.code_login_running() {
+        return false;
+    }
     let sessions = state.live_sessions();
     if sessions.iter().any(|h| h.pinned() && h.is_alive()) {
         return false;

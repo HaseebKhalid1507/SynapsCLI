@@ -1068,6 +1068,14 @@ fn feature_needed(cmd: &SessionCommand) -> Option<(&'static str, &'static str)> 
             query: crate::session::SessionQuery::CacheExpiry,
             ..
         } => Some((super::wire::FEATURE_CACHE_EXPIRY, "cache expiry")),
+        SessionCommand::Query {
+            query:
+                crate::session::SessionQuery::AuthStatus { .. }
+                | crate::session::SessionQuery::AuthLoginStart { .. }
+                | crate::session::SessionQuery::AuthLoginStatus { .. }
+                | crate::session::SessionQuery::AuthLoginCancel { .. },
+            ..
+        } => Some((super::wire::FEATURE_AUTH_CODE_LOGIN, "code sign-in")),
         _ => None,
     }
 }
@@ -1883,6 +1891,30 @@ mod tests {
             drop(t);
             assert_eq!(srv.await.unwrap(), sent);
         }
+    }
+
+    #[test]
+    fn sign_in_queries_need_the_daemon_feature() {
+        use crate::session::SessionQuery as Q;
+        let login_id = String::from("abc");
+        for query in [
+            Q::AuthStatus {
+                provider: "openai-codex".into(),
+            },
+            Q::AuthLoginStart {
+                provider: "openai-codex".into(),
+            },
+            Q::AuthLoginStatus {
+                login_id: login_id.clone(),
+            },
+            Q::AuthLoginCancel { login_id },
+        ] {
+            let needed = feature_needed(&SessionCommand::Query { id: 1, query });
+            assert_eq!(needed.map(|n| n.0), Some("auth_code_login"));
+        }
+        assert!(crate::session::wire::daemon_features()
+            .iter()
+            .any(|f| f == "auth_code_login"));
     }
 
     /// A daemon that advertises the feature but grants no owner token: the
