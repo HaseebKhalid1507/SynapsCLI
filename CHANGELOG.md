@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- **Extension guards can fail closed.** A `before_tool_call` subscription
+  with `"on_failure": "block"` blocks the calls it covers when the extension
+  crashes, times out, gives no usable answer, is stopped or never started.
+  The default is `"continue"`, as before. A plugin that is not installed, or
+  is disabled, blocks nothing. A subscription with an unknown key that says
+  `"block"` (a misspelled `on_failure`) now fails to load. See
+  [hooks.md](docs/extensions/hooks.md#manifest-syntax).
+
 ## [0.13.1] — 2026-12-21
 
 Several clients can now reconnect to the same session at once without

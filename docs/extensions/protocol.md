@@ -1115,6 +1115,8 @@ can delay what they report.
 
 After three restart attempts, the extension health becomes `Failed`; subsequent hook calls continue fail-open.
 
+A `before_tool_call` subscription with `"on_failure": "block"` fails closed instead: each of the failures above (malformed answer, crash with a failed respawn, error object), and an extension that is not loaded (from engine boot until it loads, or after it failed to load or reload, until it loads again or the host restarts), blocks the tool call with the reason `guard <extension> didn't answer; the call is blocked`; a timeout blocks it with `guard <extension> didn't answer within 5 s (busy or stopped); the call is blocked`. Requests to one extension are sent one at a time, so the 5 s include waiting behind its own `tool.call` or hook still in progress. See [hooks.md](hooks.md#manifest-syntax).
+
 ### Timeouts
 
 | Scenario               | Timeout | Behavior on expiry                       |

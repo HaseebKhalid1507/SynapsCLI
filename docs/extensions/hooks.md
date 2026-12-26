@@ -28,6 +28,34 @@ blocks or confirms it. It sees `multi_edit`'s own input (`edits[].path`
 per file); see [multi-edit.md](../multi-edit.md#hooks). `after_tool_call`
 filters stay exact.
 
+A guard that must not be bypassed by stopping it:
+
+```json
+{ "hook": "before_tool_call", "on_failure": "block" }
+```
+
+`on_failure` says what happens when the extension does not answer (no reply
+within the 5 s hook timeout, a stopped or crashed process, a failed respawn,
+an error or unreadable answer, or an extension that failed to start):
+`"continue"` (the default) lets the call go ahead; `"block"` blocks it with
+the reason `guard <extension> didn't answer; the call is blocked`, or `guard
+<extension> didn't answer within 5 s (busy or stopped); the call is blocked`
+for a timeout. Calls to one extension are served one at a time, so the 5 s
+include waiting for its own tool calls and hooks still in progress: a guard
+busy with a slow tool call blocks the calls it guards until it is free.
+Respawn is unchanged, so a guard that comes back answers the next call. From
+engine boot, and whenever it is not loaded (it failed to start, load or
+reload, or every extension was stopped for a reload), a `"block"` guard that
+an installed, enabled plugin declares blocks the calls it covers until the
+plugin loads again or the host restarts; a new version that guards less takes
+over only once it has started. A plugin that is not installed, or is disabled,
+blocks nothing. `"block"` is accepted only on
+`before_tool_call`; on any other hook, or with any value but `"block"` or
+`"continue"`, the extension fails to load. So does a subscription with some
+other key that says `"block"`: a misspelled `on_failure`. The refused
+extension does not run, and the misspelled subscription blocks nothing until it
+is fixed. Other unknown keys are ignored.
+
 ## Hook catalog and action matrix
 
 | Hook | Required permission | Tool filter? | Allowed result actions | Purpose |

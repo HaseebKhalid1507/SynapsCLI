@@ -19,9 +19,20 @@ use futures::future::join_all;
 use futures::FutureExt;
 use tokio::sync::RwLock;
 
-use self::events::{HookEvent, HookKind, HookResult};
+use self::events::{HookEvent, HookFailurePolicy, HookKind, HookResult};
 use crate::extensions::manifest::HookMatcher;
 use crate::extensions::permissions::{Permission, PermissionSet};
+
+/// One subscription for [`HookBus::replace`]: the arguments of
+/// [`HookBus::subscribe_with_failure_policy`].
+pub(crate) type Subscription = (
+    HookKind,
+    Arc<dyn crate::extensions::runtime::ExtensionHandler>,
+    Option<String>,
+    Option<HookMatcher>,
+    PermissionSet,
+    HookFailurePolicy,
+);
 
 /// Default timeout for a single hook handler call.
 const HANDLER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -117,7 +128,7 @@ fn accept_context_phase(
 /// builtin `multi_edit`, which changes files the same way: a guard written
 /// before `multi_edit` existed must still block or confirm it. Output
 /// transforms (`after_tool_call`) stay exact; their rewrite is per-format.
-fn tool_filter_matches(filter: &str, ev: &HookEvent) -> bool {
+pub(crate) fn tool_filter_matches(filter: &str, ev: &HookEvent) -> bool {
     let (api, runtime) = (ev.tool_name.as_deref(), ev.tool_runtime_name.as_deref());
     if api == Some(filter) || runtime == Some(filter) {
         return true;
@@ -138,6 +149,8 @@ pub struct HandlerRegistration {
     pub matcher: Option<HookMatcher>,
     /// Permissions granted to this handler's extension.
     pub permissions: PermissionSet,
+    /// What the subscription answers when the handler does not.
+    pub on_failure: HookFailurePolicy,
 }
 
 impl std::fmt::Debug for HookBus {
@@ -323,6 +336,84 @@ impl HookBus {
         matcher: Option<HookMatcher>,
         permissions: PermissionSet,
     ) -> Result<(), String> {
+        self.subscribe_with_failure_policy(
+            kind,
+            handler,
+            tool_filter,
+            matcher,
+            permissions,
+            HookFailurePolicy::Continue,
+        )
+        .await
+    }
+
+    /// [`Self::subscribe`] with the manifest's `on_failure`. `Block` is
+    /// refused for any hook but `before_tool_call`.
+    pub async fn subscribe_with_failure_policy(
+        &self,
+        kind: HookKind,
+        handler: Arc<dyn crate::extensions::runtime::ExtensionHandler>,
+        tool_filter: Option<String>,
+        matcher: Option<HookMatcher>,
+        permissions: PermissionSet,
+        on_failure: HookFailurePolicy,
+    ) -> Result<(), String> {
+        let reg =
+            self.registration(kind, handler, tool_filter, matcher, permissions, on_failure)?;
+        let mut handlers = self.handlers.write().await;
+        handlers.entry(kind).or_default().push(reg);
+        Ok(())
+    }
+
+    /// [`Self::unsubscribe_all`] of `replaced` and
+    /// [`Self::subscribe_with_failure_policy`] of every one of
+    /// `subscriptions` in one write, so an emit snapshot holds the old
+    /// handlers or the new ones, never neither. All or nothing: a refused
+    /// subscription changes nothing.
+    pub(crate) async fn replace(
+        &self,
+        replaced: Option<&str>,
+        subscriptions: Vec<Subscription>,
+    ) -> Result<(), String> {
+        let regs = subscriptions
+            .into_iter()
+            .map(|(kind, handler, tool, matcher, permissions, on_failure)| {
+                let reg = self.registration(kind, handler, tool, matcher, permissions, on_failure);
+                reg.map(|reg| (kind, reg))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        if let Some(id) = replaced {
+            self.next_generation(id);
+        }
+        let mut handlers = self.handlers.write().await;
+        if let Some(id) = replaced {
+            for regs in handlers.values_mut() {
+                regs.retain(|r| r.handler.id() != id);
+            }
+        }
+        for (kind, reg) in regs {
+            handlers.entry(kind).or_default().push(reg);
+        }
+        Ok(())
+    }
+
+    /// The checks [`Self::subscribe_with_failure_policy`] makes.
+    fn registration(
+        &self,
+        kind: HookKind,
+        handler: Arc<dyn crate::extensions::runtime::ExtensionHandler>,
+        tool_filter: Option<String>,
+        matcher: Option<HookMatcher>,
+        permissions: PermissionSet,
+        on_failure: HookFailurePolicy,
+    ) -> Result<HandlerRegistration, String> {
+        if on_failure == HookFailurePolicy::Block && kind != HookKind::BeforeToolCall {
+            return Err(format!(
+                "Extension '{}' hook '{}' cannot use on_failure \"block\": only before_tool_call can block a call its extension did not answer",
+                handler.id(),
+                kind.as_str(),
+            ));
+        }
         if self.is_worker_view() {
             return Err(format!(
                 "Extension '{}' cannot subscribe to a worker's hook view; subscribe to the host bus",
@@ -339,16 +430,13 @@ impl HookBus {
             ));
         }
 
-        let reg = HandlerRegistration {
+        Ok(HandlerRegistration {
             handler,
             tool_filter,
             matcher,
             permissions,
-        };
-
-        let mut handlers = self.handlers.write().await;
-        handlers.entry(kind).or_default().push(reg);
-        Ok(())
+            on_failure,
+        })
     }
 
     /// Emit a hook event to all registered handlers.
@@ -433,7 +521,9 @@ impl HookBus {
             let trace_enabled = extensions_trace_enabled();
             let started_at = trace_enabled.then(Instant::now);
             let call = async {
-                if no_spawn {
+                if reg.on_failure == HookFailurePolicy::Block {
+                    handler.handle_fail_closed(&event_clone, no_spawn).await
+                } else if no_spawn {
                     handler.handle_no_spawn(&event_clone).await
                 } else {
                     handler.handle(&event_clone).await
@@ -597,6 +687,15 @@ impl HookBus {
                             );
                         }
                     }
+                }
+                Err(_timeout) if reg.on_failure == HookFailurePolicy::Block => {
+                    tracing::warn!(
+                        hook = %ev.kind.as_str(),
+                        extension = %reg.handler.id(),
+                        timeout_secs = HANDLER_TIMEOUT.as_secs(),
+                        "Guard hook handler timed out — blocking the call"
+                    );
+                    return reg.on_failure.timed_out(reg.handler.id());
                 }
                 Err(_timeout) => {
                     tracing::warn!(
@@ -936,16 +1035,20 @@ impl HookBus {
 
     /// Remove all handlers for a given extension ID.
     pub async fn unsubscribe_all(&self, extension_id: &str) {
+        self.next_generation(extension_id);
+        let mut handlers = self.handlers.write().await;
+        for regs in handlers.values_mut() {
+            regs.retain(|r| r.handler.id() != extension_id);
+        }
+    }
+
+    fn next_generation(&self, extension_id: &str) {
         *self
             .generations
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .entry(extension_id.to_string())
             .or_insert(0) += 1;
-        let mut handlers = self.handlers.write().await;
-        for regs in handlers.values_mut() {
-            regs.retain(|r| r.handler.id() != extension_id);
-        }
     }
 
     /// Number of registered handlers across all hooks. On a worker view:
@@ -3197,5 +3300,140 @@ mod notify_tests {
         settle().await;
         assert_eq!(listener.calls(), (1, 1));
         assert_eq!(listener.events()[0].data["id"], "mem-1");
+    }
+}
+
+#[cfg(test)]
+mod fail_closed_tests {
+    use super::*;
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A `before_tool_call` handler that never answers (a stopped or hung
+    /// guard), counting its calls.
+    struct Hang {
+        id: &'static str,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl crate::extensions::runtime::ExtensionHandler for Hang {
+        fn id(&self) -> &str {
+            self.id
+        }
+        async fn handle(&self, _event: &HookEvent) -> HookResult {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            std::future::pending().await
+        }
+        async fn shutdown(&self) {}
+    }
+
+    /// Answers `Continue` at once, counting its calls.
+    struct Pass(AtomicUsize);
+
+    #[async_trait]
+    impl crate::extensions::runtime::ExtensionHandler for Pass {
+        fn id(&self) -> &str {
+            "pass"
+        }
+        async fn handle(&self, _event: &HookEvent) -> HookResult {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            HookResult::Continue
+        }
+        async fn shutdown(&self) {}
+    }
+
+    fn hang() -> Arc<Hang> {
+        Arc::new(Hang {
+            id: "policy",
+            calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn intercept() -> PermissionSet {
+        let mut set = PermissionSet::new();
+        set.grant(Permission::ToolsIntercept);
+        set
+    }
+
+    fn call() -> HookEvent {
+        HookEvent::before_tool_call("bash", serde_json::json!({"command": "rm -rf /"}))
+    }
+
+    async fn bus_with(hang: Arc<Hang>, on_failure: HookFailurePolicy) -> (HookBus, Arc<Pass>) {
+        let bus = HookBus::new();
+        bus.subscribe_with_failure_policy(
+            HookKind::BeforeToolCall,
+            hang,
+            None,
+            None,
+            intercept(),
+            on_failure,
+        )
+        .await
+        .unwrap();
+        let later = Arc::new(Pass(AtomicUsize::new(0)));
+        let handler = later.clone();
+        bus.subscribe(HookKind::BeforeToolCall, handler, None, None, intercept())
+            .await
+            .unwrap();
+        (bus, later)
+    }
+
+    /// A guard that fails closed and never answers blocks the call at the
+    /// chain timeout with the fixed reason; the chain ends there.
+    #[tokio::test(start_paused = true)]
+    async fn a_hanging_guard_that_fails_closed_blocks_at_the_chain_timeout() {
+        let hang = hang();
+        let (bus, later) = bus_with(hang.clone(), HookFailurePolicy::Block).await;
+        let started = tokio::time::Instant::now();
+        let result = bus.emit(&call()).await;
+        let waited = started.elapsed();
+        assert_eq!(
+            result,
+            HookResult::block(
+                "guard policy didn't answer within 5 s (busy or stopped); the call is blocked"
+            )
+        );
+        assert!(
+            waited >= HANDLER_TIMEOUT && waited < HANDLER_TIMEOUT + Duration::from_secs(1),
+            "blocked at the hook timeout: {waited:?}"
+        );
+        assert_eq!(hang.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(later.0.load(Ordering::SeqCst), 0, "a block ends the chain");
+    }
+
+    /// The default (fail open) is unchanged: a hanging hook is skipped at
+    /// the timeout and the chain goes on to `Continue`.
+    #[tokio::test(start_paused = true)]
+    async fn a_hanging_fail_open_hook_still_continues() {
+        let hang = hang();
+        let (bus, later) = bus_with(hang.clone(), HookFailurePolicy::Continue).await;
+        assert_eq!(bus.emit(&call()).await, HookResult::Continue);
+        assert_eq!(hang.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(later.0.load(Ordering::SeqCst), 1, "the chain went on");
+    }
+
+    /// Only `before_tool_call` can fail closed.
+    #[tokio::test]
+    async fn the_bus_refuses_block_on_failure_for_any_other_hook() {
+        let bus = HookBus::new();
+        let mut all = intercept();
+        for p in [Permission::LlmContent, Permission::SessionLifecycle] {
+            all.grant(p);
+        }
+        let block = HookFailurePolicy::Block;
+        for kind in [
+            HookKind::AfterToolCall,
+            HookKind::BeforeMessage,
+            HookKind::OnSessionStart,
+        ] {
+            let err = bus
+                .subscribe_with_failure_policy(kind, hang(), None, None, all.clone(), block)
+                .await
+                .expect_err("block refused");
+            assert!(err.contains("before_tool_call"), "{err}");
+        }
+        assert!(bus.is_empty().await);
     }
 }

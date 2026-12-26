@@ -667,6 +667,13 @@ impl InjectPart {
 }
 
 impl HookResult {
+    /// A `Block` with `reason`.
+    pub fn block(reason: impl Into<String>) -> Self {
+        Self::Block {
+            reason: reason.into(),
+        }
+    }
+
     /// A plain saved `Inject` of `content` (the wire's `{"action":"inject",
     /// "content":…}`).
     pub fn inject(content: impl Into<String>) -> Self {
@@ -697,6 +704,51 @@ impl HookResult {
             tool: None,
             modified_input: None,
             modified_by: vec![],
+        }
+    }
+}
+
+/// What a hook subscription answers when its extension cannot (no reply in
+/// time, dead or stopped child, failed start or respawn): the manifest's
+/// `on_failure`. Only `before_tool_call` may fail closed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HookFailurePolicy {
+    /// The call goes ahead (fail open).
+    #[default]
+    Continue,
+    /// The call is blocked (fail closed).
+    Block,
+}
+
+impl HookFailurePolicy {
+    /// The manifest value: `"continue"` or `"block"`; anything else is `None`.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "continue" => Some(Self::Continue),
+            "block" => Some(Self::Block),
+            _ => None,
+        }
+    }
+
+    /// The answer for `extension`'s handler when it did not answer.
+    pub fn unanswered(self, extension: &str) -> HookResult {
+        match self {
+            Self::Continue => HookResult::Continue,
+            Self::Block => HookResult::block(format!(
+                "guard {extension} didn't answer; the call is blocked"
+            )),
+        }
+    }
+
+    /// [`Self::unanswered`] at the 5 s hook timeout. The wait includes
+    /// queueing behind the extension's own calls in flight, so a busy guard
+    /// times out like a stopped one.
+    pub fn timed_out(self, extension: &str) -> HookResult {
+        match self {
+            Self::Continue => HookResult::Continue,
+            Self::Block => HookResult::block(format!(
+                "guard {extension} didn't answer within 5 s (busy or stopped); the call is blocked"
+            )),
         }
     }
 }
