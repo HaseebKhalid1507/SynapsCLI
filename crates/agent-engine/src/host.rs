@@ -46,7 +46,8 @@ pub struct HostOpts {
     /// (the installed host wins — see [`EngineHost::boot_and_install`]).
     pub profile: Option<String>,
     /// Echoed to callers (`EngineBoot::no_extensions`) — extension discovery
-    /// is gated by the renderer after boot, not by the host. Not read here.
+    /// is gated by the renderer after boot, not by the host. Read here only
+    /// to skip arming fail-closed guard stand-ins nothing would replace.
     pub no_extensions: bool,
     /// When MCP servers without cached descriptors are discovered.
     /// [`McpDiscovery::Inline`] (in-process modes) discovers them during
@@ -220,6 +221,12 @@ impl EngineHost {
             Arc::clone(&tools),
         );
         ext_mgr.set_progressive_deferral(config.progressive_tool_disclosure);
+        // Fail-closed guards block from now until they load, not from when
+        // discovery reaches them; with no extensions nothing would load them.
+        if !opts.no_extensions {
+            let disabled = &config.disabled_plugins;
+            ext_mgr.pre_arm_guard_stand_ins(disabled).await;
+        }
         let extension_runtime = if config.progressive_tool_disclosure {
             Some(ext_mgr.extension_runtime())
         } else {

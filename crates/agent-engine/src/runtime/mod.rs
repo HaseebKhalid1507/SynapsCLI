@@ -83,7 +83,22 @@ pub async fn emit_before_tool_call(
     session_id: Option<&str>,
     cwd: Option<&Path>,
 ) -> crate::extensions::hooks::events::HookResult {
+    emit_before_tool_call_with_id(hook_bus, tool_name, runtime_tool_name, input, session_id, cwd, None)
+        .await
+}
+
+/// [`emit_before_tool_call`] with the provider's id of the call.
+pub(crate) async fn emit_before_tool_call_with_id(
+    hook_bus: &Arc<crate::extensions::hooks::HookBus>,
+    tool_name: &str,
+    runtime_tool_name: Option<&str>,
+    input: Value,
+    session_id: Option<&str>,
+    cwd: Option<&Path>,
+    tool_call_id: Option<&str>,
+) -> crate::extensions::hooks::events::HookResult {
     let mut event = crate::extensions::hooks::events::HookEvent::before_tool_call(tool_name, input)
+        .with_tool_call_id(tool_call_id)
         .with_session(session_id)
         .with_cwd(cwd);
     if let Some(runtime_tool_name) = runtime_tool_name {
@@ -210,6 +225,22 @@ fn confirm_prompt_body(
         tool.unwrap_or("(unknown)"),
         cap_confirm_message(message)
     ))
+}
+
+/// A worker's (subagent's) confirm route: its caller's prompt handle and
+/// auto-approve policy, which answer a `before_tool_call` `Confirm` on the
+/// worker's calls exactly as they answer the caller's own (with the caller's
+/// "Allow all" latch, which the worker shares). Held by the worker's runtime
+/// and passed only to [`resolve_before_tool_call_decision`]; it never
+/// reaches the worker's tools, so no tool on a worker can raise a prompt
+/// (e.g. bash's sudo password prompt) through it.
+#[derive(Clone)]
+pub(crate) struct WorkerConfirm {
+    /// The caller's prompt handle (`None` when the caller has none: the
+    /// worker's `Confirm` then fails closed, as the caller's would).
+    pub(crate) prompt: Option<crate::tools::SecretPromptHandle>,
+    /// The caller's `auto_approve_confirms` for the turn that started it.
+    pub(crate) auto_approve: bool,
 }
 
 /// What an approved Confirm runs: the input as modified earlier in the hook
@@ -396,6 +427,7 @@ pub async fn emit_after_tool_call(
         session_id,
         cwd,
         false,
+        None,
     )
     .await
     .output
@@ -403,7 +435,7 @@ pub async fn emit_after_tool_call(
 
 /// Distinguish an authoritative hook replacement from ordinary budget truncation.
 /// Byte equality with the summary cannot establish whether the delta lane is stale.
-pub(super) struct AfterToolCallOutcome {
+pub(crate) struct AfterToolCallOutcome {
     /// Post-hook output cut to `max_tool_output` (the legacy history text).
     pub output: String,
     pub replaced: bool,
@@ -421,7 +453,7 @@ impl AfterToolCallOutcome {
 }
 
 #[allow(clippy::too_many_arguments)] // the hook event's fields plus the history policy
-pub(super) async fn emit_after_tool_call_outcome(
+pub(crate) async fn emit_after_tool_call_outcome(
     hook_bus: &Arc<crate::extensions::hooks::HookBus>,
     tool_name: &str,
     runtime_tool_name: Option<&str>,
@@ -431,12 +463,14 @@ pub(super) async fn emit_after_tool_call_outcome(
     session_id: Option<&str>,
     cwd: Option<&Path>,
     keep_uncut: bool,
+    tool_call_id: Option<&str>,
 ) -> AfterToolCallOutcome {
     use crate::extensions::hooks::events::HookResult;
     // Keep the original to return verbatim if no transform fires.
     let original = output.clone();
     let mut event =
         crate::extensions::hooks::events::HookEvent::after_tool_call(tool_name, input, output)
+            .with_tool_call_id(tool_call_id)
             .with_session(session_id)
             .with_cwd(cwd);
     if let Some(runtime_tool_name) = runtime_tool_name {
@@ -705,6 +739,12 @@ pub struct Runtime {
     /// the user picks "Allow all from <ext>" in the Confirm dialog; shared by
     /// clones and delegated workers in the same session. Never persisted.
     session_allow_all: std::sync::Arc<crate::tools::SessionConfirmLatch>,
+    /// A worker's (subagent's) confirm route for its `before_tool_call`
+    /// hooks: its caller's confirm step, so a hook's `Confirm` on a worker
+    /// call gets the answer the caller would get for its own call. Used only
+    /// to resolve hook results; never handed to the worker's tools. `None`
+    /// for every runtime that is not a worker with routed hooks.
+    worker_confirm: Option<WorkerConfirm>,
     /// Shared exact MCP lease manager (Task 19). Installed at engine boot
     /// when MCP exact mode is active; streams mint per-session capabilities
     /// and RAII guards from it.
@@ -1097,6 +1137,7 @@ impl Runtime {
             activation_confirm: agent_core::config::ActivationConfirm::default(),
             delegation_parent: None,
             session_allow_all: std::sync::Arc::new(crate::tools::SessionConfirmLatch::new()),
+            worker_confirm: None,
             mcp_runtime: None,
             mcp_session_scope: None,
             extension_runtime: None,
@@ -3421,6 +3462,25 @@ impl Runtime {
         }
     }
 
+    /// Route this worker's `before_tool_call` hooks to its caller: `bus`
+    /// (a [`HookBus::worker_route`](crate::extensions::hooks::HookBus::worker_route))
+    /// runs the caller's chain, and `confirm` answers a `Confirm` as the
+    /// caller's confirm step would.
+    pub(crate) fn bind_worker_hooks(
+        &mut self,
+        bus: Arc<crate::extensions::hooks::HookBus>,
+        confirm: WorkerConfirm,
+    ) {
+        self.hook_bus = bus;
+        self.worker_confirm = Some(confirm);
+    }
+
+    /// Whether this runtime's `before_tool_call` hooks are routed to a
+    /// caller (a worker bound by [`Self::bind_worker_hooks`]).
+    pub fn has_worker_hook_route(&self) -> bool {
+        self.worker_confirm.is_some()
+    }
+
     /// Run a multi-turn conversation as a cancellable stream of [`StreamEvent`]s.
     /// This is the main entry point for chat UIs and agents. Handles tool execution,
     /// API retries, and dynamic tool registration (MCP) internally.
@@ -3620,6 +3680,7 @@ impl Runtime {
             session_manager,
             subagent_registry,
             event_queue,
+            worker_confirm: self.worker_confirm.clone(),
             secret_prompt,
             hook_bus: self.hook_bus.clone(),
             session_id: self.session_id.clone(),
@@ -3748,6 +3809,7 @@ impl Clone for Runtime {
             activation_confirm: self.activation_confirm,
             delegation_parent: self.delegation_parent.clone(),
             session_allow_all: self.session_allow_all.clone(),
+            worker_confirm: self.worker_confirm.clone(),
             mcp_runtime: self.mcp_runtime.clone(),
             // Clones SHARE the durable session scope: dropping one clone or
             // one stream can never kill a sibling's leases.
@@ -4358,6 +4420,7 @@ mod tests {
                 max_concurrent: 24,
                 max_total: 96,
                 max_depth: 2,
+                ..Default::default()
             },
             ..Default::default()
         });

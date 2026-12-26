@@ -495,6 +495,10 @@ define_settings! {
         "How deep workers may nest: 1 = only the foreground delegates (1–65535, default 4). Takes effect next launch.",
         |_app, value| whole_number("subagent.max_depth", value);
 
+    "subagent.tool_hooks", "Subagent tool hooks", Agent, EditorKind::Cycler(&["off", "on"]),
+        "Run your before_tool_call hooks (guard extensions) on subagents' tool calls, with their confirms asked here. Off (default): no before_tool_call hook runs for them. Applies to subagents started after the change.",
+        |_app, value| on_off("subagent.tool_hooks", value);
+
     "session_persistence", "Session persistence", Agent, EditorKind::Cycler(&["json", "journal"]),
         "How sessions are saved: json (full rewrite, default) or journal (append-only deltas with periodic snapshots). Applies from the next session save.",
         |_app, value| config_edit("session_persistence", value);

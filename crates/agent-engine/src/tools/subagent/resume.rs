@@ -409,6 +409,7 @@ impl Tool for SubagentResumeTool {
         let session_allow_all = ctx.capabilities.session_allow_all.clone();
         let telemetry = ctx.capabilities.telemetry.clone();
         let telemetry = telemetry.map(|t| t.for_worker(&label, &handle_id));
+        let worker_hooks = super::WorkerHooks::of(&ctx.capabilities, &handle_id);
 
         tracing::info!(
             "subagent_resume: dispatching '{}' (id={}, resumed_from={}) model={}",
@@ -538,6 +539,7 @@ impl Tool for SubagentResumeTool {
                             &workspace,
                             call_timeout,
                         );
+                        worker_hooks.apply(&mut runtime, &config);
                         runtime.set_system_prompt(super::compose_system_prompt(system_prompt));
                         runtime.set_model(model_a.clone());
                         super::fit_subagent_context_window(&mut runtime);

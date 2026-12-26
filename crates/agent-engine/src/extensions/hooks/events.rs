@@ -227,7 +227,10 @@ pub fn hook_cwd(cwd: Option<&Path>) -> Option<String> {
 /// `data`.
 ///
 /// `✓*` — set via [`HookEvent::with_session`] for foreground sessions; `null`
-/// for workers (no conversation id) and when `SYNAPS_HOOK_SESSION_ID=0`.
+/// for workers (no conversation id) and when `SYNAPS_HOOK_SESSION_ID=0`. A
+/// worker's `before_tool_call` is the exception: it reaches its caller's
+/// hooks with the caller's conversation id and the worker's `subagent_id`
+/// (see [`super::HookBus::worker_route`]).
 ///
 /// `✓†` — the chat whose tool call did the forgetting; `null` when the call
 /// had no chat behind it.
@@ -260,6 +263,21 @@ pub struct HookEvent {
     /// The chat's working folder ([`hook_cwd`]).
     #[serde(default)]
     pub cwd: Option<String>,
+    /// For a tool call of a worker (subagent) with `subagent.tool_hooks =
+    /// on`: the worker's id, as its caller sees it (`sa_N`, the `handle_id`
+    /// of `subagent_start`). Set on `before_tool_call`, whose `session_id`
+    /// is then the conversation that started the worker, and on
+    /// `after_tool_call`, by the worker's hook route
+    /// ([`super::HookBus::worker_route`]); omitted from the JSON on a
+    /// foreground call and on every other event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_id: Option<String>,
+    /// For `before_tool_call` and `after_tool_call`: the provider's id of
+    /// the call (`tool_use.id`), the same on both events of one call.
+    /// Omitted from the JSON when the provider gave none, and on every other
+    /// event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
     /// Session message history for `on_session_end`.
     /// Contains the conversation transcript so extensions (like Stelline)
     /// can extract memories without reaching into runtime internals.
@@ -285,6 +303,13 @@ impl HookEvent {
         self
     }
 
+    /// Stamp the provider's tool call id (builder). An empty id identifies
+    /// nothing and is left absent.
+    pub fn with_tool_call_id(mut self, id: Option<&str>) -> Self {
+        self.tool_call_id = id.filter(|id| !id.is_empty()).map(str::to_string);
+        self
+    }
+
     /// Stamp the chat's working folder (builder). `None` = the session has
     /// no folder of its own, so the process folder; see [`hook_cwd`].
     ///
@@ -306,6 +331,8 @@ impl HookEvent {
             cwd: None,
             tool_runtime_name: None,
             transcript: None,
+            subagent_id: None,
+            tool_call_id: None,
             data: Value::Null,
         }
     }
@@ -337,6 +364,8 @@ impl HookEvent {
             cwd: None,
             tool_runtime_name: None,
             transcript: None,
+            subagent_id: None,
+            tool_call_id: None,
             data: Value::Null,
         }
     }
@@ -353,6 +382,8 @@ impl HookEvent {
             cwd: None,
             tool_runtime_name: None,
             transcript: None,
+            subagent_id: None,
+            tool_call_id: None,
             data: Value::Null,
         }
     }
@@ -369,6 +400,8 @@ impl HookEvent {
             cwd: None,
             tool_runtime_name: None,
             transcript: None,
+            subagent_id: None,
+            tool_call_id: None,
             data,
         }
     }
@@ -408,6 +441,8 @@ impl HookEvent {
             cwd: None,
             tool_runtime_name: None,
             transcript: None,
+            subagent_id: None,
+            tool_call_id: None,
             data,
         }
     }
@@ -440,6 +475,8 @@ impl HookEvent {
             cwd: None,
             tool_runtime_name: None,
             transcript: None,
+            subagent_id: None,
+            tool_call_id: None,
             data: serde_json::json!({
                 "archive_id": archive_id,
                 "path": path.and_then(Path::to_str),
@@ -503,6 +540,8 @@ impl HookEvent {
             cwd: None,
             tool_runtime_name: None,
             transcript: None,
+            subagent_id: None,
+            tool_call_id: None,
             data: serde_json::json!({
                 "id": id,
                 "kind": kind,
@@ -524,6 +563,8 @@ impl HookEvent {
             cwd: None,
             tool_runtime_name: None,
             transcript: None,
+            subagent_id: None,
+            tool_call_id: None,
             data: Value::Null,
         }
     }
@@ -540,6 +581,8 @@ impl HookEvent {
             cwd: None,
             tool_runtime_name: None,
             transcript,
+            subagent_id: None,
+            tool_call_id: None,
             data: Value::Null,
         }
     }
@@ -667,6 +710,13 @@ impl InjectPart {
 }
 
 impl HookResult {
+    /// A `Block` with `reason`.
+    pub fn block(reason: impl Into<String>) -> Self {
+        Self::Block {
+            reason: reason.into(),
+        }
+    }
+
     /// A plain saved `Inject` of `content` (the wire's `{"action":"inject",
     /// "content":…}`).
     pub fn inject(content: impl Into<String>) -> Self {
@@ -697,6 +747,51 @@ impl HookResult {
             tool: None,
             modified_input: None,
             modified_by: vec![],
+        }
+    }
+}
+
+/// What a hook subscription answers when its extension cannot (no reply in
+/// time, dead or stopped child, failed start or respawn): the manifest's
+/// `on_failure`. Only `before_tool_call` may fail closed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HookFailurePolicy {
+    /// The call goes ahead (fail open).
+    #[default]
+    Continue,
+    /// The call is blocked (fail closed).
+    Block,
+}
+
+impl HookFailurePolicy {
+    /// The manifest value: `"continue"` or `"block"`; anything else is `None`.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "continue" => Some(Self::Continue),
+            "block" => Some(Self::Block),
+            _ => None,
+        }
+    }
+
+    /// The answer for `extension`'s handler when it did not answer.
+    pub fn unanswered(self, extension: &str) -> HookResult {
+        match self {
+            Self::Continue => HookResult::Continue,
+            Self::Block => HookResult::block(format!(
+                "guard {extension} didn't answer; the call is blocked"
+            )),
+        }
+    }
+
+    /// [`Self::unanswered`] at the 5 s hook timeout. The wait includes
+    /// queueing behind the extension's own calls in flight, so a busy guard
+    /// times out like a stopped one.
+    pub fn timed_out(self, extension: &str) -> HookResult {
+        match self {
+            Self::Continue => HookResult::Continue,
+            Self::Block => HookResult::block(format!(
+                "guard {extension} didn't answer within 5 s (busy or stopped); the call is blocked"
+            )),
         }
     }
 }

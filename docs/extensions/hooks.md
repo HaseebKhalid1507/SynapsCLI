@@ -28,6 +28,36 @@ blocks or confirms it. It sees `multi_edit`'s own input (`edits[].path`
 per file); see [multi-edit.md](../multi-edit.md#hooks). `after_tool_call`
 filters stay exact.
 
+A guard that must not be bypassed by stopping it:
+
+```json
+{ "hook": "before_tool_call", "on_failure": "block" }
+```
+
+`on_failure` says what happens when the extension does not answer (no reply
+within the 5 s hook timeout, a stopped or crashed process, a failed respawn,
+an error or unreadable answer, or an extension that failed to start):
+`"continue"` (the default) lets the call go ahead; `"block"` blocks it with
+the reason `guard <extension> didn't answer; the call is blocked`, or `guard
+<extension> didn't answer within 5 s (busy or stopped); the call is blocked`
+for a timeout. Calls to one extension are served one at a time, so the 5 s
+include waiting for its own tool calls and hooks still in progress: a guard
+busy with a slow tool call blocks the calls it guards until it is free.
+Respawn is unchanged, so a guard that comes back answers the next call. From
+engine boot, and whenever it is not loaded (it failed to start, load or
+reload, or every extension was stopped for a reload), a `"block"` guard that
+an installed, enabled plugin declares blocks the calls it covers until the
+plugin loads again or the host restarts; a new version that guards less takes
+over only once it has started. A plugin that is not installed, or is disabled,
+blocks nothing. A subagent's calls are covered only with
+`subagent.tool_hooks = on` ([Subagent workers](#subagent-workers)).
+`"block"` is accepted only on
+`before_tool_call`; on any other hook, or with any value but `"block"` or
+`"continue"`, the extension fails to load. So does a subscription with some
+other key that says `"block"`: a misspelled `on_failure`. The refused
+extension does not run, and the misspelled subscription blocks nothing until it
+is fixed. Other unknown keys are ignored.
+
 ## Hook catalog and action matrix
 
 | Hook | Required permission | Tool filter? | Allowed result actions | Purpose |
@@ -352,6 +382,18 @@ What it means, and what it does not:
 - **Removal is not announced.** When the retention sweep later deletes a
   tombstoned note for good, no event is sent.
 
+## `tool_call_id` and `subagent_id`
+
+`before_tool_call` and `after_tool_call` carry `tool_call_id`, the provider's
+id of the call (`tool_use.id`). Both events of one call have the same one, so
+use it to pair them. With `subagent.tool_hooks = on` the events of a
+subagent's calls also carry `subagent_id` (`sa_N`). A subagent's
+`after_tool_call` still reaches only extensions with `tools.transform_output`,
+so an extension without that permission sees its `before_tool_call` and no
+matching `after_tool_call`. Unlike the other event fields, these two are left
+out, not `null`, when they don't apply (and `tool_call_id` when the provider
+sends no id).
+
 ## `cwd`: the chat's working folder
 
 Every hook event carries `cwd`, and so does every `tool.call` request
@@ -427,14 +469,15 @@ folder, so under the daemon it is the daemon's folder for every chat.
 
 ## Subagent workers
 
-A subagent worker's tool calls run only one kind of hook: `after_tool_call`
-for extensions that hold **`tools.transform_output`**, so output transforms
+By default a subagent worker's tool calls run only one kind of hook:
+`after_tool_call` for extensions that hold **`tools.transform_output`**, so output transforms
 (compression, redaction) see worker tool results the way they see the main
 session's. Nothing else fires for a worker's tool calls: no `before_tool_call`
 (so a worker never raises a confirm prompt and an extension can't block or
 modify its input), no observe-only `after_tool_call` (`tools.intercept`
 without `tools.transform_output`), no message or session hooks, no
-notify-only hooks.
+notify-only hooks. [`subagent.tool_hooks`](#subagenttool_hooks) adds
+`before_tool_call`.
 
 - **Same rules as the main session:** the handler chain order, the first
   `replace` wins, the two-key permission gate, the 5 s timeout, the 1 MiB
@@ -442,7 +485,7 @@ notify-only hooks.
   leaves the original output). The order inside the worker's tool loop is the
   main session's too: your `replace`, then tool output virtualisation (the
   spill file holds your output), then read dedupe.
-- **`session_id` is `null`.** A worker has no conversation id (see
+- **`session_id` is `null`** on these events. A worker has no conversation id (see
   `session-id.md`). Treat `null` as "a worker or no session".
 - **`cwd` is set.** It is the folder the worker runs in: its parent chat's
   (see "`cwd`: the chat's working folder" above).
@@ -451,11 +494,32 @@ notify-only hooks.
   JSON-RPC id, so parallel workers each get the reply to their own call. A
   call that waits behind a slow one still has its own 5 s budget, then passes
   through.
-- **Workers never start or restart your process.** While it is down
+- **A transform never starts or restarts your process.** While it is down
   (crashed, or deferred and not yet started by the main session), a worker's
   tool result passes through untransformed; the main session's next call
   starts it as before. A call in flight when a reload stops the old instance
   passes through; a reloaded or newly loaded extension applies to running
   workers from their next tool call.
 - **Opt-out:** `subagent_transform_hooks = off` (default on; a /settings
-  row) runs no hooks at all for workers, as before.
+  row) runs no output transforms for workers. It does not affect
+  `subagent.tool_hooks`.
+
+### `subagent.tool_hooks`
+
+`subagent.tool_hooks = on` in the config file (default **`off`**; also a
+`/settings` row) runs the calling chat's `before_tool_call` hooks on every
+tool call of a worker started by `subagent`, `subagent_start` or
+`subagent_resume`. It is read when a worker starts, so a change applies to
+workers started after it.
+
+- **The caller's chain.** The same handlers, order and `tool` / `match`
+  filters, with `block`, `modify` and `confirm`. The event carries the chat's
+  `session_id` (`null` under `SYNAPS_HOOK_SESSION_ID=0`) and the worker's
+  `subagent_id`.
+- **Confirms are the caller's:** asked on its prompt, under its auto-approve
+  policy and its "Allow all" choices. With nobody to ask, the call is blocked.
+- **Guards fail closed here too.** `"on_failure": "block"` blocks a worker's
+  call when the extension is crashed, stopped, too slow or never started.
+- **No hooks, no call.** If the hooks cannot run (the caller's runtime is
+  gone, or the worker has no route to them), the call is blocked.
+- **These calls can start your process**, as the caller's own calls do.

@@ -2,7 +2,7 @@ use super::api::ApiMethods;
 use super::helpers::HelperMethods;
 use super::types::{AuthState, LlmEvent, SessionEvent, StreamEvent};
 use super::{
-    emit_after_tool_call_outcome, emit_before_tool_call, resolve_before_tool_call_decision,
+    emit_after_tool_call_outcome, emit_before_tool_call_with_id, resolve_before_tool_call_decision,
     BeforeToolCallDecision,
 };
 use crate::extensions::hooks::events::{HookEvent, HookResult};
@@ -213,6 +213,12 @@ pub(super) struct StreamSession {
     pub(super) env_warned: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     pub(super) secret_prompt: Option<crate::tools::SecretPromptHandle>,
     pub(super) auto_approve_confirms: bool,
+    /// On a worker with routed hooks: its caller's prompt and policy for a
+    /// `before_tool_call` `Confirm` (see [`crate::runtime::WorkerConfirm`]).
+    /// `None` on every other turn, which answers with its own
+    /// `secret_prompt` / `auto_approve_confirms`. Read only for the hooks;
+    /// the tools' capabilities keep `secret_prompt`.
+    pub(super) worker_confirm: Option<crate::runtime::WorkerConfirm>,
     /// Session "Allow all" latch shared with the owning [`Runtime`].
     pub(super) session_allow_all: Arc<crate::tools::SessionConfirmLatch>,
     pub(super) telemetry_level: crate::runtime::telemetry::TelemetryLevel,
@@ -818,6 +824,7 @@ impl StreamMethods {
             env_warned,
             secret_prompt,
             auto_approve_confirms,
+            worker_confirm,
             session_allow_all,
             telemetry_level,
             orchestration,
@@ -838,6 +845,12 @@ impl StreamMethods {
             owner_steer_budget,
             message_clock,
         } = session;
+        // Who answers a before_tool_call Confirm: this turn's own prompt and
+        // policy, or, on a worker, its caller's.
+        let (hook_confirm_prompt, hook_auto_approve) = match worker_confirm {
+            Some(route) => (route.prompt, route.auto_approve),
+            None => (secret_prompt.clone(), auto_approve_confirms),
+        };
         // Handed to every subagent this turn spawns (see `inherit_telemetry`).
         let worker_telemetry = crate::runtime::telemetry::WorkerTelemetry {
             level: telemetry_level,
@@ -2396,17 +2409,18 @@ impl StreamMethods {
                                 let runtime_name = authorized.runtime_name().to_string();
                                 let decision = resolve_before_tool_call_decision(
                                     input.clone(),
-                                    emit_before_tool_call(
+                                    emit_before_tool_call_with_id(
                                         &hook_bus,
                                         &tool_name,
                                         Some(&runtime_name),
                                         input.clone(),
                                         session_id.as_deref(),
                                         cwd.as_deref(),
+                                        Some(&tool_id),
                                     )
                                     .await,
-                                    secret_prompt.as_ref(),
-                                    auto_approve_confirms,
+                                    hook_confirm_prompt.as_ref(),
+                                    hook_auto_approve,
                                     Some(&session_allow_all),
                                 )
                                 .await;
@@ -2432,7 +2446,9 @@ impl StreamMethods {
                                         &input,
                                         cwd.as_deref(),
                                     );
-                                    match await_tool_call(&cancel, tool.execute_rich(input, dispatch_tools.for_call(Some(tx_d)))).await {
+                                    let caller_hooks = crate::tools::CallerHooks { bus: hook_bus.clone(), auto_approve: hook_auto_approve };
+                                    let run = tool.execute_rich(input, dispatch_tools.for_call(Some(tx_d)));
+                                    match await_tool_call(&cancel, crate::tools::CALLER_HOOKS.scope(caller_hooks, run)).await {
                                         (Some(res), _) => {
                                             let plain_success = matches!(res, Ok(crate::ToolOutput::Text(_)));
                                             let (output, rich_blocks) = match res {
@@ -2455,6 +2471,7 @@ impl StreamMethods {
                                                 session_id.as_deref(),
                                                 cwd.as_deref(),
                                                 tool_spill.is_enabled(),
+                                                Some(&tool_id),
                                             ).await;
                                             // Hook policy: a Replace transform wins over the rich
                                             // blocks — the hook saw only the summary, so keeping
@@ -2778,12 +2795,12 @@ impl StreamMethods {
                         let turn_completion_inner = turn_completion.clone();
                         let dispatch_tools_inner = dispatch_tools.clone();
                         let hook_bus_inner = hook_bus.clone();
-                        let prompt_inner = secret_prompt.clone();
                         let model_inner = model.clone();
                         let cwd_inner = cwd.clone();
                         let session_id_inner = session_id.clone();
                         let tool_spill_inner = tool_spill.clone();
-                        let auto_approve_inner = auto_approve_confirms;
+                        let hook_prompt_inner = hook_confirm_prompt.clone();
+                        let hook_auto_inner = hook_auto_approve;
                         let session_allow_all_inner = session_allow_all.clone();
 
                         join_set.spawn(async move {
@@ -2822,16 +2839,17 @@ impl StreamMethods {
                                         authorized.runtime_name().to_string();
                                     let decision = resolve_before_tool_call_decision(
                                         input.clone(),
-                                        emit_before_tool_call(
+                                        emit_before_tool_call_with_id(
                                             &hook_bus_inner,
                                             &tool_name_for_hook,
                                             Some(&runtime_name_for_hook),
                                             input.clone(),
                                             session_id_inner.as_deref(),
                                             cwd_inner.as_deref(),
+                                            Some(&tool_id),
                                         ).await,
-                                        prompt_inner.as_ref(),
-                                        auto_approve_inner,
+                                        hook_prompt_inner.as_ref(),
+                                        hook_auto_inner,
                                         Some(&session_allow_all_inner),
                                     ).await;
                                     if let BeforeToolCallDecision::Block { reason } = decision {
@@ -2877,7 +2895,9 @@ impl StreamMethods {
                                     );
                                     let tx_d = delta_channel.sender;
 
-                                    match await_tool_call(&cancel_token, t.execute_rich(input, dispatch_tools_inner.for_call(Some(tx_d)))).await {
+                                    let caller_hooks = crate::tools::CallerHooks { bus: hook_bus_inner.clone(), auto_approve: hook_auto_inner };
+                                    let run = t.execute_rich(input, dispatch_tools_inner.for_call(Some(tx_d)));
+                                    match await_tool_call(&cancel_token, crate::tools::CALLER_HOOKS.scope(caller_hooks, run)).await {
                                         (Some(res), _) => {
                                             let plain_success = matches!(res, Ok(crate::ToolOutput::Text(_)));
                                             let (output, rich_blocks, errored) = match res {
@@ -2894,6 +2914,7 @@ impl StreamMethods {
                                                 session_id_inner.as_deref(),
                                                 cwd_inner.as_deref(),
                                                 tool_spill_inner.is_enabled(),
+                                                Some(&tool_id),
                                             ).await;
                                             // Hook Replace wins over rich blocks (see single-tool site).
                                             let rich_blocks = drop_rich_if_rewritten(rich_blocks, &outcome.output, &output, outcome.replaced);
@@ -4420,6 +4441,7 @@ mod rich_output_tests {
                     None,
                     None,
                     keep_uncut,
+                    None,
                 )
                 .await;
                 assert_eq!(outcome.replaced, hook == Some(true));
@@ -4632,6 +4654,7 @@ mod rich_output_tests {
             env_warned: Default::default(),
             secret_prompt: None,
             auto_approve_confirms: true,
+            worker_confirm: None,
             session_allow_all: Arc::new(crate::tools::SessionConfirmLatch::new()),
             telemetry_level: crate::runtime::telemetry::TelemetryLevel::Off,
             orchestration: None,
@@ -5804,6 +5827,169 @@ mod rich_output_tests {
         }
     }
 
+    /// Records the calling turn's hook route each call runs under
+    /// ([`crate::tools::CALLER_HOOKS`]): the bus pointer and auto-approve.
+    struct CallerHooksProbe(Arc<std::sync::Mutex<SeenRoutes>>);
+    type SeenRoutes = Vec<Option<(usize, bool)>>;
+    #[async_trait::async_trait]
+    impl Tool for CallerHooksProbe {
+        fn name(&self) -> &str {
+            "caller_hooks_probe"
+        }
+        fn description(&self) -> &str {
+            "records the caller hook route in scope"
+        }
+        fn parameters(&self) -> Value {
+            json!({"type":"object","properties":{}})
+        }
+        fn origin(&self) -> crate::tools::ToolOrigin {
+            crate::tools::ToolOrigin::Builtin
+        }
+        fn effect(&self) -> crate::tools::catalog::ToolEffect {
+            crate::tools::catalog::ToolEffect::ReadOnly
+        }
+        async fn execute(&self, _params: Value, _ctx: ToolContext) -> Result<String> {
+            let route = crate::tools::CALLER_HOOKS
+                .try_with(|c| (Arc::as_ptr(&c.bus) as usize, c.auto_approve))
+                .ok();
+            self.0.lock().unwrap().push(route);
+            Ok("probed".to_string())
+        }
+    }
+
+    /// Every tool call runs with its turn's hook route in scope (the bus the
+    /// turn's own hooks use, and its auto-approve policy), on the single and
+    /// the parallel lane: a worker started from the call routes its
+    /// `before_tool_call` hooks through it.
+    #[tokio::test]
+    async fn tool_calls_run_with_the_turns_hook_route_in_scope() {
+        let single = &[("toolu_a", "caller_hooks_probe")][..];
+        let parallel = &[
+            ("toolu_a", "caller_hooks_probe"),
+            ("toolu_b", "caller_hooks_probe"),
+        ][..];
+        for uses in [single, parallel] {
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let bus = Arc::new(crate::extensions::hooks::HookBus::new());
+            let _ = drive(
+                vec![Arc::new(CallerHooksProbe(seen.clone()))],
+                uses,
+                bus.clone(),
+            )
+            .await;
+            let seen = seen.lock().unwrap().clone();
+            // The harness turn auto-approves confirms.
+            let want = Some((Arc::as_ptr(&bus) as usize, true));
+            assert_eq!(seen, vec![want; uses.len()], "{} tool use(s)", uses.len());
+        }
+        assert!(
+            crate::tools::CALLER_HOOKS.try_with(|_| ()).is_err(),
+            "out of scope outside a tool call"
+        );
+    }
+
+    /// Asks the user about every call.
+    struct AskingHook;
+    #[async_trait::async_trait]
+    impl crate::extensions::runtime::ExtensionHandler for AskingHook {
+        fn id(&self) -> &str {
+            "guard"
+        }
+        async fn handle(
+            &self,
+            _event: &crate::extensions::hooks::events::HookEvent,
+        ) -> crate::extensions::hooks::events::HookResult {
+            crate::extensions::hooks::events::HookResult::Confirm {
+                message: "look".into(),
+                sources: vec![],
+                generations: vec![],
+                tool: None,
+                modified_input: None,
+                modified_by: vec![],
+            }
+        }
+        async fn shutdown(&self) {}
+    }
+
+    /// Records whether a tool's context holds a secret prompt.
+    struct PromptProbe(Arc<std::sync::Mutex<Vec<bool>>>);
+    #[async_trait::async_trait]
+    impl Tool for PromptProbe {
+        fn name(&self) -> &str {
+            "prompt_probe"
+        }
+        fn description(&self) -> &str {
+            "records whether it can prompt"
+        }
+        fn parameters(&self) -> Value {
+            json!({"type":"object","properties":{}})
+        }
+        fn origin(&self) -> crate::tools::ToolOrigin {
+            crate::tools::ToolOrigin::Builtin
+        }
+        fn effect(&self) -> crate::tools::catalog::ToolEffect {
+            crate::tools::catalog::ToolEffect::ReadOnly
+        }
+        async fn execute(&self, _params: Value, ctx: ToolContext) -> Result<String> {
+            let can_prompt = ctx.capabilities.secret_prompt.is_some();
+            self.0.lock().unwrap().push(can_prompt);
+            Ok("probed".to_string())
+        }
+    }
+
+    /// A worker's confirm route (`worker_confirm`) answers a hook's
+    /// `Confirm` and nothing else: its tools get the turn's own prompt (none
+    /// on a worker), on the single and the parallel lane.
+    #[tokio::test]
+    async fn the_hook_confirm_prompt_never_reaches_a_tool() {
+        let single = &[("toolu_a", "prompt_probe")][..];
+        let parallel = &[("toolu_a", "prompt_probe"), ("toolu_b", "prompt_probe")][..];
+        for uses in [single, parallel] {
+            let (tx, mut rx) =
+                mpsc::unbounded_channel::<crate::tools::SecretPromptRequest>();
+            let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = asked.clone();
+            let answering = tokio::spawn(async move {
+                while let Some(request) = rx.recv().await {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let _ = request.response_tx.send(Some("y".to_string()));
+                }
+            });
+            let bus = Arc::new(crate::extensions::hooks::HookBus::new());
+            let mut permissions = crate::extensions::permissions::PermissionSet::new();
+            permissions.grant(crate::extensions::permissions::Permission::ToolsIntercept);
+            bus.subscribe(
+                crate::extensions::hooks::events::HookKind::BeforeToolCall,
+                Arc::new(AskingHook),
+                None,
+                None,
+                permissions,
+            )
+            .await
+            .unwrap();
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let prompt = crate::tools::SecretPromptHandle::new(tx);
+            let _ = drive_configured(
+                "claude-sonnet-4-6",
+                vec![Arc::new(json!({"role":"user","content":"go"})) as SharedMessage],
+                vec![Arc::new(PromptProbe(seen.clone()))],
+                uses,
+                bus,
+                std::time::Duration::from_secs(20),
+                |session| {
+                    session.worker_confirm = Some(crate::runtime::WorkerConfirm {
+                        prompt: Some(prompt),
+                        auto_approve: false,
+                    });
+                },
+            )
+            .await;
+            answering.abort();
+            assert_eq!(seen.lock().unwrap().clone(), vec![false; uses.len()]);
+            assert_eq!(asked.load(Ordering::SeqCst), uses.len(), "the hook asked");
+        }
+    }
+
     #[tokio::test]
     #[serial_test::serial(synaps_base_dir)]
     async fn rich_output_and_hook_replace() {
@@ -6701,6 +6887,7 @@ mod rich_output_tests {
             env_warned: Default::default(),
             secret_prompt: None,
             auto_approve_confirms: true,
+            worker_confirm: None,
             session_allow_all: Arc::new(crate::tools::SessionConfirmLatch::new()),
             telemetry_level: crate::runtime::telemetry::TelemetryLevel::Off,
             orchestration: None,
