@@ -144,7 +144,10 @@ impl std::fmt::Debug for OAuthCredentials {
             .field("refresh", &"[REDACTED]")
             .field("access", &"[REDACTED]")
             .field("expires", &self.expires)
-            .field("account_id", &self.account_id)
+            .field(
+                "account_id",
+                &self.account_id.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }

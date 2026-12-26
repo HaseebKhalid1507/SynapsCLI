@@ -718,6 +718,12 @@ async fn no_secret_reaches_debug_output_answers_or_logs() {
     let code: UserCode = serde_json::from_str(&usercode_body(json!("1"))).unwrap();
     let grant: Grant = serde_json::from_str(&grant_body()).unwrap();
     shown.push(format!("{code:?} {grant:?}"));
+    let response =
+        json!({ "access_token": access_token(), "refresh_token": REFRESH, "expires_in": 1 });
+    let response: crate::auth::openai_codex::CodexTokenResponse =
+        serde_json::from_value(response).unwrap();
+    shown.push(format!("{response:?}"));
+    shown.push(format!("{:?}", credentials_from_token(response).unwrap()));
 
     // A successful one, for the log lines of that path.
     let issuer = Issuer::happy().await;
@@ -747,5 +753,62 @@ async fn no_secret_reaches_debug_output_answers_or_logs() {
         path.as_str(),
     ] {
         assert!(!text.contains(secret), "{secret} leaked in:\n{text}");
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn the_saved_sign_in_is_renewed_through_the_broker() {
+    use crate::auth::broker::{CredentialBroker, LocalBroker};
+    use crate::auth::{CredentialRef, OAuthProviderId};
+
+    let store = Store::new();
+    let issuer = Issuer::happy().await;
+    let renewed = format!("{}x", access_token());
+    let body = |access: &str, refresh: &str, expires_in: u64| {
+        let body =
+            json!({ "access_token": access, "refresh_token": refresh, "expires_in": expires_in });
+        Reply::Send(200, body.to_string())
+    };
+    // The sign-in saves a token that has already run out.
+    issuer.on(
+        EXCHANGE,
+        vec![
+            body(&access_token(), REFRESH, 0),
+            body(&renewed, "refresh-2", 3600),
+        ],
+    );
+    let login = login_for(&issuer);
+    let id = login.start().login_id;
+    assert_eq!(finished(&login, &id).await.state, CodeLoginState::SignedIn);
+
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let broker = LocalBroker::new(http)
+        .with_openai_codex_token_url_for_tests(format!("{}{EXCHANGE}", issuer.url()));
+    let cred = CredentialRef::default_for(OAuthProviderId::OpenAiCodex);
+    let vended = broker.access_token_for(&cred).await.unwrap();
+
+    assert_eq!(vended.token, renewed);
+    assert!(issuer.bodies(EXCHANGE)[1].contains("grant_type=refresh_token"));
+    assert_eq!(store.json()["openai-codex"]["refresh"], "refresh-2");
+}
+
+#[test]
+fn every_failure_reason_has_its_contract_name() {
+    use CodeLoginFailure as Why;
+    for (why, reason) in [
+        (Why::Unavailable, "unavailable"),
+        (Why::Rejected, "rejected"),
+        (Why::ExchangeFailed, "exchange_failed"),
+        (Why::SaveFailed, "save_failed"),
+    ] {
+        let status = CodeLoginStatus {
+            login_id: "id-1".into(),
+            state: CodeLoginState::Failed(why),
+        };
+        assert_eq!(
+            status.to_json(),
+            json!({ "login_id": "id-1", "provider": "openai-codex", "state": "failed", "reason": reason })
+        );
     }
 }

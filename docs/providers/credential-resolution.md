@@ -57,10 +57,39 @@ It never carries a token, key, account id or path (`auth::local_status`, pinned 
 means Synaps has what it needs to try; a login revoked at the provider shows up only on a real
 request (the client classifies that error).
 
-A daemon without this variant rejects the frame (unknown query); hosts treat that as "probe
-unsupported".
+Check `Welcome.features` for `auth_code_login` (§5) first: an older daemon rejects the frame
+(unknown query).
 
-## 5. What would still need a CLI change
+## 5. Code sign-in over the daemon socket (`openai-codex`)
+
+A daemon client can sign in without a browser on the daemon's computer (device code flow). The
+feature `auth_code_login` covers `auth_status` and these three queries, framed as in §4. None of
+them wakes a parked session.
+
+| `query` | `value` |
+|---|---|
+| `{"query":"auth_login_start","provider":"openai-codex"}` | `{login_id, provider, state:"starting"}`, at once; while a sign-in is starting or pending, that one |
+| `{"query":"auth_login_status","login_id":…}` | `{login_id, provider, state}`; `pending` adds `user_code`, `verification_url`, `expires_at_ms`; `failed` adds `reason` |
+| `{"query":"auth_login_cancel","login_id":…}` | the same shape; a finished sign-in is left as it is |
+
+- `state`: `starting`, `pending`, `signed_in`, `expired`, `cancelled`, `failed`.
+- `reason`: `unavailable`, `rejected`, `exchange_failed`, `save_failed`.
+- `{"error":…}`: `remote_source` (nothing is requested or written), `unsupported_provider`,
+  `unknown_login` (also after a daemon restart, which ends a running sign-in), `not_owner` (start or
+  cancel from a client that only watches an owned session).
+
+The person opens `verification_url` on any device and enters `user_code` within 15 minutes. A
+refusal there looks like waiting, so it ends as `expired`.
+
+There is one sign-in per daemon, shared by its sessions. It continues when the asking client leaves
+and holds the daemon's idle exit. Success writes the default slot of `auth.json` (0600), and running
+sessions use it from their next turn; an existing sign-in is replaced only then. Once the one-time
+code has been sent for exchange, cancel does nothing and the state stays `pending` until the result.
+A profile that only inherits `auth.json` gets `save_failed`, because writing its own would hide the
+inherited sign-ins. `user_code` is only in a `pending` answer to the client that asked, never in a
+log, event or journal.
+
+## 6. What would still need a CLI change
 
 - **Per-provider source** (some providers local, the rest brokered in one daemon): e.g. config
   `auth.local_providers = openai-codex,anthropic` or env `SYNAPS_AUTH_LOCAL_PROVIDERS`, consulted in

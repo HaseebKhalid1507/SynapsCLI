@@ -24,11 +24,17 @@ const REDIRECT_URI: &str = "http://localhost:1455/auth/callback";
 const SCOPE: &str = "openid profile email offline_access";
 const JWT_CLAIM_PATH: &str = "https://api.openai.com/auth";
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub(crate) struct CodexTokenResponse {
     access_token: String,
     refresh_token: String,
     expires_in: u64,
+}
+
+impl std::fmt::Debug for CodexTokenResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CodexTokenResponse([REDACTED])")
+    }
 }
 
 pub async fn login() -> std::result::Result<OAuthCredentials, String> {
@@ -115,12 +121,20 @@ pub async fn refresh_token(
     client: &Client,
     refresh: &str,
 ) -> std::result::Result<OAuthCredentials, RefreshFailure> {
+    refresh_token_at(client, TOKEN_URL, refresh).await
+}
+
+pub(super) async fn refresh_token_at(
+    client: &Client,
+    url: &str,
+    refresh: &str,
+) -> std::result::Result<OAuthCredentials, RefreshFailure> {
     let params = [
         ("grant_type", "refresh_token"),
         ("client_id", CLIENT_ID),
         ("refresh_token", refresh),
     ];
-    let token = token_request_at(client, TOKEN_URL, &params).await?;
+    let token = token_request_at(client, url, &params).await?;
     credentials_from_token(token).map_err(RefreshFailure::other)
 }
 

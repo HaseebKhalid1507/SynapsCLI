@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use agent_engine::auth::codex_code_login::CodeLogin;
 use agent_engine::daemon::{daemon_is_idle, Daemon, DaemonOpts};
+use agent_engine::runtime::openai::registry::set_codex_backend_for_tests;
 use agent_engine::session::socket_transport::SocketTransport;
 use agent_engine::session::wire::*;
 use agent_engine::session::*;
@@ -27,7 +28,14 @@ const USERCODE: &str = "/api/accounts/deviceauth/usercode";
 const POLL: &str = "/api/accounts/deviceauth/token";
 const EXCHANGE: &str = "/oauth/token";
 const USER_CODE: &str = "ABCD-12345";
+const RESPONSES: &str = "/codex/responses";
 const CODEX: &str = "openai-codex";
+const CODEX_MODEL: &str = "openai-codex/gpt-5.6-sol";
+const SSE_CODEX: &str = concat!(
+    "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"hi\"}\n\n",
+    "data: {\"type\":\"response.completed\",",
+    "\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+);
 const LONG: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
@@ -40,6 +48,10 @@ struct Fake {
     entered: AtomicBool,
     /// Non-zero: what the exchange answers instead of tokens.
     exchange_status: AtomicU16,
+    /// Sign-ins exchanged so far.
+    sign_ins: AtomicU64,
+    /// The `authorization` header of each turn.
+    bearers: Mutex<Vec<String>>,
 }
 
 impl Fake {
@@ -57,19 +69,21 @@ impl Fake {
             POLL => ok(json!({ "authorization_code": "code-1", "code_verifier": "verifier-1" })),
             EXCHANGE => match self.exchange_status.load(Ordering::SeqCst) {
                 0 => ok(json!({
-                    "access_token": access_token(),
+                    "access_token": access_token(self.sign_ins.fetch_add(1, Ordering::SeqCst) + 1),
                     "refresh_token": "refresh-1",
                     "expires_in": 3600,
                 })),
                 status => (StatusCode::from_u16(status).unwrap(), "{}".into()),
             },
+            RESPONSES => (StatusCode::OK, SSE_CODEX.into()),
             _ => (StatusCode::NOT_FOUND, "{}".into()),
         }
     }
 }
 
-fn access_token() -> String {
-    let claims = json!({ "https://api.openai.com/auth": { "chatgpt_account_id": "acct-1" } });
+fn access_token(sign_in: u64) -> String {
+    let auth = json!({ "chatgpt_account_id": "acct-1" });
+    let claims = json!({ "https://api.openai.com/auth": auth, "sign_in": sign_in });
     format!("h.{}.s", URL_SAFE_NO_PAD.encode(claims.to_string()))
 }
 
@@ -84,7 +98,14 @@ impl Issuer {
         let state = fake.clone();
         let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
             let fake = state.clone();
-            async move { fake.answer(request.uri().path()).await }
+            async move {
+                if request.uri().path() == RESPONSES {
+                    let bearer = request.headers().get("authorization");
+                    let bearer = bearer.and_then(|v| v.to_str().ok()).unwrap_or_default();
+                    fake.bearers.lock().unwrap().push(bearer.to_string());
+                }
+                fake.answer(request.uri().path()).await
+            }
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -546,4 +567,64 @@ async fn a_watcher_of_an_owned_session_reads_but_cannot_start_or_cancel() {
         frame(&id, "cancelled")
     );
     stop(daemon).await;
+}
+
+/// Undoes the process-wide settings of the turn test.
+struct Loopback;
+impl Loopback {
+    fn only(backend: &str) -> Self {
+        // Whatever is not on loopback has nowhere to go.
+        std::env::set_var("HTTPS_PROXY", "http://127.0.0.1:9");
+        set_codex_backend_for_tests(Some(backend.to_string()));
+        Self
+    }
+}
+impl Drop for Loopback {
+    fn drop(&mut self) {
+        set_codex_backend_for_tests(None);
+        std::env::remove_var("HTTPS_PROXY");
+    }
+}
+
+async fn turn(client: &mut LocalTransport) -> Vec<Envelope> {
+    client.send(submit("hello")).await.unwrap();
+    until(client, |e| matches!(e, SessionEventWire::Idle)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn the_next_turn_of_a_running_session_uses_the_new_sign_in() {
+    let home = Home::new();
+    std::fs::remove_file(home.dir.path().join(".synaps-cli/auth.json")).unwrap();
+    let issuer = Issuer::new().await;
+    let _loopback = Loopback::only(&issuer.url);
+    let host = login_host(&issuer, LONG).await;
+    let config = SessionConfig {
+        model_override: Some(CODEX_MODEL.into()),
+        ..cfg()
+    };
+    let handle = host.create_session(config).await.unwrap();
+    let (mut client, _) = LocalTransport::attach(handle.clone(), ClientMeta::new(ClientKind::Tui))
+        .await
+        .unwrap();
+
+    turn(&mut client).await;
+    assert_eq!(issuer.count(RESPONSES), 0, "signed out");
+
+    issuer.fake.entered.store(true, Ordering::SeqCst);
+    // The first sign-in, then one that replaces it.
+    for sign_in in 1..=2 {
+        let id = ask(&handle, start()).await["login_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        until_state(&handle, &id, "signed_in").await;
+        let seen = turn(&mut client).await;
+        let bearer = issuer.fake.bearers.lock().unwrap().last().cloned();
+        assert_eq!(
+            bearer,
+            Some(format!("Bearer {}", access_token(sign_in))),
+            "{seen:?}"
+        );
+    }
 }
