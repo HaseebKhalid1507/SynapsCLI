@@ -323,6 +323,44 @@ impl HookBus {
         matcher: Option<HookMatcher>,
         permissions: PermissionSet,
     ) -> Result<(), String> {
+        let reg = self.registration(kind, handler, tool_filter, matcher, permissions)?;
+        let mut handlers = self.handlers.write().await;
+        handlers.entry(kind).or_default().push(reg);
+        Ok(())
+    }
+
+    /// [`Self::subscribe`] for a loaded extension, whose handler id is its
+    /// plugin's directory name: it goes where that name sorts, the order
+    /// discovery loads in, so a reload keeps the extension's place in the
+    /// chain (its old handlers are gone by the time the new ones come).
+    pub(crate) async fn subscribe_extension(
+        &self,
+        kind: HookKind,
+        handler: Arc<dyn crate::extensions::runtime::ExtensionHandler>,
+        tool_filter: Option<String>,
+        matcher: Option<HookMatcher>,
+        permissions: PermissionSet,
+    ) -> Result<(), String> {
+        let reg = self.registration(kind, handler, tool_filter, matcher, permissions)?;
+        let mut handlers = self.handlers.write().await;
+        let chain = handlers.entry(kind).or_default();
+        let at = chain
+            .iter()
+            .position(|r| r.handler.id() > reg.handler.id())
+            .unwrap_or(chain.len());
+        chain.insert(at, reg);
+        Ok(())
+    }
+
+    /// The checks [`Self::subscribe`] makes.
+    fn registration(
+        &self,
+        kind: HookKind,
+        handler: Arc<dyn crate::extensions::runtime::ExtensionHandler>,
+        tool_filter: Option<String>,
+        matcher: Option<HookMatcher>,
+        permissions: PermissionSet,
+    ) -> Result<HandlerRegistration, String> {
         if self.is_worker_view() {
             return Err(format!(
                 "Extension '{}' cannot subscribe to a worker's hook view; subscribe to the host bus",
@@ -339,16 +377,12 @@ impl HookBus {
             ));
         }
 
-        let reg = HandlerRegistration {
+        Ok(HandlerRegistration {
             handler,
             tool_filter,
             matcher,
             permissions,
-        };
-
-        let mut handlers = self.handlers.write().await;
-        handlers.entry(kind).or_default().push(reg);
-        Ok(())
+        })
     }
 
     /// Emit a hook event to all registered handlers.
@@ -946,6 +980,14 @@ impl HookBus {
         for regs in handlers.values_mut() {
             regs.retain(|r| r.handler.id() != extension_id);
         }
+    }
+
+    /// The handler ids subscribed to `kind`, in chain order.
+    #[cfg(test)]
+    pub(crate) async fn chain(&self, kind: HookKind) -> Vec<String> {
+        let handlers = self.handlers.read().await;
+        let regs = handlers.get(&kind).into_iter().flatten();
+        regs.map(|r| r.handler.id().to_string()).collect()
     }
 
     /// Number of registered handlers across all hooks. On a worker view:

@@ -111,8 +111,9 @@ id, and `data` includes `old_session_id`, `new_session_id`, `message_count`, and
 `source`.
 
 `block`, `confirm`, and `modify` all stop the `before_tool_call` handler chain in
-registration order. Put high-priority security policy extensions earlier in plugin
-load order, and avoid granting trust to plugins that can modify tool inputs unless
+registration order: the byte order of the plugins' directory names, which reloading
+one extension keeps. Put high-priority security policy extensions earlier in that
+order, and avoid granting trust to plugins that can modify tool inputs unless
 you accept this ordering behavior.
 
 ## Notify-only hooks

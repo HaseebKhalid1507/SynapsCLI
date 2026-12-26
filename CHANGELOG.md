@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- **Reloading one extension keeps its place in the hook chain.**
+  `synaps daemon reload-extension` put the reloaded extension behind all
+  the others, so a guard could run after an extension that changes tool
+  inputs.
+
 ## [0.13.1] — 2026-12-21
 
 Several clients can now reconnect to the same session at once without

@@ -787,7 +787,7 @@ impl ExtensionManager {
                 let handler = lazy.clone().expect("subscriptions imply a lazy handler");
                 if let Err(error) = self
                     .hook_bus
-                    .subscribe(kind, handler, tool_filter, matcher, permissions.clone())
+                    .subscribe_extension(kind, handler, tool_filter, matcher, permissions.clone())
                     .await
                 {
                     unwind_deferred!();
@@ -956,7 +956,7 @@ impl ExtensionManager {
         // Register hook subscriptions
         for (kind, tool_filter, matcher) in subscriptions {
             self.hook_bus
-                .subscribe(
+                .subscribe_extension(
                     kind,
                     handler.clone(),
                     tool_filter,
@@ -2594,6 +2594,52 @@ mod tests {
 
         assert_eq!(mgr.count(), 1);
         assert_eq!(bus.handler_count().await, 1);
+        mgr.shutdown_all().await;
+    }
+
+    /// A reload keeps each extension's place in the chain, the order of
+    /// their directory names, also after a reload that failed.
+    #[tokio::test]
+    async fn a_reload_keeps_the_hook_order() {
+        use crate::extensions::hooks::events::HookKind;
+        let bus = Arc::new(HookBus::new());
+        let mut mgr = ExtensionManager::new(bus.clone());
+        let log = tempfile::tempdir().unwrap();
+        let manifest = |id: &str| -> ExtensionManifest {
+            let log = log.path().join(id).display().to_string();
+            serde_json::from_value(serde_json::json!({
+                "runtime": "process",
+                "command": "python3",
+                "args": ["tests/fixtures/process_extension.py", "normal", log],
+                "permissions": ["tools.intercept"],
+                "hooks": [{"hook": "before_tool_call"}],
+            }))
+            .unwrap()
+        };
+        let ids = ["00-first", "guard", "zz-last"];
+        for id in ids {
+            mgr.load(id, &manifest(id)).await.unwrap();
+        }
+        assert_eq!(bus.chain(HookKind::BeforeToolCall).await, ids);
+
+        for id in ids {
+            mgr.reload(id, &manifest(id), None).await.unwrap();
+            assert_eq!(
+                bus.chain(HookKind::BeforeToolCall).await,
+                ids,
+                "{id} reloaded"
+            );
+
+            let mut broken = manifest(id);
+            broken.command = "/definitely/not/a/real/extension-binary".into();
+            assert!(mgr.reload(id, &broken, None).await.is_err());
+            mgr.reload(id, &manifest(id), None).await.unwrap();
+            assert_eq!(
+                bus.chain(HookKind::BeforeToolCall).await,
+                ids,
+                "{id} failed, then reloaded"
+            );
+        }
         mgr.shutdown_all().await;
     }
 
