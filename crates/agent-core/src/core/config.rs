@@ -406,6 +406,12 @@ pub struct SubagentLimits {
     /// How deep workers may nest: 1 = only the foreground delegates,
     /// 2 = its workers may delegate once more, and so on. Default: 4.
     pub max_depth: u16,
+    /// `subagent.tool_hooks` (on | off): whether a worker's tool calls run
+    /// its caller's `before_tool_call` hooks (a guard extension's checks
+    /// and confirms) as the caller's own calls do. `off`: no
+    /// `before_tool_call` hook runs for a worker's calls. Read at each
+    /// worker spawn. Default: off.
+    pub tool_hooks: bool,
 }
 
 impl Default for SubagentLimits {
@@ -414,6 +420,7 @@ impl Default for SubagentLimits {
             max_concurrent: 16,
             max_total: 64,
             max_depth: 4,
+            tool_hooks: false,
         }
     }
 }
@@ -435,6 +442,13 @@ fn parse_subagent_config_key(
         "subagent.max_depth" => {
             config.max_depth =
                 u16::try_from(positive()?).map_err(|_| "expected a whole number from 1 to 65535")?
+        }
+        "subagent.tool_hooks" => {
+            config.tool_hooks = match value.trim() {
+                "on" | "true" | "1" | "yes" => true,
+                "off" | "false" | "0" | "no" => false,
+                _ => return Err("expected on or off"),
+            }
         }
         _ => return Err("unknown subagent key"),
     }
@@ -1686,6 +1700,7 @@ pub const KNOWN_CONFIG_KEYS: &[&str] = &[
     "subagent.max_concurrent",
     "subagent.max_total",
     "subagent.max_depth",
+    "subagent.tool_hooks",
     // Legacy flat spellings of `subagent.max_concurrent` / `subagent.max_total`.
     "subagent_max_concurrent",
     "subagent_max_total",
@@ -3019,6 +3034,24 @@ mod tests {
         assert_eq!(c.subagent.max_total, 64);
         assert_eq!(c.subagent.max_depth, 4);
         assert!(c.warnings.is_empty(), "warnings: {:?}", c.warnings);
+    }
+
+    #[test]
+    fn subagent_tool_hooks_defaults_off_and_parses_on_off() {
+        assert!(!super::load_config_from_str("").subagent.tool_hooks);
+        for (value, expected) in [("off", false), ("on", true), ("false", false), ("true", true)] {
+            let c = super::load_config_from_str(&format!("subagent.tool_hooks = {value}\n"));
+            assert_eq!(c.subagent.tool_hooks, expected, "{value}");
+            assert!(c.warnings.is_empty(), "{value}: {:?}", c.warnings);
+        }
+        let bad = super::load_config_from_str("subagent.tool_hooks = maybe\n");
+        assert!(!bad.subagent.tool_hooks, "an invalid value keeps the default");
+        assert!(
+            bad.warnings.iter().any(|w| w.contains("subagent.tool_hooks")),
+            "{:?}",
+            bad.warnings
+        );
+        assert!(super::KNOWN_CONFIG_KEYS.contains(&"subagent.tool_hooks"));
     }
 
     #[test]

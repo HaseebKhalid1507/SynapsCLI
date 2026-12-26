@@ -268,9 +268,13 @@ pub async fn execute_provider_tool_use(
     // `ctx` is spent.
     let session_id = ctx.capabilities.session_id.clone();
     let cwd = ctx.capabilities.cwd.clone();
+    // A subagent's calls with `subagent.tool_hooks = on` go through the
+    // worker's route to its caller's hooks, whichever loop runs them.
+    let routed = ctx.capabilities.hook_bus.clone().filter(|bus| bus.is_worker_route());
+    let hook_bus = routed.as_ref().unwrap_or(hook_bus);
     let decision = crate::runtime::resolve_before_tool_call_decision(
         input.clone(),
-        crate::runtime::emit_before_tool_call(
+        crate::runtime::emit_before_tool_call_with_id(
             hook_bus,
             &tool_name,
             Some(&runtime_name),
@@ -279,6 +283,7 @@ pub async fn execute_provider_tool_use(
             // (`null` for a worker, or a context that names none).
             session_id.as_deref(),
             cwd.as_deref(),
+            Some(&tool_id),
         )
         .await,
         ctx.capabilities.secret_prompt.as_ref(),
@@ -302,11 +307,14 @@ pub async fn execute_provider_tool_use(
     };
 
     let input_for_hook = input.clone();
-    let (result, is_error) = match tool.execute(input, ctx).await {
+    // A subagent started by this call takes its hooks from this turn.
+    let caller_hooks = crate::tools::CallerHooks { bus: hook_bus.clone(), auto_approve: false };
+    let run = tool.execute(input, ctx);
+    let (result, is_error) = match crate::tools::CALLER_HOOKS.scope(caller_hooks, run).await {
         Ok(output) => (output, false),
         Err(error) => (format!("Tool execution failed: {}", error), true),
     };
-    let result = crate::runtime::emit_after_tool_call(
+    let result = crate::runtime::emit_after_tool_call_outcome(
         hook_bus,
         &tool_name,
         Some(&runtime_name),
@@ -315,8 +323,11 @@ pub async fn execute_provider_tool_use(
         max_tool_output,
         session_id.as_deref(),
         cwd.as_deref(),
+        false,
+        Some(&tool_id),
     )
-    .await;
+    .await
+    .output;
 
     let mut response = serde_json::json!({
         "type": "tool_result",

@@ -10,6 +10,8 @@
 //! fail or change what the caller is doing.
 
 pub mod events;
+#[cfg(test)]
+mod worker_route_tests;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -192,6 +194,73 @@ pub struct HookBus {
     /// One permit per [`Self::notify`] delivery in flight
     /// ([`NOTIFY_MAX_IN_FLIGHT`]).
     notify_slots: Arc<tokio::sync::Semaphore>,
+    /// Set on a subagent worker's bus with `subagent.tool_hooks = on`: where
+    /// its `before_tool_call` events go. `None` everywhere else. Independent
+    /// of `transforms_of`; a worker's bus may carry both
+    /// ([`Self::with_worker_transforms_of`]).
+    worker_route: Option<WorkerRoute>,
+}
+
+/// A worker's route to its caller's `before_tool_call` hooks (see
+/// [`HookBus::worker_route`]).
+struct WorkerRoute {
+    /// The calling session's bus and tokio runtime. A worker runs on its own
+    /// current-thread runtime, which is dropped when the worker ends. An
+    /// extension process started or restarted from inside it would tie its
+    /// pipes and reader task to that runtime and lose them with the worker,
+    /// so the caller's handlers always run on the caller's. `None`: the spawn
+    /// found no route ([`HookBus::worker_route_missing`]).
+    caller: Option<(Arc<HookBus>, tokio::runtime::Handle)>,
+    /// The conversation that started the worker (`None` when its caller
+    /// has none).
+    session_id: Option<String>,
+    /// The worker's id as its caller sees it (`sa_N`).
+    subagent_id: String,
+}
+
+/// `caller.emit(&event)` as a boxed `Send` future: [`HookBus::emit`] reaches
+/// this through a worker route, and an `async` block here would make its
+/// future's `Send` bound depend on itself.
+fn emit_on(
+    caller: Arc<HookBus>,
+    event: HookEvent,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = HookResult> + Send>> {
+    Box::pin(async move { caller.emit(&event).await })
+}
+
+impl WorkerRoute {
+    /// Run the caller's `before_tool_call` chain for one of the worker's
+    /// calls, stamped with the caller's conversation and the worker's id.
+    /// A chain that cannot run (no route, the caller's runtime is gone, or a
+    /// handler panicked) blocks the call: a guard is never skipped.
+    async fn before_tool_call(&self, event: &HookEvent) -> HookResult {
+        let Some((caller, host)) = &self.caller else {
+            return self.blocked("no route to the caller's hooks");
+        };
+        let mut event = event.clone();
+        if event.session_id.is_none() {
+            event = event.with_session(self.session_id.as_deref());
+        }
+        event.subagent_id.get_or_insert_with(|| self.subagent_id.clone());
+        let caller = Arc::clone(caller);
+        match host.spawn(emit_on(caller, event)).await {
+            Ok(result) => result,
+            Err(error) => self.blocked(&error.to_string()),
+        }
+    }
+
+    fn blocked(&self, why: &str) -> HookResult {
+        tracing::warn!(
+            subagent_id = %self.subagent_id,
+            why,
+            "before_tool_call hooks could not run for a subagent tool call; blocking it"
+        );
+        HookResult::Block {
+            reason: format!(
+                "the before_tool_call hooks could not run for this subagent tool call ({why})"
+            ),
+        }
+    }
 }
 
 impl HookBus {
@@ -204,7 +273,61 @@ impl HookBus {
             generations: std::sync::Mutex::new(HashMap::new()),
             transforms_of: None,
             notify_slots: Arc::new(tokio::sync::Semaphore::new(NOTIFY_MAX_IN_FLIGHT)),
+            worker_route: None,
         }
+    }
+
+    /// A subagent worker's bus with `subagent.tool_hooks = on`: each
+    /// `before_tool_call` the worker emits runs `caller`'s chain instead, on
+    /// `host` (the caller's runtime), with `session_id` set to the caller's
+    /// conversation when the event has none (subject to
+    /// `SYNAPS_HOOK_SESSION_ID=0`) and `subagent_id` set to the worker's id.
+    /// The result, a `Confirm` included, is the caller's chain's; who answers
+    /// a `Confirm` is the worker runtime's confirm route. Every other hook
+    /// kind finds no handlers here, as on an empty bus, unless the host's
+    /// output transforms are layered on
+    /// ([`Self::with_worker_transforms_of`]).
+    pub fn worker_route(
+        caller: Arc<HookBus>,
+        host: tokio::runtime::Handle,
+        session_id: Option<String>,
+        subagent_id: String,
+    ) -> Self {
+        Self::routed(Some((caller, host)), session_id, subagent_id)
+    }
+
+    /// The bus of a worker that should run its caller's hooks but was started
+    /// with no route to them: every `before_tool_call` is blocked.
+    pub fn worker_route_missing(subagent_id: String) -> Self {
+        Self::routed(None, None, subagent_id)
+    }
+
+    fn routed(
+        caller: Option<(Arc<HookBus>, tokio::runtime::Handle)>,
+        session_id: Option<String>,
+        subagent_id: String,
+    ) -> Self {
+        Self {
+            worker_route: Some(WorkerRoute {
+                caller,
+                session_id,
+                subagent_id,
+            }),
+            ..Self::new()
+        }
+    }
+
+    /// Whether this is a worker's bus routed to a caller's hooks.
+    pub fn is_worker_route(&self) -> bool {
+        self.worker_route.is_some()
+    }
+
+    /// This route plus the host output transforms of `view`
+    /// ([`Self::worker_transforms`]), if it has any: binding a route replaces
+    /// the worker's bus, which must not lose them.
+    pub fn with_worker_transforms_of(mut self, view: &HookBus) -> Self {
+        self.transforms_of = view.transforms_of.clone();
+        self
     }
 
     /// The hook bus a subagent worker runs with: a read-only view of
@@ -462,6 +585,19 @@ impl HookBus {
     /// `after_tool_call` transform handlers run, each through
     /// `handle_no_spawn`; every other kind returns `Continue` at once.
     pub async fn emit(&self, event: &HookEvent) -> HookResult {
+        let of_worker;
+        let mut event = event;
+        if let Some(route) = &self.worker_route {
+            if event.kind == HookKind::BeforeToolCall {
+                return route.before_tool_call(event).await;
+            }
+            if event.kind == HookKind::AfterToolCall {
+                let mut stamped = event.clone();
+                stamped.subagent_id = Some(route.subagent_id.clone());
+                of_worker = stamped;
+                event = &of_worker;
+            }
+        }
         // Snapshot the handler list and drop the lock immediately.
         // This prevents holding the RwLock across async handler calls
         // (which could block subscribe/unsubscribe for the entire

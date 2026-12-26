@@ -13,6 +13,14 @@ All notable changes to this project will be documented in this file.
   is disabled, blocks nothing. A subscription with an unknown key that says
   `"block"` (a misspelled `on_failure`) now fails to load. See
   [hooks.md](docs/extensions/hooks.md#manifest-syntax).
+- **Guards can cover subagents.** `subagent.tool_hooks = on` (default `off`,
+  also in `/settings`) runs the calling chat's `before_tool_call` hooks on its
+  subagents' tool calls, with the chat's confirm prompts. The events carry the
+  chat's `session_id` and the worker's `subagent_id`, and a guard that is down
+  blocks those calls too. See
+  [hooks.md](docs/extensions/hooks.md#subagent-workers).
+- **Tool hooks name their call.** `before_tool_call` and `after_tool_call`
+  carry `tool_call_id`, the same on both events of one call.
 
 ## [0.13.1] — 2026-12-21
 

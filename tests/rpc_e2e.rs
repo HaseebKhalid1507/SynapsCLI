@@ -1418,3 +1418,253 @@ mod tier2 {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Tool hooks of the foreground and of subagents, on the real binary
+// ---------------------------------------------------------------------------
+
+/// A turn's tool calls, and those of the subagents it starts, against a
+/// loopback model. The foreground calls `read`, then starts two `subagent`s
+/// in one turn, and each of them calls `read`.
+mod tool_hooks {
+    use super::*;
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    const SECRET: &str = "contents-of-the-guarded-file";
+    const AUTH: &str = r#"{"anthropic": {"type": "oauth", "refresh": "synthetic-refresh", "access": "synthetic-token", "expires": 9999999999999}}"#;
+
+    /// One model answer: the given `(id, name, input)` tool calls, or with
+    /// none the text "done".
+    fn sse(calls: &[(&str, &str, Value)]) -> String {
+        let mut events = vec![json!({"type": "message_start", "message": {
+            "id": "msg", "type": "message", "role": "assistant", "content": [],
+            "model": "claude-sonnet-4-6", "stop_reason": null, "stop_sequence": null,
+            "usage": {"input_tokens": 1, "output_tokens": 0}}})];
+        for (index, (id, name, input)) in calls.iter().enumerate() {
+            events.push(json!({"type": "content_block_start", "index": index,
+                "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}}));
+            events.push(json!({"type": "content_block_delta", "index": index,
+                "delta": {"type": "input_json_delta", "partial_json": input.to_string()}}));
+            events.push(json!({"type": "content_block_stop", "index": index}));
+        }
+        if calls.is_empty() {
+            events.push(json!({"type": "content_block_start", "index": 0,
+                "content_block": {"type": "text", "text": ""}}));
+            events.push(json!({"type": "content_block_delta", "index": 0,
+                "delta": {"type": "text_delta", "text": "done"}}));
+            events.push(json!({"type": "content_block_stop", "index": 0}));
+        }
+        let stop = if calls.is_empty() { "end_turn" } else { "tool_use" };
+        events.push(json!({"type": "message_delta",
+            "delta": {"stop_reason": stop, "stop_sequence": null},
+            "usage": {"output_tokens": 1}}));
+        events.push(json!({"type": "message_stop"}));
+        events.iter().map(|e| format!("data: {e}\n\n")).collect()
+    }
+
+    fn tool_results(body: &Value) -> Vec<(String, String)> {
+        let mut found = Vec::new();
+        for message in body["messages"].as_array().into_iter().flatten() {
+            for block in message["content"].as_array().into_iter().flatten() {
+                if block["type"] == "tool_result" {
+                    let id = block["tool_use_id"].as_str().unwrap_or_default();
+                    found.push((id.to_string(), block["content"].to_string()));
+                }
+            }
+        }
+        found
+    }
+
+    fn answer(body: &Value, file: &str) -> String {
+        let system = body["system"].to_string();
+        let read = json!({"path": file});
+        let results = tool_results(body).len();
+        for worker in ["a", "b"] {
+            if system.contains(&format!("You are test worker {worker}.")) {
+                return match results {
+                    0 => sse(&[(&format!("toolu_wk_{worker}"), "read", read)]),
+                    _ => sse(&[]),
+                };
+            }
+        }
+        let spawn = |worker: &str| {
+            json!({"system_prompt": format!("You are test worker {worker}."), "task": "Read it."})
+        };
+        match results {
+            0 => sse(&[("toolu_fg_read", "read", read)]),
+            1 => sse(&[
+                ("toolu_fg_a", "subagent", spawn("a")),
+                ("toolu_fg_b", "subagent", spawn("b")),
+            ]),
+            _ => sse(&[]),
+        }
+    }
+
+    /// Loopback `/v1/messages`; records every request body.
+    async fn model(file: String) -> (String, Arc<Mutex<Vec<Value>>>) {
+        let bodies: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let seen = Arc::clone(&bodies);
+        let app = axum::Router::new()
+            .route(
+                "/v1/messages",
+                axum::routing::post(move |body: String| {
+                    let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                    let sse = answer(&body, &file);
+                    seen.lock().unwrap().push(body);
+                    async move { ([("content-type", "text/event-stream")], sse) }
+                }),
+            )
+            .layer(axum::extract::DefaultBodyLimit::disable());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, bodies)
+    }
+
+    /// Runs the one turn with the plugin `name` installed and returns the
+    /// result of each of the three `read` calls, by tool call id.
+    async fn run(
+        config: &str,
+        name: &str,
+        extension: Value,
+    ) -> std::collections::HashMap<String, String> {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("guarded.txt");
+        std::fs::write(&file, SECRET).unwrap();
+        let (url, bodies) = model(file.to_string_lossy().into_owned()).await;
+        let mut child = RpcChild::spawn_with_env(
+            &[],
+            |home| {
+                let base = home.join(".synaps-cli");
+                let plugin = base.join(format!("plugins/{name}/.synaps-plugin"));
+                std::fs::create_dir_all(&plugin).unwrap();
+                let manifest = json!({"name": name, "version": "0.1.0", "extension": extension});
+                std::fs::write(plugin.join("plugin.json"), manifest.to_string()).unwrap();
+                std::fs::write(
+                    base.join("config"),
+                    format!("model = claude-sonnet-4-6\n{config}"),
+                )
+                .unwrap();
+                std::fs::write(base.join("auth.json"), AUTH).unwrap();
+            },
+            &[("SYNAPS_ANTHROPIC_BASE_URL", &url)],
+        )
+        .await
+        .expect("spawn rpc");
+        let ready = child.recv_timeout(Duration::from_secs(20)).await.expect("ready");
+        assert_eq!(ready["type"], "ready", "{ready}");
+        child
+            .send(&json!({"type": "prompt", "id": "p1", "message": "go"}))
+            .await
+            .expect("prompt");
+        loop {
+            let frame = child
+                .recv_timeout(Duration::from_secs(60))
+                .await
+                .expect("frame");
+            if frame["type"] == "response" && frame["command"] == "prompt" {
+                assert_eq!(frame["ok"], true, "{frame}");
+                break;
+            }
+        }
+        child.shutdown().await.expect("clean shutdown");
+
+        let bodies = bodies.lock().unwrap();
+        let results: std::collections::HashMap<String, String> = bodies
+            .iter()
+            .flat_map(tool_results)
+            .filter(|(id, _)| id == "toolu_fg_read" || id.starts_with("toolu_wk_"))
+            .collect();
+        assert_eq!(results.len(), 3, "{bodies:#?}");
+        results
+    }
+
+    /// A guard plugin with `on_failure: "block"` whose process exits at
+    /// start: the foreground's `read` is blocked, and with
+    /// `subagent.tool_hooks = on` a subagent's `read` too. Off, the default,
+    /// leaves the subagents' calls alone.
+    #[tokio::test]
+    async fn a_guard_that_exits_at_start_blocks_the_calls_it_covers() {
+        let guard = json!({
+            "protocol_version": 1,
+            "runtime": "process",
+            "command": "false",
+            "permissions": ["tools.intercept"],
+            "hooks": [{"hook": "before_tool_call", "tool": "read", "on_failure": "block"}]
+        });
+        let blocked = "Tool call blocked by extension: guard sentry didn't answer";
+        for (config, workers_guarded) in [("", false), ("subagent.tool_hooks = on\n", true)] {
+            let results = run(config, "sentry", guard.clone()).await;
+            let fg = &results["toolu_fg_read"];
+            assert!(fg.contains(blocked) && !fg.contains(SECRET), "{config}: {fg}");
+            for id in ["toolu_wk_a", "toolu_wk_b"] {
+                let worker = &results[id];
+                assert_eq!(worker.contains(blocked), workers_guarded, "{config}: {worker}");
+                assert_eq!(worker.contains(SECRET), !workers_guarded, "{config}: {worker}");
+            }
+        }
+    }
+
+    /// `before_tool_call` and `after_tool_call` of one call carry the same
+    /// `tool_call_id`; with `subagent.tool_hooks = on` both carry the
+    /// worker's `subagent_id`, and two parallel workers keep their own. Off,
+    /// a worker sends no `before_tool_call` and no `subagent_id`.
+    #[tokio::test]
+    async fn tool_events_name_their_call_and_their_worker() {
+        let fixture = std::env::current_dir()
+            .unwrap()
+            .join("tests/fixtures/hook_spy_extension.py");
+        for (config, on) in [("", false), ("subagent.tool_hooks = on\n", true)] {
+            let log_dir = TempDir::new().unwrap();
+            let log = log_dir.path().join("events.jsonl");
+            let spy = json!({
+                "protocol_version": 1,
+                "runtime": "process",
+                "command": "python3",
+                "args": [fixture, log],
+                "permissions": ["tools.intercept", "tools.transform_output"],
+                "hooks": [{"hook": "before_tool_call"}, {"hook": "after_tool_call"}]
+            });
+            run(config, "spy", spy).await;
+
+            let events: Vec<Value> = std::fs::read_to_string(&log)
+                .expect("hook events")
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let of = |call: &str, kind: &str| -> Vec<&Value> {
+                events
+                    .iter()
+                    .filter(|e| e["tool_call_id"] == call && e["kind"] == kind)
+                    .collect()
+            };
+            for call in ["toolu_fg_read", "toolu_fg_a", "toolu_fg_b"] {
+                for kind in ["before_tool_call", "after_tool_call"] {
+                    let found = of(call, kind);
+                    assert_eq!(found.len(), 1, "{config}{call} {kind}: {events:#?}");
+                    assert!(found[0].get("subagent_id").is_none(), "{}", found[0]);
+                }
+            }
+            let mut workers = Vec::new();
+            for call in ["toolu_wk_a", "toolu_wk_b"] {
+                let after = of(call, "after_tool_call");
+                assert_eq!(after.len(), 1, "{config}{call}: {events:#?}");
+                let before = of(call, "before_tool_call");
+                if !on {
+                    assert!(before.is_empty(), "{before:#?}");
+                    assert!(after[0].get("subagent_id").is_none(), "{}", after[0]);
+                    continue;
+                }
+                assert_eq!(before.len(), 1, "{call}: {events:#?}");
+                let id = before[0]["subagent_id"].as_str().expect("subagent_id");
+                assert!(id.starts_with("sa_"), "{id}");
+                assert_eq!(after[0]["subagent_id"], id, "{call}");
+                workers.push(id.to_string());
+            }
+            if on {
+                assert_ne!(workers[0], workers[1], "each worker has its own id");
+            }
+        }
+    }
+}
