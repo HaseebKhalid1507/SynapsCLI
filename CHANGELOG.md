@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- **Resized images no longer lock a chat.** On Anthropic models, an image
+  wider or taller than 2000 px is resized before it is sent, and can come
+  out larger than its original. The 20 MiB image budget only counted the
+  originals, so a chat just under it could go over once resized. That
+  request and every later one failed with `Attachments exceed the encoded
+  history byte limit`. Images are now counted at the size they are sent,
+  and the oldest are left out with a note, as for any other full budget.
+  Your own new attachments are still refused, not dropped, when they can't
+  fit together, and the next message goes through.
+
 ## [0.13.1] — 2026-12-21
 
 Several clients can now reconnect to the same session at once without
