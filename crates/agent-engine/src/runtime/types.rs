@@ -22,6 +22,8 @@ pub use agent_core::{AgentEvent, LlmEvent, SessionEvent, StreamEvent};
 /// e.g. the grant's deadline, was cut by the driver ending).
 #[derive(Debug, Clone, Default)]
 pub struct TurnCompletion {
+    /// Host-selected trigger, never inferred from user or event text.
+    pub(super) event_started: bool,
     completed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// `0` = unset, else `CancelCause as u8`.
     cancel_cause: std::sync::Arc<std::sync::atomic::AtomicU8>,
@@ -69,6 +71,15 @@ impl CancelCause {
 impl TurnCompletion {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An automatically triggered event turn, not a user or driver request.
+    /// A provider can legitimately complete such a turn without a reply.
+    pub fn for_event() -> Self {
+        Self {
+            event_started: true,
+            ..Self::default()
+        }
     }
 
     /// A turn whose un-noted cancels are `cause`'s (see the type docs).

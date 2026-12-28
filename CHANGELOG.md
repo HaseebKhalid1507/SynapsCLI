@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- **An empty Codex reply no longer holds up a chat for minutes.** On an
+  automatic event turn, Codex can finish without saying anything. Synaps
+  checks for waiting input immediately, so a final transcript can follow a
+  silent draft. For a typed prompt, Synaps retries an empty reply once
+  after one second, then reports the missing reply. Network errors and
+  overloads keep their existing retry limits.
+
 ## [0.13.1] — 2026-12-21
 
 Several clients can now reconnect to the same session at once without

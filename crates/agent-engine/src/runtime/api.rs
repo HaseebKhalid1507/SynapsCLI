@@ -918,6 +918,8 @@ pub struct ApiOptions {
     pub anthropic_execution_plan: Option<crate::runtime::openai::catalog::AnthropicExecutionPlan>,
     /// Foreground/worker/internal request role.
     pub codex_request_role: crate::runtime::openai::catalog::CodexRequestRole,
+    /// Only event-driven rounds can finish without a Codex reply.
+    pub(super) codex_empty_policy: super::openai::stream::CodexEmptyPolicy,
     /// The Anthropic request's `thinking.display`
     /// ([`crate::Runtime::wire_thinking_display`]). The default (summarized)
     /// keeps every body byte-identical to before the setting existed.
@@ -1449,6 +1451,7 @@ impl ApiMethods {
                     &options.token_cache,
                     max_retries,
                     options.codex_request_role,
+                    options.codex_empty_policy,
                     options.tool_session_id.as_ref(),
                     options.session_tool_set.as_ref(),
                     options.tool_context.as_ref(),

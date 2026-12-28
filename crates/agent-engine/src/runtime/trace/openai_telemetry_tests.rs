@@ -227,6 +227,7 @@ async fn drive_codex(upstream: &str, trace: &TraceContext, max_retries: u32) {
         None,
         agent_core::reasoning::ReasoningLevel::Medium,
         CodexRequestRole::Foreground,
+        Default::default(),
         &CancellationToken::new(),
         max_retries,
         trace,

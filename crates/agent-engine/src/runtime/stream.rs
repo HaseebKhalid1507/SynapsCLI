@@ -1,5 +1,6 @@
 use super::api::ApiMethods;
 use super::helpers::HelperMethods;
+use super::openai::stream::CodexEmptyPolicy;
 use super::types::{AuthState, LlmEvent, SessionEvent, StreamEvent};
 use super::{
     emit_after_tool_call_outcome, emit_before_tool_call, resolve_before_tool_call_decision,
@@ -542,7 +543,7 @@ pub(super) fn rebuild_stale_tool_set(
 /// Fire `on_message_complete` for one finished assistant message and apply
 /// an advisory work phase the extension reports back. The one place the
 /// event is built. Called once for every assistant message the stream loop
-/// keeps (pushed to history, or the empty reply after a tool round, which
+/// keeps (pushed to history, or a legitimate empty completion, which
 /// is not pushed): the normal path, the empty reply, the usage-budget stop
 /// and the batched `context_checkpoint` rejection. A response the loop
 /// drops (an empty reply that is an error, a cancel or over a usage
@@ -1062,7 +1063,15 @@ impl StreamMethods {
             Some(tx.clone()),
         );
         options.tool_context = Some(turn_tools.clone());
-        let options = options;
+        // The trigger belongs to the host, not to the words in a message.
+        // Never turn a missing reply to a typed prompt into a silent success.
+        if turn_completion.event_started
+            && options.codex_request_role == super::openai::catalog::CodexRequestRole::Foreground
+            && super::openai::resolve_route(&model)
+                .is_some_and(|route| route.wire == super::openai::WireProtocol::CodexResponses)
+        {
+            options.codex_empty_policy = CodexEmptyPolicy::AllowSilence;
+        }
 
         let (activation_authority, activation_prompt_allowed) =
             activation_policy(activation_confirm, auto_approve_confirms);
@@ -1121,6 +1130,9 @@ impl StreamMethods {
                     None => (drain(), None),
                 };
                 if let Some(budget) = owner_budget {
+                    // From this drain on, the owner is waiting for a reply,
+                    // even when the two budgets happen to be identical.
+                    options.codex_empty_policy = CodexEmptyPolicy::RequireOutput;
                     if &budget != budget_meter.budget() {
                         tracing::info!(
                             event = "turn_budget_owner_steer",
@@ -2010,23 +2022,16 @@ impl StreamMethods {
 
             // Check if Claude wants to use tools
             if let Some(content) = response["content"].as_array() {
-                // Defense-in-depth (task #130): a response with zero content
-                // blocks is degenerate. Never push an empty assistant turn (it
-                // poisons history) and never treat it as a clean end-of-turn —
-                // that silent swallow is the "stopping" bug. The Anthropic path
-                // already converts this to an Err in classify_stream_outcome;
-                // this guards any other provider path that yields Ok(empty).
-                //
-                // EXCEPT on user cancellation: a cancelled stream legitimately
-                // returns empty content, and that is a clean stop — not an
-                // error. Surfacing the scary message there would make every
-                // cancel look like a crash.
-                //
-                // F19: after a tool_result round (round > 0), an empty end_turn
-                // is a legitimate "nothing more to add" — the model already
-                // emitted text before the tool_use. Commit history cleanly
-                // instead of dropping the entire turn as an error.
-                if content.is_empty() {
+                // A confirmed silent Codex event takes the normal no-tool path:
+                // fire the hook, drain new steering (e.g. a final transcript),
+                // and honor the completion gate. Other empty replies still hit
+                // the #130 guard, including the existing cancellation, usage
+                // limit and post-tool (F19) exceptions. Never persist a blank
+                // assistant message.
+                let silent_event = round_options.codex_empty_policy == CodexEmptyPolicy::AllowSilence
+                    && !response_cancelled
+                    && usage_exhausted.is_none();
+                if content.is_empty() && !silent_event {
                     if let Some(dimension) = usage_exhausted {
                         finish_budget_exceeded!(dimension);
                     }
@@ -2075,11 +2080,13 @@ impl StreamMethods {
                     }
                 }
 
-                // Add assistant's response to conversation
-                messages.push(Arc::new(json!({
-                    "role": "assistant",
-                    "content": content
-                })));
+                // A silent event has no assistant message to persist or replay.
+                if !content.is_empty() {
+                    messages.push(Arc::new(json!({
+                        "role": "assistant",
+                        "content": content
+                    })));
+                }
 
                 if let Some(dimension) = usage_exhausted {
                     // Keep the paid-for response; none of its calls run.
@@ -6570,6 +6577,127 @@ mod rich_output_tests {
             select_tool_result_content(None, None, "short", 10),
             Value::String("short".into())
         );
+    }
+
+    // Hold the first reply until a final transcript (or the owner) has
+    // steered. A retry of the original bytes cannot satisfy these assertions.
+    #[tokio::test]
+    async fn codex_silent_event_delivers_pending_steering_without_a_blank_message() {
+        use crate::runtime::{
+            budget::OwnerSteerBudget, openai::CODEX_TEST_ENDPOINT, TurnCompletion,
+        };
+        const EMPTY: &str = concat!(
+            "data: {\"type\":\"response.content_part.added\",\"part\":{\"type\":\"output_text\",\"text\":\"\"}}\n\n",
+            "data: {\"type\":\"response.output_text.done\",\"text\":\"\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":14,\"output_tokens\":3}}}\n\n",
+        );
+        const TEXT: &str = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"heard\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{}}\n\n",
+        );
+        for (owner, follow_up) in [(false, false), (false, true), (true, true)] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (steer_tx, steer_rx) = mpsc::unbounded_channel();
+            let (hooks, hook) = phase_hook_bus(false).await;
+            let completion = TurnCompletion::for_event();
+            let lift = Arc::new(OwnerSteerBudget::default());
+            let mut session = harness_session(
+                String::new(),
+                probe_registry(),
+                tx,
+                crate::tools::shell::SessionManager::new(
+                    crate::tools::shell::ShellConfig::default(),
+                ),
+                hooks,
+                fresh_tool_session(),
+                Default::default(),
+                false,
+                "openai-codex/gpt-6.3-astra",
+            );
+            session.turn_completion = completion.clone();
+            session.steering_rx = Some(steer_rx);
+            session.owner_steer_budget = Some(lift.clone());
+            session.reasoning_level = agent_core::reasoning::ReasoningLevel::Medium;
+            let budget = session.turn_budget.clone();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let seen = requests.clone();
+            let app = Router::new().route(
+                "/codex/responses",
+                post(move |body: bytes::Bytes| {
+                    let mut seen = seen.lock().unwrap();
+                    seen.push(serde_json::from_slice::<Value>(&body).unwrap());
+                    let reply = match seen.len() {
+                        1 => {
+                            if follow_up {
+                                let steer = || steer_tx.send("FINAL".into()).is_ok();
+                                if owner {
+                                    assert!(lift.send_owner_steer(budget.clone(), steer));
+                                } else {
+                                    assert!(steer());
+                                }
+                            }
+                            EMPTY
+                        }
+                        // Once the owner steers, output is required even when the
+                        // turn budget hasn't changed: the next blank must retry.
+                        2 if owner => EMPTY,
+                        _ => TEXT,
+                    };
+                    async move { ([("content-type", "text/event-stream")], reply) }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let initial = vec![Arc::new(json!({"role":"user","content":"draft"}))];
+            let run = CODEX_TEST_ENDPOINT.scope(
+                format!("http://{addr}"),
+                StreamMethods::run_stream_internal(session, initial),
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(12), run)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(completion.completed());
+            let mut history = Vec::new();
+            let (mut delivered, mut retries, mut billed) = (0, 0, 0);
+            while let Ok(event) = rx.try_recv() {
+                match event {
+                    StreamEvent::Session(SessionEvent::Error(e)) => panic!("{e:?}"),
+                    StreamEvent::Session(SessionEvent::MessageHistory(m)) => history = m,
+                    StreamEvent::Session(SessionEvent::Retry(_)) => retries += 1,
+                    StreamEvent::Session(SessionEvent::Usage { input_tokens, .. }) => {
+                        billed += input_tokens
+                    }
+                    StreamEvent::Agent(crate::AgentEvent::SteeringDelivered { .. }) => {
+                        delivered += 1
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(retries, usize::from(owner));
+            assert_eq!(delivered, usize::from(follow_up));
+            assert_eq!(billed, if owner { 28 } else { 14 });
+            assert_eq!(history.len(), if follow_up { 3 } else { 1 });
+            let seen = requests.lock().unwrap();
+            assert_eq!(seen.len(), 1 + delivered + retries);
+            assert!(!seen[0]["input"].to_string().contains("FINAL"));
+            if follow_up {
+                assert_eq!(history[2]["content"][0]["text"], "heard");
+                assert_eq!(seen[1]["input"].to_string().matches("FINAL").count(), 1);
+                assert!(!seen[1]["input"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["role"] == "assistant"));
+                if owner {
+                    assert_eq!(seen[1], seen[2]);
+                }
+            }
+            let messages = hook.messages.lock().unwrap();
+            assert_eq!(messages.len(), 1 + delivered);
+            assert_eq!(messages[0].as_deref(), Some(""));
+        }
     }
 
     /// F19 regression: an empty end_turn AFTER a tool_result round is a
