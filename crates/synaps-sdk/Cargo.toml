@@ -1,0 +1,27 @@
+[package]
+name = "synaps-agent-sdk"
+# Its own version, not the workspace's: the SDK and Synaps release separately.
+version = "0.0.2"
+edition = "2021"
+rust-version = "1.88"
+description = "Put a Synaps agent into any app: a client for the Synaps daemon"
+license = "Apache-2.0"
+repository = "https://github.com/HaseebKhalid1507/SynapsCLI"
+readme = "README.md"
+# Not ready for users yet: the API still changes. Remove for 0.1.0.
+publish = false
+
+[lib]
+name = "synaps_sdk"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+tokio = { version = "1.0", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1.0", features = ["macros", "rt"] }
