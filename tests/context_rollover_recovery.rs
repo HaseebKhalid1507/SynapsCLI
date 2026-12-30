@@ -342,6 +342,8 @@ enum Fault {
     Nothing,
     /// The archive store cannot be opened, so the seal fails.
     Seal,
+    /// The same, with a history that no longer fits the context window.
+    SealAtCapacity,
     /// The frontend answers the save of the new window with an error.
     HeadSave,
 }
@@ -395,6 +397,9 @@ async fn rollover_turn_over(
     let (url, hits, _) = spawn_stub(Script::Sse(ANTHROPIC_SSE)).await;
     std::env::set_var("SYNAPS_ANTHROPIC_BASE_URL", url);
     let mut rt = runtime(6).await;
+    if fault == Fault::SealAtCapacity {
+        rt.set_context_window(Some(200_000));
+    }
     rt.set_cwd(Some(chat_folder.to_path_buf()));
     let mut extensions = ExtensionManager::new(rt.hook_bus().clone());
     let log = match hook_mode {
@@ -404,7 +409,7 @@ async fn rollover_turn_over(
         ),
         None => None,
     };
-    if fault == Fault::Seal {
+    if matches!(fault, Fault::Seal | Fault::SealAtCapacity) {
         // A file where the store's directory would be.
         std::fs::write(home.base_dir().join("context-archives"), b"not a directory").unwrap();
     }
@@ -414,10 +419,14 @@ async fn rollover_turn_over(
     let rollover = pressure + 10_000;
     rt.context_management_command(&format!("auto {pressure} {rollover}"))
         .unwrap();
+    let evidence = match fault {
+        Fault::SealAtCapacity => 25_000, // ~270k tokens
+        _ => rollover as usize / 10,
+    };
     let mut history = vec![
         user("Do not deploy.".into()),
         Arc::new(
-            json!({"role":"assistant", "content":"Archivable prior evidence. ".repeat(rollover as usize / 10)}),
+            json!({"role":"assistant", "content":"Archivable prior evidence. ".repeat(evidence)}),
         ),
         user("Continue only remaining work.".into()),
         Arc::new(json!({"role":"assistant", "content":"Last bounded result."})),
@@ -627,14 +636,42 @@ async fn no_hook_can_change_or_hold_up_a_rollover() {
     }
 }
 
-/// Only an archive that was sealed is announced: when the seal fails the
-/// turn stops with the history kept, and no event is sent.
+/// Only an archive that was sealed is announced. When the seal fails and the
+/// request still fits, the turn goes on with the history kept whole.
 #[tokio::test]
 #[serial]
 async fn a_failed_seal_announces_nothing() {
     let home = HomeGuard::new();
     let chat = tempfile::tempdir().unwrap();
     let run = rollover_turn(&home, chat.path(), Some("record"), 0, true).await;
+    assert_eq!(run.rolled.errors, Vec::<String>::new());
+    assert_eq!(
+        (run.rolled.provider_requests, run.rolled.head_saves),
+        (1, 0)
+    );
+    assert_eq!(run.rolled.window, "window 1");
+    assert!(run.rolled.retained.contains("Archivable prior evidence."));
+    assert_eq!(run.archive_id, None);
+    // The extension was up for the whole turn and through its shutdown.
+    assert_eq!(run.hook_events, Vec::<serde_json::Value>::new());
+}
+
+/// At hard capacity there is no request to go on with: a failed seal stops
+/// the turn before the network, with the history kept.
+#[tokio::test]
+#[serial]
+async fn a_failed_seal_at_hard_capacity_stops_the_turn() {
+    let home = HomeGuard::new();
+    let chat = tempfile::tempdir().unwrap();
+    let run = rollover_turn_over(
+        &home,
+        chat.path(),
+        None,
+        0,
+        Fault::SealAtCapacity,
+        Vec::new(),
+    )
+    .await;
     assert!(
         run.rolled.errors.iter().any(|e| e.contains("archive commit failed; history retained")),
         "{:?}",
@@ -642,9 +679,7 @@ async fn a_failed_seal_announces_nothing() {
     );
     assert_eq!((run.rolled.provider_requests, run.rolled.head_saves), (0, 0));
     assert_eq!(run.rolled.window, "window 1");
-    assert_eq!(run.archive_id, None);
-    // The extension was up for the whole turn and through its shutdown.
-    assert_eq!(run.hook_events, Vec::<serde_json::Value>::new());
+    assert!(run.rolled.retained.contains("Archivable prior evidence."));
 }
 
 /// The archive files (`<id>.json`) anywhere under `dir`.

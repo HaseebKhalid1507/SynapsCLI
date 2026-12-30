@@ -11,6 +11,9 @@ All notable changes to this project will be documented in this file.
   local OpenAI-compatible server), a request could fail with "error sending
   request" when the subagent that opened the connection had just ended. Each
   runtime now uses its own HTTP client; accounts and cooldowns stay shared.
+- **A context rollover whose archive cannot be saved** no longer ends the turn
+  while the request still fits. The turn goes on with its full history and the
+  rollover is retried. At hard capacity it still stops, with the history kept.
 
 ## [0.13.1] — 2026-12-21
 

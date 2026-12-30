@@ -1672,6 +1672,25 @@ impl StreamMethods {
                                 send_history!();
                                 return Err(super::continuation::unproductive_rollover_error());
                             }
+                            // Nothing was dropped: go on with the full
+                            // history while it fits, and retry after the
+                            // policy's cooldown.
+                            Ok(super::continuation::RolloverPreparation::ArchiveFailed(error))
+                                if !time_checkpoint
+                                    && decision.action != ContextAction::HardStop =>
+                            {
+                                tracing::warn!(%error, "context rollover deferred");
+                                continuation
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .policy
+                                    .defer_unproductive_rollover(assessment.used_tokens());
+                                current_advisory = Some(ContextAdvisory::ArchiveFailed);
+                            }
+                            Ok(super::continuation::RolloverPreparation::ArchiveFailed(error)) => {
+                                send_history!();
+                                return Err(error);
+                            }
                             Ok(super::continuation::RolloverPreparation::Ready(prepared)) => {
                                 // A cancel that landed while the successor was
                                 // being prepared must stop HERE: `persist_head`
@@ -1727,7 +1746,10 @@ impl StreamMethods {
                         }
                     }
                 } else {
-                    current_advisory = ContextAdvisory::from_assessment(&decision);
+                    current_advisory = continuation
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .cooldown_advisory(ContextAdvisory::from_assessment(&decision));
                 }
                 let transition = continuation
                     .lock()
