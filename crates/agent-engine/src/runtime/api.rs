@@ -1582,7 +1582,6 @@ impl ApiMethods {
         let retention =
             super::image_retention::plan_request(messages, super::image_retention::Budget::Native)
                 .map_err(RuntimeError::Config)?;
-        let retired_count = retention.retired;
         // Deferred tool loading: send the session's loaded tools normally and
         // every other activatable tool with `defer_loading`, and resolve the
         // history's `tool_reference` blocks to wire names. Without a split
@@ -1598,10 +1597,12 @@ impl ApiMethods {
             None => (&tools_schema, &[]),
         };
         // Stable per-image projection precedes cache markers, only on Anthropic.
-        // Original preflight above remains authoritative; recheck output budgets.
-        await_or_cancel(
+        // Original preflight above remains authoritative; projection retires
+        // further images when the resized ones no longer fit, so the recheck
+        // of the output budgets holds.
+        let retention = await_or_cancel(
             cancel,
-            super::image_limits::enforce_image_limits(&mut cleaned_messages, retired_count),
+            super::image_limits::enforce_image_limits(&mut cleaned_messages, retention),
         )
         .await?
         .map_err(RuntimeError::Config)?;

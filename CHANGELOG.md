@@ -24,6 +24,15 @@ All notable changes to this project will be documented in this file.
   program added to `config` while Synaps was writing it could be lost. The
   write now starts over when the file changed, and stops with an error, the
   file left as it is, if it keeps changing or can't be read.
+- **Resized images no longer lock a chat.** On Anthropic models, an image
+  wider or taller than 2000 px is resized before it is sent, and can come
+  out larger than its original. The 20 MiB image budget only counted the
+  originals, so a chat just under it could go over once resized. That
+  request and every later one failed with `Attachments exceed the encoded
+  history byte limit`. Images are now counted at the size they are sent,
+  and the oldest are left out with a note, as for any other full budget.
+  Your own new attachments are still refused, not dropped, when they can't
+  fit together, and the next message goes through.
 
 ## [0.13.1] — 2026-12-21
 
