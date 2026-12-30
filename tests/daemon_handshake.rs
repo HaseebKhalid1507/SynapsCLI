@@ -125,7 +125,8 @@ async fn handshake_refuses_version_mismatch_and_protocol_violations() {
                     FEATURE_ADDRESSED_REPLIES,
                     FEATURE_PROMPT_OUTCOME,
                     FEATURE_CACHE_EXPIRY,
-                    FEATURE_INTERACTIVE_PLUGIN_COMMANDS
+                    FEATURE_INTERACTIVE_PLUGIN_COMMANDS,
+                    FEATURE_AUTH_CODE_LOGIN
                 ],
                 "every feature this daemon serves"
             );

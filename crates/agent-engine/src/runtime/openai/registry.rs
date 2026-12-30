@@ -369,6 +369,35 @@ pub fn resolve_shorthand(s: &str) -> Option<ProviderConfig> {
     resolve_provider_model(provider_key, model)
 }
 
+/// Test seam: a loopback fake in place of the Codex backend.
+#[cfg(any(test, feature = "testing"))]
+static CODEX_BACKEND_FOR_TESTS: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn set_codex_backend_for_tests(url: Option<String>) {
+    let loopback = url
+        .iter()
+        .all(|u| reqwest::Url::parse(u).is_ok_and(|u| u.host_str() == Some("127.0.0.1")));
+    assert!(loopback, "a test backend must be a loopback URL");
+    *CODEX_BACKEND_FOR_TESTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = url;
+}
+
+fn codex_backend_url() -> String {
+    #[cfg(any(test, feature = "testing"))]
+    {
+        let fake = CODEX_BACKEND_FOR_TESTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(url) = fake.as_ref() {
+            return url.clone();
+        }
+    }
+    "https://chatgpt.com/backend-api".to_string()
+}
+
 /// Resolve `"openai-codex/model"` shorthand if Codex OAuth is configured.
 pub fn resolve_codex_shorthand(s: &str) -> Option<ProviderConfig> {
     let (provider_key, model) = s.split_once('/')?;
@@ -376,7 +405,7 @@ pub fn resolve_codex_shorthand(s: &str) -> Option<ProviderConfig> {
         return None;
     }
     Some(ProviderConfig {
-        base_url: "https://chatgpt.com/backend-api".to_string(),
+        base_url: codex_backend_url(),
         // Credentials are resolved immediately before the request through the
         // credential broker. Routing metadata never carries secrets.
         model: model.to_string(),

@@ -771,7 +771,7 @@ first's turns (last-writer-wins).
 
 ```
 C: {"type":"hello", protocol_version, client:{kind,terminal,instance}, cwd, client_version}   ← MUST be first
-D: {"type":"welcome", protocol_version, daemon_version, pid, profile, sessions:[SessionMeta], progressive_tool_disclosure, generation, daemon_build, features?:["owned_sessions","session_workers","session_page","addressed_replies","prompt_outcome","cache_expiry","interactive_plugin_commands"], boot_id?, config_path?, memory_backend?}
+D: {"type":"welcome", protocol_version, daemon_version, pid, profile, sessions:[SessionMeta], progressive_tool_disclosure, generation, daemon_build, features?:["owned_sessions","session_workers","session_page","addressed_replies","prompt_outcome","cache_expiry","interactive_plugin_commands","auth_code_login"], boot_id?, config_path?, memory_backend?}
    | {"type":"refused", reason:{reason:"version",daemon_version,min,max}|"protocol"|…, message}   → daemon closes
 C: ping | sessions | shutdown{force}          → D: pong{pid,uptime_s,sessions,disabled_plugins?} | session_list{sessions} | bye   (no session allocated)
 C: close{session_id, force, attached}         → D: closed{session_id, text} | refused{busy|unknown_session} (→ daemon closes) | error
@@ -900,6 +900,7 @@ cases:
 | `prompt_outcome` | feature | 0.13.0 | `PromptResolved.outcome`; `AnswerRefused` for a late or unknown `Answer` | `outcome` is absent and a late answer is dropped without a word: the client infers what it can from the tool's result | ignores `outcome`; `AnswerRefused` is an unknown event tag (the TUI shows the generic unknown-event notice), and the connection stays up |
 | `cache_expiry` | feature | 0.13.0 | `SessionQuery::CacheExpiry` (below) | `DaemonTooOld` before sending (an older daemon fails the frame as malformed); the TUI's `/keepwarm status` leaves the line out | never asks |
 | `interactive_plugin_commands` | feature | 0.13.1 | `PluginCommand` runs an interactive plugin command on the daemon's extension and answers `interactive_output` (see "Plugin commands") | the TUI does not send it and says to run `synaps daemon reload` (an older daemon answers an error) | never sends one |
+| `auth_code_login` | feature | unreleased | `SessionQuery::AuthStatus` and the `auth_login_*` queries ([code sign-in](providers/credential-resolution.md#5-code-sign-in-over-the-daemon-socket-openai-codex)) | `DaemonTooOld` before sending | never asks |
 | `tool_queue` | capability | 0.11.0 | `LlmEvent::ToolQueued`/`ToolStarted`, live and in the attach replay | — | never sent them |
 | `owner_reason_input` | capability | 0.11.0 | `OwnerChangeReason::Input`, `Attached.client_input` | — | a shared session is presented in owner terms (`legacy_shared`) |
 | `owner_gone` | capability | 0.12.0 | `EndReason::OwnerGone` | — | told `Ended{client_quit}` (`ended_for`) |

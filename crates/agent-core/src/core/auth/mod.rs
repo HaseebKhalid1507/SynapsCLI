@@ -22,11 +22,13 @@ mod browser;
 mod callback;
 pub mod cloud;
 pub mod cloud_login;
+pub mod codex_code_login;
 mod credential_source;
 pub mod github_copilot;
 pub mod google_vertex;
 pub mod identity;
 pub mod kimi_code;
+pub mod local_status;
 pub mod muse;
 mod openai_codex;
 mod pkce;
@@ -142,7 +144,10 @@ impl std::fmt::Debug for OAuthCredentials {
             .field("refresh", &"[REDACTED]")
             .field("access", &"[REDACTED]")
             .field("expires", &self.expires)
-            .field("account_id", &self.account_id)
+            .field(
+                "account_id",
+                &self.account_id.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }

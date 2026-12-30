@@ -8,6 +8,7 @@
 
 pub mod actor;
 pub mod actor_cmds;
+mod auth_query;
 pub mod budgets;
 mod cache_expiry;
 /// Test-only: hold `CacheExpiry` jobs (`cfg(test)` / the `testing`

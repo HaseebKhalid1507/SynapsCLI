@@ -318,6 +318,7 @@ async fn login_with_persist(
 pub struct RefreshEndpoints {
     muse_mint_url: Option<String>,
     anthropic_token_url: Option<String>,
+    openai_codex_token_url: Option<String>,
 }
 
 impl RefreshEndpoints {
@@ -336,6 +337,13 @@ impl RefreshEndpoints {
         self.anthropic_token_url = Some(url.into());
         self
     }
+
+    /// Loopback Codex token endpoint only, refused like the Anthropic one.
+    #[doc(hidden)]
+    pub fn with_openai_codex_token_url_for_tests(mut self, url: impl Into<String>) -> Self {
+        self.openai_codex_token_url = Some(url.into());
+        self
+    }
 }
 
 /// [`refresh`] through `endpoints`.
@@ -345,6 +353,14 @@ pub async fn refresh_via(
     refresh: &str,
     endpoints: &RefreshEndpoints,
 ) -> Result<OAuthCredentials, super::token::RefreshFailure> {
+    if let (Some(url), OAuthProviderId::OpenAiCodex) = (&endpoints.openai_codex_token_url, id) {
+        if !super::usage::is_loopback_url(url) {
+            return Err(super::token::RefreshFailure::other(
+                "test token endpoint must be a loopback URL",
+            ));
+        }
+        return super::openai_codex::refresh_token_at(client, url, refresh).await;
+    }
     match (&endpoints.muse_mint_url, &endpoints.anthropic_token_url, id) {
         (Some(url), _, OAuthProviderId::Muse) => {
             super::muse::refresh_token_via_test_mint(url, refresh).await
