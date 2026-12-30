@@ -1393,6 +1393,7 @@ mod capacity_recovery_tests {
             max_concurrent: 16,
             max_total: 64,
             max_depth: 4,
+            ..Default::default()
         };
         let rt = OrchestrationRuntime::from_limits(
             QualifiedModelId::parse("anthropic/claude-fable-5").unwrap(),

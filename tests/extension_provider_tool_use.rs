@@ -255,3 +255,33 @@ async fn provider_requested_tool_calls_are_blocked_by_hooks() {
         .unwrap()
         .contains("blocked in test"));
 }
+
+/// A worker on an extension-provided model runs its tools in this loop: its
+/// calls take the worker's hook route, not the host bus the loop was given.
+#[tokio::test]
+async fn a_workers_provider_tool_call_takes_the_workers_hook_route() {
+    let mut registry = ToolRegistry::empty();
+    registry.register(Arc::new(EchoTool));
+    let hook_bus = Arc::new(HookBus::new());
+    let mut ctx = test_context();
+    ctx.capabilities.hook_bus = Some(Arc::new(HookBus::worker_route_missing("sa_1".into())));
+    let tool_use = ProviderToolUse {
+        id: "call-1".to_string(),
+        name: "echo_test".to_string(),
+        input: json!({"message": "hello"}),
+    };
+
+    let result = execute_provider_tool_use(
+        &registry,
+        &session_set_for(&registry),
+        &hook_bus,
+        tool_use,
+        ctx,
+        1000,
+    )
+    .await;
+
+    assert_eq!(result["is_error"], true, "{result}");
+    let content = result["content"].as_str().unwrap();
+    assert!(content.contains("no route to the caller's hooks"), "{result}");
+}

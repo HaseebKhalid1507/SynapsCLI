@@ -114,6 +114,10 @@ pub(crate) use util::{
 #[doc(hidden)]
 pub use subagent::finalize::{build_completion_event, finalize_subagent};
 
+// The calling turn's before_tool_call route, set by the stream around each
+// tool execution and read by the subagent spawn paths.
+pub(crate) use subagent::{CallerHooks, CALLER_HOOKS};
+
 // ── Tool Trait ──────────────────────────────────────────────────────────────────
 
 /// Streaming channels — carry partial tool output and stream events.

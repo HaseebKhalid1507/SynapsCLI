@@ -1,6 +1,6 @@
 //! Extension manager — discovers, starts, and manages extension lifecycles.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -8,7 +8,8 @@ use super::capability::{
     ExtensionCapabilitySnapshot, FutureCapabilityEntry, HookCapabilityEntry, ToolCapabilityEntry,
 };
 use super::config::{diagnose_extension_config, ExtensionConfigDiagnostics};
-use super::hooks::HookBus;
+use super::guard_stand_in::{GuardStandIn, GuardedCalls};
+use super::hooks::{HookBus, Subscription};
 use super::info::PluginInfo;
 use super::manifest::{ExtensionConfigEntry, ExtensionManifest};
 use super::providers::{ProviderRegistry, RegisteredProvider, RegisteredProviderSummary};
@@ -104,6 +105,24 @@ fn locate_plugin_dir(name: &str) -> Option<PathBuf> {
         .rev()
         .map(|root| root.join(name))
         .find(|dir| dir.is_dir())
+}
+
+/// Installed plugin directories by id, as discovery finds them: inert
+/// (backup, disabled, temp) names skipped, later roots overriding.
+fn installed_plugin_dirs() -> BTreeMap<String, PathBuf> {
+    let mut dirs: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for root in plugin_roots() {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !is_inert_plugin_dir_name(&name) && entry.path().is_dir() {
+                dirs.insert(name, entry.path());
+            }
+        }
+    }
+    dirs
 }
 
 /// Read `plugin_dir`'s `.synaps-plugin/plugin.json` and resolve its
@@ -389,6 +408,11 @@ pub struct ExtensionManager {
     /// from env overrides, user config, or model input, and never
     /// forwarded as an environment variable.
     host_project_root: std::sync::OnceLock<Option<String>>,
+    /// Stand-ins for fail-closed guards, keyed by extension id: on the hook
+    /// bus while the extension is not loaded (from boot or its first load
+    /// attempt), kept across failed loads, reloads and
+    /// [`Self::shutdown_all`], dropped only by an explicit unload.
+    guard_stand_ins: HashMap<String, Arc<GuardStandIn>>,
 }
 
 /// Shared handle to the retained deferred launch records. Crate-private:
@@ -430,6 +454,7 @@ impl ExtensionManager {
             reload_replaces: Vec::new(),
             extension_runtime: std::sync::OnceLock::new(),
             host_project_root: std::sync::OnceLock::new(),
+            guard_stand_ins: HashMap::new(),
         }
     }
 
@@ -454,6 +479,7 @@ impl ExtensionManager {
             reload_replaces: Vec::new(),
             extension_runtime: std::sync::OnceLock::new(),
             host_project_root: std::sync::OnceLock::new(),
+            guard_stand_ins: HashMap::new(),
         }
     }
 
@@ -469,6 +495,13 @@ impl ExtensionManager {
         manifest: &ExtensionManifest,
         cwd: Option<std::path::PathBuf>,
     ) -> Result<(), String> {
+        if self.is_loaded(id) {
+            return Err(format!("Extension '{}' is already loaded", id));
+        }
+        // Its fail-closed guards block from before anything can refuse it.
+        let validated = manifest.validate(id)?;
+        let guarded = GuardStandIn::guarded_calls(&validated.subscriptions);
+        self.arm_guard_stand_in(id, guarded).await?;
         let deferred: Vec<String> = self
             .deferred_records()
             .lock()
@@ -645,6 +678,7 @@ impl ExtensionManager {
         }
         let permissions = validated.permissions;
         let subscriptions = validated.subscriptions;
+        let guarded = GuardStandIn::guarded_calls(&subscriptions);
 
         // Task 20: under progressive disclosure, EVERY manifest with a
         // validated `deferred` block defers its spawn entirely (spec §7.5):
@@ -783,16 +817,18 @@ impl ExtensionManager {
             }
             // Permission-validated hook subscriptions with the lazy
             // handler: the first AUTHORIZED matching event acquires.
-            for (kind, tool_filter, matcher) in subscriptions {
-                let handler = lazy.clone().expect("subscriptions imply a lazy handler");
-                if let Err(error) = self
-                    .hook_bus
-                    .subscribe(kind, handler, tool_filter, matcher, permissions.clone())
-                    .await
-                {
-                    unwind_deferred!();
-                    return Err(error);
-                }
+            let subscriptions = subscriptions
+                .into_iter()
+                .map(|(kind, tool_filter, matcher, on_failure)| {
+                    let handler = lazy.clone().expect("subscriptions imply a lazy handler");
+                    let permissions = permissions.clone();
+                    (kind, handler, tool_filter, matcher, permissions, on_failure)
+                })
+                .collect();
+            let taken_over = self.take_over_from_stand_in(id, subscriptions, guarded);
+            if let Err(error) = taken_over.await {
+                unwind_deferred!();
+                return Err(error);
             }
             self.manifest_configs
                 .insert(id.to_string(), manifest.config.clone());
@@ -954,17 +990,15 @@ impl ExtensionManager {
         };
 
         // Register hook subscriptions
-        for (kind, tool_filter, matcher) in subscriptions {
-            self.hook_bus
-                .subscribe(
-                    kind,
-                    handler.clone(),
-                    tool_filter,
-                    matcher,
-                    permissions.clone(),
-                )
-                .await?;
-        }
+        let subscriptions = subscriptions
+            .into_iter()
+            .map(|(kind, tool_filter, matcher, on_failure)| {
+                let (handler, permissions) = (handler.clone(), permissions.clone());
+                (kind, handler, tool_filter, matcher, permissions, on_failure)
+            })
+            .collect();
+        self.take_over_from_stand_in(id, subscriptions, guarded)
+            .await?;
 
         self.extensions.insert(id.to_string(), handler);
         self.eager_permissions.insert(id.to_string(), permissions);
@@ -983,6 +1017,91 @@ impl ExtensionManager {
         }
         tracing::info!(extension = %id, hooks = manifest.hooks.len(), "Extension loaded");
         Ok(())
+    }
+
+    /// Puts a stand-in on the bus for `id`'s fail-closed guards until it
+    /// loads: those `guarded` here and any an earlier stand-in covered,
+    /// which a load that then fails must not narrow.
+    async fn arm_guard_stand_in(&mut self, id: &str, guarded: GuardedCalls) -> Result<(), String> {
+        let earlier = self.guard_stand_ins.get(id).map(|s| s.guarded().clone());
+        let mut covered = earlier.unwrap_or_default();
+        for call in guarded {
+            if !covered.contains(&call) {
+                covered.push(call);
+            }
+        }
+        if covered.is_empty() {
+            return Ok(());
+        }
+        let stand_in = Arc::new(GuardStandIn::new(id, covered));
+        let bus_id = GuardStandIn::bus_id(id);
+        self.hook_bus
+            .replace(Some(bus_id.as_str()), vec![stand_in.subscription()])
+            .await?;
+        self.guard_stand_ins.insert(id.to_string(), stand_in);
+        Ok(())
+    }
+
+    /// Registers `id`'s hooks in place of its stand-in, in one bus write
+    /// (the load has succeeded), and keeps a stand-in, off the bus, for
+    /// the guards this version declares.
+    async fn take_over_from_stand_in(
+        &mut self,
+        id: &str,
+        subscriptions: Vec<Subscription>,
+        guarded: GuardedCalls,
+    ) -> Result<(), String> {
+        let stand_in = self.guard_stand_ins.contains_key(id);
+        let bus_id = stand_in.then(|| GuardStandIn::bus_id(id));
+        self.hook_bus
+            .replace(bus_id.as_deref(), subscriptions)
+            .await?;
+        if guarded.is_empty() {
+            self.guard_stand_ins.remove(id);
+        } else {
+            let stand_in = Arc::new(GuardStandIn::new(id, guarded));
+            self.guard_stand_ins.insert(id.to_string(), stand_in);
+        }
+        Ok(())
+    }
+
+    /// Removes `id`'s hooks; its stand-in, if it has one, takes over in the
+    /// same bus write.
+    async fn unsubscribe_extension(&self, id: &str) {
+        let stand_in = self.guard_stand_ins.get(id).map(GuardStandIn::subscription);
+        let subscriptions = stand_in.into_iter().collect();
+        let replaced = self.hook_bus.replace(Some(id), subscriptions).await;
+        if replaced.is_err() {
+            self.hook_bus.unsubscribe_all(id).await;
+        }
+    }
+
+    async fn drop_guard_stand_in(&mut self, id: &str) {
+        if self.guard_stand_ins.remove(id).is_some() {
+            self.hook_bus
+                .unsubscribe_all(&GuardStandIn::bus_id(id))
+                .await;
+        }
+    }
+
+    /// Engine boot, before discovery: a stand-in for every fail-closed
+    /// guard an installed, enabled plugin declares, read from its raw
+    /// `plugin.json` so one whose `extension` block does not parse is
+    /// covered too.
+    pub async fn pre_arm_guard_stand_ins(&mut self, disabled_plugins: &[String]) {
+        for (id, dir) in installed_plugin_dirs() {
+            // As discovery skips them: by config, or by `--disable-plugin`.
+            if disabled_plugins.contains(&id) || super::launch_disabled::contains(&id) {
+                continue;
+            }
+            let path = dir.join(".synaps-plugin").join("plugin.json");
+            let json = std::fs::read_to_string(path).ok();
+            let Some(json) = json.and_then(|c| serde_json::from_str::<Value>(&c).ok()) else {
+                continue;
+            };
+            let guarded = GuardStandIn::declared_guarded_calls(&json);
+            let _ = self.arm_guard_stand_in(&id, guarded).await;
+        }
     }
 
     fn validate_provider_config_requirements(
@@ -1291,7 +1410,10 @@ impl ExtensionManager {
     /// grants cannot survive), and terminates every session's runtime
     /// lease for the plugin.
     pub async fn unload(&mut self, id: &str) -> Result<(), String> {
-        self.unload_inner(id, false).await.map(|_| ())
+        let unloaded = self.unload_inner(id, false).await.map(|_| ());
+        // An explicit unload: its fail-closed guards stop blocking too.
+        self.drop_guard_stand_in(id).await;
+        unloaded
     }
 
     /// [`Self::unload`]; with `keep_tools` (a reload only) the extension's
@@ -1319,7 +1441,7 @@ impl ExtensionManager {
                         "Terminated live runtime leases of unloaded deferred extension");
                 }
             }
-            self.hook_bus.unsubscribe_all(id).await;
+            self.unsubscribe_extension(id).await;
             self.providers.unregister_plugin(id);
             let mut kept = Vec::new();
             if let Some(tools) = &self.tools {
@@ -1358,7 +1480,7 @@ impl ExtensionManager {
             .remove(id)
             .ok_or_else(|| format!("Extension '{}' not found", id))?;
 
-        self.hook_bus.unsubscribe_all(id).await;
+        self.unsubscribe_extension(id).await;
         self.providers.unregister_plugin(id);
         // Its tools go with it: each holds the handler being shut down, so
         // a tool left behind would fail every call, and a reload whose new
@@ -1629,12 +1751,15 @@ impl ExtensionManager {
     }
 
     /// Shut down all extensions gracefully. Resets discovery so a later
-    /// `discover_and_load` on this manager walks the roots again.
+    /// `discover_and_load` on this manager walks the roots again. Guard
+    /// stand-ins stay: a fail-closed guard blocks until it loads again.
     pub async fn shutdown_all(&mut self) {
         self.discovery = DiscoveryState::NotStarted;
         let ids: Vec<String> = self.extensions.keys().cloned().collect();
         for id in ids {
-            let _ = self.unload(&id).await;
+            // Not `unload`: fail-closed guards keep blocking until they
+            // load again.
+            let _ = self.unload_inner(&id, false).await;
         }
         // Deferred extensions (Task 20): unload each retained record so
         // dormant catalog batches and any live runtime leases go with it.
@@ -1646,7 +1771,7 @@ impl ExtensionManager {
             map.keys().cloned().collect()
         };
         for id in deferred_ids {
-            let _ = self.unload(&id).await;
+            let _ = self.unload_inner(&id, false).await;
         }
         if let Some(runtime) = self.extension_runtime.get() {
             runtime.terminate_all();
@@ -2456,6 +2581,7 @@ mod tests {
                 hook: "before_tool_call".to_string(),
                 tool: Some("bash".to_string()),
                 matcher: None,
+                on_failure: None,
             }],
             config: vec![],
         };
@@ -2498,6 +2624,7 @@ mod tests {
                 hook: "before_tool_call".to_string(),
                 tool: Some("bash".to_string()),
                 matcher: None,
+                on_failure: None,
             }],
             config: vec![],
         };
@@ -2583,6 +2710,7 @@ mod tests {
                 hook: "before_tool_call".to_string(),
                 tool: Some("bash".to_string()),
                 matcher: None,
+                on_failure: None,
             }],
             config: vec![],
         };
@@ -2619,6 +2747,7 @@ mod tests {
                 hook: "before_tool_call".to_string(),
                 tool: Some("bash".to_string()),
                 matcher: None,
+                on_failure: None,
             }],
             config: vec![],
         };
@@ -2760,6 +2889,7 @@ mod tests {
                 hook: "before_tool_call".to_string(),
                 tool: Some("bash".to_string()),
                 matcher: None,
+                on_failure: None,
             }],
             config: vec![crate::extensions::manifest::ExtensionConfigEntry {
                 key: "region".to_string(),
@@ -3591,5 +3721,450 @@ mod secret_env_allowlist_tests {
             !err.contains("lower_case"),
             "dropped name is not suggested: {err}"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod guard_fail_closed_tests {
+    use super::*;
+    use crate::extensions::hooks::events::{HookEvent, HookKind, HookResult};
+    use crate::extensions::runtime::process::guard_fail_closed_tests::{
+        blocked, init, signal, timed_out, GUARD, NO,
+    };
+    use serde_json::json;
+    use std::time::{Duration, Instant};
+    use tokio::sync::Notify;
+
+    const ALLOW: &str = r#"{"action":"continue"}"#;
+
+    fn bash(command: &str) -> HookEvent {
+        HookEvent::before_tool_call("bash", json!({"command": command}))
+    }
+
+    fn call() -> HookEvent {
+        bash("rm -rf /")
+    }
+
+    fn tool_call(tool: &str) -> HookEvent {
+        HookEvent::before_tool_call(tool, json!({}))
+    }
+
+    fn guard_hook(on_failure: Option<&str>) -> Value {
+        let mut hook = json!({"hook": "before_tool_call"});
+        if let Some(value) = on_failure {
+            hook["on_failure"] = json!(value);
+        }
+        hook
+    }
+
+    /// The `extension` block of a guard running `command` with `args`.
+    fn guard_json(command: &str, args: Value, hooks: &[Value]) -> Value {
+        json!({
+            "runtime": "process",
+            "command": command,
+            "args": args,
+            "permissions": ["tools.intercept"],
+            "hooks": hooks
+        })
+    }
+
+    fn guard_manifest(command: &str, args: Value, hooks: &[Value]) -> ExtensionManifest {
+        serde_json::from_value(guard_json(command, args, hooks)).unwrap()
+    }
+
+    /// A live guard that answers every call with `answer`.
+    fn live_guard(answer: &str, on_failure: Option<&str>) -> ExtensionManifest {
+        let args = json!(["-c", GUARD, "guard", answer, "", init()]);
+        guard_manifest("/bin/sh", args, &[guard_hook(on_failure)])
+    }
+
+    /// A guard that never starts.
+    fn broken_guard(hooks: &[Value]) -> ExtensionManifest {
+        guard_manifest("/bin/false", json!([]), hooks)
+    }
+
+    /// Load a guard, SIGSTOP it, and emit one `before_tool_call`: the
+    /// verdict and how long it took.
+    async fn stopped_guard_verdict(on_failure: Option<&str>) -> (HookResult, Duration) {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let pid_arg = pidfile.display().to_string();
+        let args = json!(["-c", GUARD, "guard", NO, "", init(), pid_arg]);
+        let manifest = guard_manifest("/bin/sh", args, &[guard_hook(on_failure)]);
+        let bus = Arc::new(HookBus::new());
+        let mut mgr = ExtensionManager::new(bus.clone());
+        mgr.load("guard", &manifest).await.unwrap();
+        assert_eq!(bus.emit(&call()).await, HookResult::block("guard says no"));
+        let pid = std::fs::read_to_string(&pidfile).unwrap();
+        let pid = pid.trim();
+        signal(pid, "-STOP");
+        let started = Instant::now();
+        let verdict = bus.emit(&call()).await;
+        let waited = started.elapsed();
+        signal(pid, "-KILL");
+        mgr.shutdown_all().await;
+        (verdict, waited)
+    }
+
+    /// A guard whose manifest says `on_failure: "block"` and that is
+    /// SIGSTOPped blocks the call within the hook timeout.
+    #[tokio::test]
+    async fn a_stopped_guard_from_a_block_manifest_blocks_the_call() {
+        let (verdict, waited) = stopped_guard_verdict(Some("block")).await;
+        assert_eq!(verdict, timed_out("guard"));
+        assert!(
+            waited < Duration::from_secs(6),
+            "within the hook timeout: {waited:?}"
+        );
+    }
+
+    /// Without `on_failure` the same stopped guard is skipped, as before.
+    #[tokio::test]
+    async fn a_stopped_guard_from_a_default_manifest_still_continues() {
+        let (verdict, _) = stopped_guard_verdict(None).await;
+        assert_eq!(verdict, HookResult::Continue);
+    }
+
+    /// A deferred guard that started and answered, then died and cannot
+    /// start again, blocks the call when failing closed and continues (as
+    /// before) when failing open.
+    #[tokio::test]
+    async fn a_crashed_deferred_guard_that_cannot_respawn_blocks_when_failing_closed() {
+        for (on_failure, expected) in [
+            (Some("block"), blocked("guard")),
+            (None, HookResult::Continue),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join("started").display().to_string();
+            let pidfile = dir.path().join("pid");
+            let pid_arg = pidfile.display().to_string();
+            let args = json!(["-c", GUARD, "guard", NO, marker, init(), pid_arg]);
+            let mut manifest = guard_json("/bin/sh", args, &[guard_hook(on_failure)]);
+            manifest["deferred"] = json!({"lifecycle": "hook"});
+            let manifest: ExtensionManifest = serde_json::from_value(manifest).unwrap();
+            let bus = Arc::new(HookBus::new());
+            let mut mgr = ExtensionManager::new(bus.clone());
+            mgr.set_progressive_deferral(true);
+            mgr.load("guard", &manifest).await.unwrap();
+            assert!(mgr.is_deferred("guard"));
+            assert_eq!(bus.emit(&call()).await, HookResult::block("guard says no"));
+            signal(std::fs::read_to_string(&pidfile).unwrap().trim(), "-KILL");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let verdict = tokio::time::timeout(Duration::from_secs(4), bus.emit(&call()))
+                .await
+                .expect("not the hook timeout");
+            assert_eq!(verdict, expected, "on_failure {on_failure:?}");
+            mgr.shutdown_all().await;
+        }
+    }
+
+    /// A deferred guard that cannot start blocks when failing closed and
+    /// continues (as before) when failing open.
+    #[tokio::test]
+    async fn a_deferred_guard_that_cannot_start_blocks_when_failing_closed() {
+        for (on_failure, expected) in [
+            (Some("block"), blocked("guard")),
+            (None, HookResult::Continue),
+        ] {
+            let manifest: ExtensionManifest = serde_json::from_value(json!({
+                "runtime": "process",
+                "command": "/bin/false",
+                "permissions": ["tools.intercept"],
+                "hooks": [guard_hook(on_failure)],
+                "deferred": {"lifecycle": "hook"}
+            }))
+            .unwrap();
+            let bus = Arc::new(HookBus::new());
+            let mut mgr = ExtensionManager::new(bus.clone());
+            mgr.set_progressive_deferral(true);
+            mgr.load("guard", &manifest).await.unwrap();
+            assert!(mgr.is_deferred("guard"));
+            let verdict = tokio::time::timeout(Duration::from_secs(10), bus.emit(&call()))
+                .await
+                .expect("bounded");
+            assert_eq!(verdict, expected, "on_failure {on_failure:?}");
+            mgr.shutdown_all().await;
+        }
+    }
+
+    /// A guard that fails to start (exits, or its binary is missing) still
+    /// blocks the calls it guards when failing closed, and only those;
+    /// failing open it leaves nothing.
+    #[tokio::test]
+    async fn a_guard_that_fails_to_start_blocks_when_failing_closed() {
+        let bash_only = json!({"hook": "before_tool_call", "tool": "bash", "on_failure": "block"});
+        for command in ["/bin/false", "/nonexistent/guard"] {
+            for (hook, expected) in [
+                (bash_only.clone(), blocked("guard")),
+                (guard_hook(None), HookResult::Continue),
+            ] {
+                let bus = Arc::new(HookBus::new());
+                let mut mgr = ExtensionManager::new(bus.clone());
+                let manifest = guard_manifest(command, json!([]), std::slice::from_ref(&hook));
+                assert!(mgr.load("guard", &manifest).await.is_err());
+                assert_eq!(bus.emit(&call()).await, expected, "{command} {hook}");
+                let verdict = bus.emit(&tool_call("read")).await;
+                assert_eq!(verdict, HookResult::Continue, "{command} {hook}");
+                mgr.shutdown_all().await;
+            }
+        }
+    }
+
+    /// The stand-in covers what each guard covers: its tool (an extension
+    /// tool by its runtime name too) and its matcher.
+    #[tokio::test]
+    async fn a_stand_in_covers_what_its_guards_cover() {
+        let hooks = [
+            json!({"hook": "before_tool_call", "tool": "guard:guard_answers", "on_failure": "block"}),
+            json!({
+                "hook": "before_tool_call",
+                "tool": "bash",
+                "match": {"input_contains": "rm -rf"},
+                "on_failure": "block"
+            }),
+        ];
+        let bus = Arc::new(HookBus::new());
+        let mut mgr = ExtensionManager::new(bus.clone());
+        assert!(mgr.load("guard", &broken_guard(&hooks)).await.is_err());
+        let mut answers = tool_call("guard_guard_answers");
+        answers.tool_runtime_name = Some("guard:guard_answers".into());
+        assert_eq!(bus.emit(&answers).await, blocked("guard"));
+        assert_eq!(bus.emit(&bash("rm -rf /")).await, blocked("guard"));
+        assert_eq!(bus.emit(&bash("ls")).await, HookResult::Continue);
+        assert_eq!(bus.emit(&tool_call("read")).await, HookResult::Continue);
+    }
+
+    /// A guard failing closed keeps blocking across a reload that fails,
+    /// whether the new version does not validate or does not start, and
+    /// answers for itself again once a reload succeeds.
+    #[tokio::test]
+    async fn a_failed_reload_of_a_guard_blocks_when_failing_closed() {
+        let bus = Arc::new(HookBus::new());
+        let mut mgr = ExtensionManager::new(bus.clone());
+        let guard = live_guard(NO, Some("block"));
+        mgr.load("guard", &guard).await.unwrap();
+        assert_eq!(bus.emit(&call()).await, HookResult::block("guard says no"));
+
+        let invalid = broken_guard(&[guard_hook(Some("bogus"))]);
+        assert!(mgr.reload("guard", &invalid, None).await.is_err());
+        assert_eq!(bus.emit(&call()).await, blocked("guard"));
+
+        mgr.reload("guard", &guard, None).await.unwrap();
+        assert_eq!(bus.emit(&call()).await, HookResult::block("guard says no"));
+
+        let broken = broken_guard(&[guard_hook(Some("block"))]);
+        assert!(mgr.reload("guard", &broken, None).await.is_err());
+        assert_eq!(bus.emit(&call()).await, blocked("guard"));
+        mgr.shutdown_all().await;
+    }
+
+    /// A new version that no longer fails closed, or guards less, narrows
+    /// the stand-in only once it has started: a reload to one that does
+    /// not start keeps blocking what the running version guarded.
+    #[tokio::test]
+    async fn a_reload_that_guards_less_keeps_blocking_until_it_starts() {
+        let bus = Arc::new(HookBus::new());
+        let mut mgr = ExtensionManager::new(bus.clone());
+        mgr.load("guard", &live_guard(NO, Some("block")))
+            .await
+            .unwrap();
+
+        let open = broken_guard(&[guard_hook(None)]);
+        assert!(mgr.reload("guard", &open, None).await.is_err());
+        assert_eq!(bus.emit(&call()).await, blocked("guard"));
+
+        let read_only = json!({"hook": "before_tool_call", "tool": "read", "on_failure": "block"});
+        let narrower = broken_guard(&[read_only]);
+        assert!(mgr.reload("guard", &narrower, None).await.is_err());
+        assert_eq!(bus.emit(&call()).await, blocked("guard"));
+
+        mgr.reload("guard", &live_guard(ALLOW, None), None)
+            .await
+            .unwrap();
+        assert_eq!(bus.emit(&call()).await, HookResult::Continue);
+        assert!(mgr.reload("guard", &open, None).await.is_err());
+        assert_eq!(bus.emit(&call()).await, HookResult::Continue);
+        mgr.shutdown_all().await;
+    }
+
+    /// Holds the chain at its place until released.
+    struct Gate {
+        entered: Notify,
+        release: Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl ExtensionHandler for Gate {
+        fn id(&self) -> &str {
+            "gate"
+        }
+        async fn handle(&self, _event: &HookEvent) -> HookResult {
+            self.entered.notify_one();
+            self.release.notified().await;
+            HookResult::Continue
+        }
+        async fn shutdown(&self) {}
+    }
+
+    /// A call that reached the hooks while the stand-in was on the bus is
+    /// blocked by it even if the guard loads before its turn comes: the
+    /// guard itself never sees that call.
+    #[tokio::test]
+    async fn a_call_under_way_when_the_guard_loads_is_blocked_by_the_stand_in() {
+        let bus = Arc::new(HookBus::new());
+        let gate = Arc::new(Gate {
+            entered: Notify::new(),
+            release: Notify::new(),
+        });
+        let mut permissions = PermissionSet::new();
+        permissions.grant(Permission::ToolsIntercept);
+        let kind = HookKind::BeforeToolCall;
+        bus.subscribe(kind, gate.clone(), None, None, permissions)
+            .await
+            .unwrap();
+        let mut mgr = ExtensionManager::new(bus.clone());
+        let broken = broken_guard(&[guard_hook(Some("block"))]);
+        assert!(mgr.load("guard", &broken).await.is_err());
+
+        let under_way = tokio::spawn({
+            let bus = bus.clone();
+            async move { bus.emit(&call()).await }
+        });
+        gate.entered.notified().await;
+        mgr.load("guard", &live_guard(NO, Some("block")))
+            .await
+            .unwrap();
+        gate.release.notify_one();
+        assert_eq!(under_way.await.unwrap(), blocked("guard"));
+
+        gate.release.notify_one();
+        assert_eq!(bus.emit(&call()).await, HookResult::block("guard says no"));
+        mgr.shutdown_all().await;
+    }
+
+    /// A guard refused because its id collides with a loaded extension's
+    /// still blocks.
+    #[tokio::test]
+    async fn a_guard_refused_for_an_id_collision_blocks_when_failing_closed() {
+        let bus = Arc::new(HookBus::new());
+        let mut mgr = ExtensionManager::new(bus.clone());
+        mgr.load("Guard", &live_guard(ALLOW, None)).await.unwrap();
+        let refused = mgr.load("guard", &live_guard(NO, Some("block"))).await;
+        assert!(refused.unwrap_err().contains("collides"));
+        assert_eq!(bus.emit(&call()).await, blocked("guard"));
+        mgr.shutdown_all().await;
+    }
+
+    /// While the guard itself is loaded only its own answer counts.
+    #[tokio::test]
+    async fn a_loaded_guard_failing_closed_is_not_answered_for() {
+        let bus = Arc::new(HookBus::new());
+        let mut mgr = ExtensionManager::new(bus.clone());
+        mgr.load("guard", &live_guard(ALLOW, Some("block")))
+            .await
+            .unwrap();
+        assert_eq!(bus.emit(&call()).await, HookResult::Continue);
+        mgr.shutdown_all().await;
+    }
+
+    /// An explicit unload removes the stand-in, after a failed load as
+    /// after a successful one.
+    #[tokio::test]
+    async fn unloading_a_guard_removes_its_stand_in() {
+        let bus = Arc::new(HookBus::new());
+        let mut mgr = ExtensionManager::new(bus.clone());
+        let broken = broken_guard(&[guard_hook(Some("block"))]);
+        assert!(mgr.load("guard", &broken).await.is_err());
+        assert_eq!(bus.emit(&call()).await, blocked("guard"));
+        assert!(mgr.unload("guard").await.is_err(), "it was never loaded");
+        assert!(bus.is_empty().await);
+        assert_eq!(bus.emit(&call()).await, HookResult::Continue);
+
+        mgr.load("guard", &live_guard(NO, Some("block")))
+            .await
+            .unwrap();
+        mgr.unload("guard").await.unwrap();
+        assert!(bus.is_empty().await);
+        assert_eq!(bus.emit(&call()).await, HookResult::Continue);
+    }
+
+    /// Stopping every extension (a daemon reload) leaves fail-closed
+    /// guards blocking until they load again.
+    #[tokio::test]
+    async fn a_guard_failing_closed_keeps_blocking_after_shutdown_all() {
+        let bus = Arc::new(HookBus::new());
+        let mut mgr = ExtensionManager::new(bus.clone());
+        mgr.load("guard", &live_guard(ALLOW, Some("block")))
+            .await
+            .unwrap();
+        mgr.shutdown_all().await;
+        assert_eq!(bus.emit(&call()).await, blocked("guard"));
+    }
+
+    /// Install plugin `id` under `base` with this `extension` block.
+    fn install(base: &std::path::Path, id: &str, extension: Value) {
+        let dir = base.join("plugins").join(id).join(".synaps-plugin");
+        std::fs::create_dir_all(&dir).unwrap();
+        let plugin = json!({"name": id, "extension": extension});
+        std::fs::write(dir.join("plugin.json"), plugin.to_string()).unwrap();
+    }
+
+    /// A broken guard failing closed on `tool`.
+    fn guarding(tool: &str) -> Value {
+        let hook = json!({"hook": "before_tool_call", "tool": tool, "on_failure": "block"});
+        guard_json("/bin/false", json!([]), &[hook])
+    }
+
+    /// Before anything loads, every installed, enabled plugin's fail-closed
+    /// guards block, even one whose manifest no longer parses; loading the
+    /// guard replaces its stand-in.
+    #[tokio::test]
+    #[serial_test::serial(synaps_base_dir)]
+    async fn installed_guards_failing_closed_block_before_they_load() {
+        let base = crate::test_env::BaseDirGuard::new();
+        let _no_project = crate::test_env::EnvVarGuard::set("SYNAPS_DISABLE_PROJECT_PLUGINS", "1");
+        install(base.path(), "guard", guarding("a"));
+        let mut typo = guarding("b");
+        typo["hooks"][0]["matcher"] = json!({"input_contains": "x"});
+        install(base.path(), "typo", typo);
+        install(base.path(), "off", guarding("c"));
+        let open = json!({"hook": "before_tool_call", "tool": "d"});
+        let open = guard_json("/bin/false", json!([]), &[open]);
+        install(base.path(), "open", open);
+
+        let bus = Arc::new(HookBus::new());
+        let mut mgr = ExtensionManager::new(bus.clone());
+        mgr.pre_arm_guard_stand_ins(&["off".to_string()]).await;
+        assert_eq!(bus.emit(&tool_call("a")).await, blocked("guard"));
+        assert_eq!(bus.emit(&tool_call("b")).await, blocked("typo"));
+        assert_eq!(bus.emit(&tool_call("c")).await, HookResult::Continue);
+        assert_eq!(bus.emit(&tool_call("d")).await, HookResult::Continue);
+
+        mgr.load("guard", &live_guard(ALLOW, Some("block")))
+            .await
+            .unwrap();
+        assert_eq!(bus.emit(&tool_call("a")).await, HookResult::Continue);
+        assert_eq!(bus.emit(&tool_call("b")).await, blocked("typo"));
+        mgr.shutdown_all().await;
+    }
+
+    /// Engine boot arms them.
+    #[tokio::test]
+    #[serial_test::serial(synaps_base_dir)]
+    async fn engine_boot_arms_installed_guards_failing_closed() {
+        let base = crate::test_env::BaseDirGuard::new();
+        let _no_project = crate::test_env::EnvVarGuard::set("SYNAPS_DISABLE_PROJECT_PLUGINS", "1");
+        let _offline = crate::test_env::OfflineProviderEnv::new();
+        install(base.path(), "guard", guarding("a"));
+        let host = crate::EngineHost::boot(crate::HostOpts {
+            profile: None,
+            no_extensions: false,
+            mcp_discovery: crate::McpDiscovery::Inline,
+        })
+        .await
+        .expect("boot");
+        let bus = host.ext_manager().read().await.hook_bus().clone();
+        assert_eq!(bus.emit(&tool_call("a")).await, blocked("guard"));
+        assert_eq!(bus.emit(&tool_call("b")).await, HookResult::Continue);
     }
 }

@@ -475,6 +475,7 @@ Mapping (`crates/agent-core/src/core/models.rs::thinking_level_for_budget`):
 | `subagent_rollover_tokens` | int | 200000 | Estimated footprint at which a worker rolls over (at least 20000; a lower window band wins) |
 | `subagent_cold_resume_compact_tokens` | int | 100000 | `subagent_resume` of a worker whose cache has expired replays a compact context once history is at least this big; `0` = off |
 | `subagent_transform_hooks` | bool | on | Workers run the host's `after_tool_call` output transforms on their own tool results |
+| `subagent.tool_hooks` | bool | off | Subagents' tool calls run the calling chat's `before_tool_call` hooks ([docs/extensions/hooks.md](docs/extensions/hooks.md#subagenttool_hooks)) |
 | `subagent.max_concurrent` | int | 16 | Workers running at once across the session's delegation tree |
 | `subagent.max_total` | int | 64 | Dispatched workers not yet reconciled |
 | `subagent.max_depth` | int | 4 | Maximum nesting depth; 1 means foreground-only delegation |

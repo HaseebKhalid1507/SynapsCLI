@@ -150,6 +150,7 @@ impl Tool for SubagentStartTool {
         // the worker time budget (`worker_turn_budget`).
         let call_timeout = params["timeout"].as_u64();
         let timeout_secs = call_timeout.unwrap_or(ctx.limits.subagent_timeout);
+        let worker_hooks = super::WorkerHooks::of(&ctx.capabilities, &handle_id);
 
         let label = super::subagent_label(agent_name.as_deref(), params["name"].as_str());
         let telemetry = telemetry.map(|t| t.for_worker(&label, &handle_id));
@@ -294,6 +295,7 @@ impl Tool for SubagentStartTool {
                             &workspace,
                             call_timeout,
                         );
+                        worker_hooks.apply(&mut runtime, &config);
                         runtime.set_system_prompt(super::compose_system_prompt(system_prompt));
                         runtime.set_model(model_a.clone());
                         super::fit_subagent_context_window(&mut runtime);

@@ -9,6 +9,21 @@ All notable changes to this project will be documented in this file.
 - **Code sign-in for `openai-codex` over the daemon socket**: a daemon client can read the sign-in
   status and start, follow and cancel a device code sign-in (`auth_code_login`; see
   [credential resolution](docs/providers/credential-resolution.md#5-code-sign-in-over-the-daemon-socket-openai-codex)).
+- **Extension guards can fail closed.** A `before_tool_call` subscription
+  with `"on_failure": "block"` blocks the calls it covers when the extension
+  crashes, times out, gives no usable answer, is stopped or never started.
+  The default is `"continue"`, as before. A plugin that is not installed, or
+  is disabled, blocks nothing. A subscription with an unknown key that says
+  `"block"` (a misspelled `on_failure`) now fails to load. See
+  [hooks.md](docs/extensions/hooks.md#manifest-syntax).
+- **Guards can cover subagents.** `subagent.tool_hooks = on` (default `off`,
+  also in `/settings`) runs the calling chat's `before_tool_call` hooks on its
+  subagents' tool calls, with the chat's confirm prompts. The events carry the
+  chat's `session_id` and the worker's `subagent_id`, and a guard that is down
+  blocks those calls too. See
+  [hooks.md](docs/extensions/hooks.md#subagent-workers).
+- **Tool hooks name their call.** `before_tool_call` and `after_tool_call`
+  carry `tool_call_id`, the same on both events of one call.
 
 ### Fixed
 

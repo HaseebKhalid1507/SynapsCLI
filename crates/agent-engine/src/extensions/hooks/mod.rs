@@ -10,6 +10,8 @@
 //! fail or change what the caller is doing.
 
 pub mod events;
+#[cfg(test)]
+mod worker_route_tests;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -19,9 +21,20 @@ use futures::future::join_all;
 use futures::FutureExt;
 use tokio::sync::RwLock;
 
-use self::events::{HookEvent, HookKind, HookResult};
+use self::events::{HookEvent, HookFailurePolicy, HookKind, HookResult};
 use crate::extensions::manifest::HookMatcher;
 use crate::extensions::permissions::{Permission, PermissionSet};
+
+/// One subscription for [`HookBus::replace`]: the arguments of
+/// [`HookBus::subscribe_with_failure_policy`].
+pub(crate) type Subscription = (
+    HookKind,
+    Arc<dyn crate::extensions::runtime::ExtensionHandler>,
+    Option<String>,
+    Option<HookMatcher>,
+    PermissionSet,
+    HookFailurePolicy,
+);
 
 /// Default timeout for a single hook handler call.
 const HANDLER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -117,7 +130,7 @@ fn accept_context_phase(
 /// builtin `multi_edit`, which changes files the same way: a guard written
 /// before `multi_edit` existed must still block or confirm it. Output
 /// transforms (`after_tool_call`) stay exact; their rewrite is per-format.
-fn tool_filter_matches(filter: &str, ev: &HookEvent) -> bool {
+pub(crate) fn tool_filter_matches(filter: &str, ev: &HookEvent) -> bool {
     let (api, runtime) = (ev.tool_name.as_deref(), ev.tool_runtime_name.as_deref());
     if api == Some(filter) || runtime == Some(filter) {
         return true;
@@ -138,6 +151,8 @@ pub struct HandlerRegistration {
     pub matcher: Option<HookMatcher>,
     /// Permissions granted to this handler's extension.
     pub permissions: PermissionSet,
+    /// What the subscription answers when the handler does not.
+    pub on_failure: HookFailurePolicy,
 }
 
 impl std::fmt::Debug for HookBus {
@@ -179,6 +194,73 @@ pub struct HookBus {
     /// One permit per [`Self::notify`] delivery in flight
     /// ([`NOTIFY_MAX_IN_FLIGHT`]).
     notify_slots: Arc<tokio::sync::Semaphore>,
+    /// Set on a subagent worker's bus with `subagent.tool_hooks = on`: where
+    /// its `before_tool_call` events go. `None` everywhere else. Independent
+    /// of `transforms_of`; a worker's bus may carry both
+    /// ([`Self::with_worker_transforms_of`]).
+    worker_route: Option<WorkerRoute>,
+}
+
+/// A worker's route to its caller's `before_tool_call` hooks (see
+/// [`HookBus::worker_route`]).
+struct WorkerRoute {
+    /// The calling session's bus and tokio runtime. A worker runs on its own
+    /// current-thread runtime, which is dropped when the worker ends. An
+    /// extension process started or restarted from inside it would tie its
+    /// pipes and reader task to that runtime and lose them with the worker,
+    /// so the caller's handlers always run on the caller's. `None`: the spawn
+    /// found no route ([`HookBus::worker_route_missing`]).
+    caller: Option<(Arc<HookBus>, tokio::runtime::Handle)>,
+    /// The conversation that started the worker (`None` when its caller
+    /// has none).
+    session_id: Option<String>,
+    /// The worker's id as its caller sees it (`sa_N`).
+    subagent_id: String,
+}
+
+/// `caller.emit(&event)` as a boxed `Send` future: [`HookBus::emit`] reaches
+/// this through a worker route, and an `async` block here would make its
+/// future's `Send` bound depend on itself.
+fn emit_on(
+    caller: Arc<HookBus>,
+    event: HookEvent,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = HookResult> + Send>> {
+    Box::pin(async move { caller.emit(&event).await })
+}
+
+impl WorkerRoute {
+    /// Run the caller's `before_tool_call` chain for one of the worker's
+    /// calls, stamped with the caller's conversation and the worker's id.
+    /// A chain that cannot run (no route, the caller's runtime is gone, or a
+    /// handler panicked) blocks the call: a guard is never skipped.
+    async fn before_tool_call(&self, event: &HookEvent) -> HookResult {
+        let Some((caller, host)) = &self.caller else {
+            return self.blocked("no route to the caller's hooks");
+        };
+        let mut event = event.clone();
+        if event.session_id.is_none() {
+            event = event.with_session(self.session_id.as_deref());
+        }
+        event.subagent_id.get_or_insert_with(|| self.subagent_id.clone());
+        let caller = Arc::clone(caller);
+        match host.spawn(emit_on(caller, event)).await {
+            Ok(result) => result,
+            Err(error) => self.blocked(&error.to_string()),
+        }
+    }
+
+    fn blocked(&self, why: &str) -> HookResult {
+        tracing::warn!(
+            subagent_id = %self.subagent_id,
+            why,
+            "before_tool_call hooks could not run for a subagent tool call; blocking it"
+        );
+        HookResult::Block {
+            reason: format!(
+                "the before_tool_call hooks could not run for this subagent tool call ({why})"
+            ),
+        }
+    }
 }
 
 impl HookBus {
@@ -191,7 +273,61 @@ impl HookBus {
             generations: std::sync::Mutex::new(HashMap::new()),
             transforms_of: None,
             notify_slots: Arc::new(tokio::sync::Semaphore::new(NOTIFY_MAX_IN_FLIGHT)),
+            worker_route: None,
         }
+    }
+
+    /// A subagent worker's bus with `subagent.tool_hooks = on`: each
+    /// `before_tool_call` the worker emits runs `caller`'s chain instead, on
+    /// `host` (the caller's runtime), with `session_id` set to the caller's
+    /// conversation when the event has none (subject to
+    /// `SYNAPS_HOOK_SESSION_ID=0`) and `subagent_id` set to the worker's id.
+    /// The result, a `Confirm` included, is the caller's chain's; who answers
+    /// a `Confirm` is the worker runtime's confirm route. Every other hook
+    /// kind finds no handlers here, as on an empty bus, unless the host's
+    /// output transforms are layered on
+    /// ([`Self::with_worker_transforms_of`]).
+    pub fn worker_route(
+        caller: Arc<HookBus>,
+        host: tokio::runtime::Handle,
+        session_id: Option<String>,
+        subagent_id: String,
+    ) -> Self {
+        Self::routed(Some((caller, host)), session_id, subagent_id)
+    }
+
+    /// The bus of a worker that should run its caller's hooks but was started
+    /// with no route to them: every `before_tool_call` is blocked.
+    pub fn worker_route_missing(subagent_id: String) -> Self {
+        Self::routed(None, None, subagent_id)
+    }
+
+    fn routed(
+        caller: Option<(Arc<HookBus>, tokio::runtime::Handle)>,
+        session_id: Option<String>,
+        subagent_id: String,
+    ) -> Self {
+        Self {
+            worker_route: Some(WorkerRoute {
+                caller,
+                session_id,
+                subagent_id,
+            }),
+            ..Self::new()
+        }
+    }
+
+    /// Whether this is a worker's bus routed to a caller's hooks.
+    pub fn is_worker_route(&self) -> bool {
+        self.worker_route.is_some()
+    }
+
+    /// This route plus the host output transforms of `view`
+    /// ([`Self::worker_transforms`]), if it has any: binding a route replaces
+    /// the worker's bus, which must not lose them.
+    pub fn with_worker_transforms_of(mut self, view: &HookBus) -> Self {
+        self.transforms_of = view.transforms_of.clone();
+        self
     }
 
     /// The hook bus a subagent worker runs with: a read-only view of
@@ -323,6 +459,84 @@ impl HookBus {
         matcher: Option<HookMatcher>,
         permissions: PermissionSet,
     ) -> Result<(), String> {
+        self.subscribe_with_failure_policy(
+            kind,
+            handler,
+            tool_filter,
+            matcher,
+            permissions,
+            HookFailurePolicy::Continue,
+        )
+        .await
+    }
+
+    /// [`Self::subscribe`] with the manifest's `on_failure`. `Block` is
+    /// refused for any hook but `before_tool_call`.
+    pub async fn subscribe_with_failure_policy(
+        &self,
+        kind: HookKind,
+        handler: Arc<dyn crate::extensions::runtime::ExtensionHandler>,
+        tool_filter: Option<String>,
+        matcher: Option<HookMatcher>,
+        permissions: PermissionSet,
+        on_failure: HookFailurePolicy,
+    ) -> Result<(), String> {
+        let reg =
+            self.registration(kind, handler, tool_filter, matcher, permissions, on_failure)?;
+        let mut handlers = self.handlers.write().await;
+        handlers.entry(kind).or_default().push(reg);
+        Ok(())
+    }
+
+    /// [`Self::unsubscribe_all`] of `replaced` and
+    /// [`Self::subscribe_with_failure_policy`] of every one of
+    /// `subscriptions` in one write, so an emit snapshot holds the old
+    /// handlers or the new ones, never neither. All or nothing: a refused
+    /// subscription changes nothing.
+    pub(crate) async fn replace(
+        &self,
+        replaced: Option<&str>,
+        subscriptions: Vec<Subscription>,
+    ) -> Result<(), String> {
+        let regs = subscriptions
+            .into_iter()
+            .map(|(kind, handler, tool, matcher, permissions, on_failure)| {
+                let reg = self.registration(kind, handler, tool, matcher, permissions, on_failure);
+                reg.map(|reg| (kind, reg))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        if let Some(id) = replaced {
+            self.next_generation(id);
+        }
+        let mut handlers = self.handlers.write().await;
+        if let Some(id) = replaced {
+            for regs in handlers.values_mut() {
+                regs.retain(|r| r.handler.id() != id);
+            }
+        }
+        for (kind, reg) in regs {
+            handlers.entry(kind).or_default().push(reg);
+        }
+        Ok(())
+    }
+
+    /// The checks [`Self::subscribe_with_failure_policy`] makes.
+    fn registration(
+        &self,
+        kind: HookKind,
+        handler: Arc<dyn crate::extensions::runtime::ExtensionHandler>,
+        tool_filter: Option<String>,
+        matcher: Option<HookMatcher>,
+        permissions: PermissionSet,
+        on_failure: HookFailurePolicy,
+    ) -> Result<HandlerRegistration, String> {
+        if on_failure == HookFailurePolicy::Block && kind != HookKind::BeforeToolCall {
+            return Err(format!(
+                "Extension '{}' hook '{}' cannot use on_failure \"block\": only before_tool_call can block a call its extension did not answer",
+                handler.id(),
+                kind.as_str(),
+            ));
+        }
         if self.is_worker_view() {
             return Err(format!(
                 "Extension '{}' cannot subscribe to a worker's hook view; subscribe to the host bus",
@@ -339,16 +553,13 @@ impl HookBus {
             ));
         }
 
-        let reg = HandlerRegistration {
+        Ok(HandlerRegistration {
             handler,
             tool_filter,
             matcher,
             permissions,
-        };
-
-        let mut handlers = self.handlers.write().await;
-        handlers.entry(kind).or_default().push(reg);
-        Ok(())
+            on_failure,
+        })
     }
 
     /// Emit a hook event to all registered handlers.
@@ -374,6 +585,19 @@ impl HookBus {
     /// `after_tool_call` transform handlers run, each through
     /// `handle_no_spawn`; every other kind returns `Continue` at once.
     pub async fn emit(&self, event: &HookEvent) -> HookResult {
+        let of_worker;
+        let mut event = event;
+        if let Some(route) = &self.worker_route {
+            if event.kind == HookKind::BeforeToolCall {
+                return route.before_tool_call(event).await;
+            }
+            if event.kind == HookKind::AfterToolCall {
+                let mut stamped = event.clone();
+                stamped.subagent_id = Some(route.subagent_id.clone());
+                of_worker = stamped;
+                event = &of_worker;
+            }
+        }
         // Snapshot the handler list and drop the lock immediately.
         // This prevents holding the RwLock across async handler calls
         // (which could block subscribe/unsubscribe for the entire
@@ -433,7 +657,9 @@ impl HookBus {
             let trace_enabled = extensions_trace_enabled();
             let started_at = trace_enabled.then(Instant::now);
             let call = async {
-                if no_spawn {
+                if reg.on_failure == HookFailurePolicy::Block {
+                    handler.handle_fail_closed(&event_clone, no_spawn).await
+                } else if no_spawn {
                     handler.handle_no_spawn(&event_clone).await
                 } else {
                     handler.handle(&event_clone).await
@@ -597,6 +823,15 @@ impl HookBus {
                             );
                         }
                     }
+                }
+                Err(_timeout) if reg.on_failure == HookFailurePolicy::Block => {
+                    tracing::warn!(
+                        hook = %ev.kind.as_str(),
+                        extension = %reg.handler.id(),
+                        timeout_secs = HANDLER_TIMEOUT.as_secs(),
+                        "Guard hook handler timed out — blocking the call"
+                    );
+                    return reg.on_failure.timed_out(reg.handler.id());
                 }
                 Err(_timeout) => {
                     tracing::warn!(
@@ -936,16 +1171,20 @@ impl HookBus {
 
     /// Remove all handlers for a given extension ID.
     pub async fn unsubscribe_all(&self, extension_id: &str) {
+        self.next_generation(extension_id);
+        let mut handlers = self.handlers.write().await;
+        for regs in handlers.values_mut() {
+            regs.retain(|r| r.handler.id() != extension_id);
+        }
+    }
+
+    fn next_generation(&self, extension_id: &str) {
         *self
             .generations
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .entry(extension_id.to_string())
             .or_insert(0) += 1;
-        let mut handlers = self.handlers.write().await;
-        for regs in handlers.values_mut() {
-            regs.retain(|r| r.handler.id() != extension_id);
-        }
     }
 
     /// Number of registered handlers across all hooks. On a worker view:
@@ -3197,5 +3436,140 @@ mod notify_tests {
         settle().await;
         assert_eq!(listener.calls(), (1, 1));
         assert_eq!(listener.events()[0].data["id"], "mem-1");
+    }
+}
+
+#[cfg(test)]
+mod fail_closed_tests {
+    use super::*;
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A `before_tool_call` handler that never answers (a stopped or hung
+    /// guard), counting its calls.
+    struct Hang {
+        id: &'static str,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl crate::extensions::runtime::ExtensionHandler for Hang {
+        fn id(&self) -> &str {
+            self.id
+        }
+        async fn handle(&self, _event: &HookEvent) -> HookResult {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            std::future::pending().await
+        }
+        async fn shutdown(&self) {}
+    }
+
+    /// Answers `Continue` at once, counting its calls.
+    struct Pass(AtomicUsize);
+
+    #[async_trait]
+    impl crate::extensions::runtime::ExtensionHandler for Pass {
+        fn id(&self) -> &str {
+            "pass"
+        }
+        async fn handle(&self, _event: &HookEvent) -> HookResult {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            HookResult::Continue
+        }
+        async fn shutdown(&self) {}
+    }
+
+    fn hang() -> Arc<Hang> {
+        Arc::new(Hang {
+            id: "policy",
+            calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn intercept() -> PermissionSet {
+        let mut set = PermissionSet::new();
+        set.grant(Permission::ToolsIntercept);
+        set
+    }
+
+    fn call() -> HookEvent {
+        HookEvent::before_tool_call("bash", serde_json::json!({"command": "rm -rf /"}))
+    }
+
+    async fn bus_with(hang: Arc<Hang>, on_failure: HookFailurePolicy) -> (HookBus, Arc<Pass>) {
+        let bus = HookBus::new();
+        bus.subscribe_with_failure_policy(
+            HookKind::BeforeToolCall,
+            hang,
+            None,
+            None,
+            intercept(),
+            on_failure,
+        )
+        .await
+        .unwrap();
+        let later = Arc::new(Pass(AtomicUsize::new(0)));
+        let handler = later.clone();
+        bus.subscribe(HookKind::BeforeToolCall, handler, None, None, intercept())
+            .await
+            .unwrap();
+        (bus, later)
+    }
+
+    /// A guard that fails closed and never answers blocks the call at the
+    /// chain timeout with the fixed reason; the chain ends there.
+    #[tokio::test(start_paused = true)]
+    async fn a_hanging_guard_that_fails_closed_blocks_at_the_chain_timeout() {
+        let hang = hang();
+        let (bus, later) = bus_with(hang.clone(), HookFailurePolicy::Block).await;
+        let started = tokio::time::Instant::now();
+        let result = bus.emit(&call()).await;
+        let waited = started.elapsed();
+        assert_eq!(
+            result,
+            HookResult::block(
+                "guard policy didn't answer within 5 s (busy or stopped); the call is blocked"
+            )
+        );
+        assert!(
+            waited >= HANDLER_TIMEOUT && waited < HANDLER_TIMEOUT + Duration::from_secs(1),
+            "blocked at the hook timeout: {waited:?}"
+        );
+        assert_eq!(hang.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(later.0.load(Ordering::SeqCst), 0, "a block ends the chain");
+    }
+
+    /// The default (fail open) is unchanged: a hanging hook is skipped at
+    /// the timeout and the chain goes on to `Continue`.
+    #[tokio::test(start_paused = true)]
+    async fn a_hanging_fail_open_hook_still_continues() {
+        let hang = hang();
+        let (bus, later) = bus_with(hang.clone(), HookFailurePolicy::Continue).await;
+        assert_eq!(bus.emit(&call()).await, HookResult::Continue);
+        assert_eq!(hang.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(later.0.load(Ordering::SeqCst), 1, "the chain went on");
+    }
+
+    /// Only `before_tool_call` can fail closed.
+    #[tokio::test]
+    async fn the_bus_refuses_block_on_failure_for_any_other_hook() {
+        let bus = HookBus::new();
+        let mut all = intercept();
+        for p in [Permission::LlmContent, Permission::SessionLifecycle] {
+            all.grant(p);
+        }
+        let block = HookFailurePolicy::Block;
+        for kind in [
+            HookKind::AfterToolCall,
+            HookKind::BeforeMessage,
+            HookKind::OnSessionStart,
+        ] {
+            let err = bus
+                .subscribe_with_failure_policy(kind, hang(), None, None, all.clone(), block)
+                .await
+                .expect_err("block refused");
+            assert!(err.contains("before_tool_call"), "{err}");
+        }
+        assert!(bus.is_empty().await);
     }
 }
