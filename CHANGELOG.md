@@ -54,6 +54,10 @@ All notable changes to this project will be documented in this file.
   silent draft. For a typed prompt, Synaps retries an empty reply once
   after one second, then reports the missing reply. Network errors and
   overloads keep their existing retry limits.
+- **Reloading one extension keeps its place in the hook chain.**
+  `synaps daemon reload-extension` put the reloaded extension behind all
+  the others, so a guard could run after an extension that changes tool
+  inputs.
 
 ## [0.13.1] — 2026-12-21
 

@@ -514,8 +514,20 @@ impl HookBus {
                 regs.retain(|r| r.handler.id() != id);
             }
         }
+        // Match discovery order even during a failed reload. A stand-in's
+        // synthetic `plugin/guard-stand-in` id sorts by the directory name
+        // alone. Equal names keep their manifest order.
+        fn plugin_name(id: &str) -> &str {
+            id.split_once('/').map_or(id, |(name, _)| name)
+        }
         for (kind, reg) in regs {
-            handlers.entry(kind).or_default().push(reg);
+            let chain = handlers.entry(kind).or_default();
+            let name = plugin_name(reg.handler.id());
+            let at = chain
+                .iter()
+                .position(|r| plugin_name(r.handler.id()) > name)
+                .unwrap_or(chain.len());
+            chain.insert(at, reg);
         }
         Ok(())
     }
@@ -1185,6 +1197,14 @@ impl HookBus {
             .unwrap_or_else(|e| e.into_inner())
             .entry(extension_id.to_string())
             .or_insert(0) += 1;
+    }
+
+    /// The handler ids subscribed to `kind`, in chain order.
+    #[cfg(test)]
+    pub(crate) async fn chain(&self, kind: HookKind) -> Vec<String> {
+        let handlers = self.handlers.read().await;
+        let regs = handlers.get(&kind).into_iter().flatten();
+        regs.map(|r| r.handler.id().to_string()).collect()
     }
 
     /// Number of registered handlers across all hooks. On a worker view:

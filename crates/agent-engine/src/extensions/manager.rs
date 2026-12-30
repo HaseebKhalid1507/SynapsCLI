@@ -2725,6 +2725,52 @@ mod tests {
         mgr.shutdown_all().await;
     }
 
+    /// A reload keeps each extension's place in the chain, the order of
+    /// their directory names, also after a reload that failed.
+    #[tokio::test]
+    async fn a_reload_keeps_the_hook_order() {
+        use crate::extensions::hooks::events::HookKind;
+        let bus = Arc::new(HookBus::new());
+        let mut mgr = ExtensionManager::new(bus.clone());
+        let log = tempfile::tempdir().unwrap();
+        let manifest = |id: &str| -> ExtensionManifest {
+            let log = log.path().join(id).display().to_string();
+            serde_json::from_value(serde_json::json!({
+                "runtime": "process",
+                "command": "python3",
+                "args": ["tests/fixtures/process_extension.py", "normal", log],
+                "permissions": ["tools.intercept"],
+                "hooks": [{"hook": "before_tool_call"}],
+            }))
+            .unwrap()
+        };
+        let ids = ["00-first", "guard", "zz-last"];
+        for id in ids {
+            mgr.load(id, &manifest(id)).await.unwrap();
+        }
+        assert_eq!(bus.chain(HookKind::BeforeToolCall).await, ids);
+
+        for id in ids {
+            mgr.reload(id, &manifest(id), None).await.unwrap();
+            assert_eq!(
+                bus.chain(HookKind::BeforeToolCall).await,
+                ids,
+                "{id} reloaded"
+            );
+
+            let mut broken = manifest(id);
+            broken.command = "/definitely/not/a/real/extension-binary".into();
+            assert!(mgr.reload(id, &broken, None).await.is_err());
+            mgr.reload(id, &manifest(id), None).await.unwrap();
+            assert_eq!(
+                bus.chain(HookKind::BeforeToolCall).await,
+                ids,
+                "{id} failed, then reloaded"
+            );
+        }
+        mgr.shutdown_all().await;
+    }
+
     #[tokio::test]
     async fn reload_failure_leaves_previous_instance_unloaded() {
         let bus = Arc::new(HookBus::new());
@@ -3932,6 +3978,28 @@ mod guard_fail_closed_tests {
         assert_eq!(bus.emit(&bash("rm -rf /")).await, blocked("guard"));
         assert_eq!(bus.emit(&bash("ls")).await, HookResult::Continue);
         assert_eq!(bus.emit(&tool_call("read")).await, HookResult::Continue);
+    }
+
+    /// The stand-in for `guard` must sort as `guard`, not as its synthetic
+    /// bus id: `guard-later` would otherwise decide the call first.
+    #[tokio::test]
+    async fn a_failed_reload_preserves_the_guards_priority() {
+        let bus = Arc::new(HookBus::new());
+        let mut mgr = ExtensionManager::new(bus.clone());
+        let guard = live_guard(NO, Some("block"));
+        let later = live_guard(r#"{"action":"block","reason":"later"}"#, None);
+        mgr.load("guard", &guard).await.unwrap();
+        mgr.load("guard-later", &later).await.unwrap();
+        assert_eq!(bus.emit(&call()).await, HookResult::block("guard says no"));
+
+        let broken = broken_guard(&[guard_hook(Some("block"))]);
+        assert!(mgr.reload("guard", &broken, None).await.is_err());
+        assert_eq!(bus.emit(&call()).await, blocked("guard"));
+        mgr.reload("guard", &guard, None).await.unwrap();
+        assert_eq!(bus.emit(&call()).await, HookResult::block("guard says no"));
+        mgr.unload("guard").await.unwrap();
+        assert_eq!(bus.emit(&call()).await, HookResult::block("later"));
+        mgr.shutdown_all().await;
     }
 
     /// A guard failing closed keeps blocking across a reload that fails,
