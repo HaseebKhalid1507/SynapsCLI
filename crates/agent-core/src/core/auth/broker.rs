@@ -1736,6 +1736,10 @@ async fn cloud_catalog_json(resp: reqwest::Response) -> Result<serde_json::Value
 /// In-process credential broker. This module is the ONLY place runtime-serving
 /// code may read `auth.json`, `provider.<key>` config values, or credential
 /// environment variables.
+///
+/// A clone shares every piece of runtime state (cooldowns, holds, snapshots,
+/// selections); see [`Self::sharing_state_with`].
+#[derive(Clone)]
 pub struct LocalBroker {
     http: reqwest::Client,
     /// Test seam: overrides the local endpoint URL without env/config.
@@ -1759,13 +1763,7 @@ pub struct LocalBroker {
     /// selection (no global mutation, picks up `synaps auth use` changes).
     account_policy: Option<AccountPolicy>,
     auto_policy: Option<super::AutoSelectionPolicy>,
-    auto_policy_cache: std::sync::Mutex<
-        Option<(
-            std::path::PathBuf,
-            Option<std::time::SystemTime>,
-            super::AutoSelectionPolicy,
-        )>,
-    >,
+    auto_policy_cache: Arc<std::sync::Mutex<Option<CachedAutoPolicy>>>,
     /// Successful vends only, scoped by model and immutable seat identity.
     current_accounts: SharedMap<(CredentialRef, SeatIdentity)>,
     /// In-memory cooldowns for automatic selection, keyed by storage key.
@@ -1834,6 +1832,13 @@ struct SlotObservations {
     last_usage: Option<super::auth_state::ObservedOutcome>,
     last_usage_ok_ms: Option<u64>,
 }
+
+/// The automatic ranking policy read from one version of the config file.
+type CachedAutoPolicy = (
+    std::path::PathBuf,
+    Option<std::time::SystemTime>,
+    super::AutoSelectionPolicy,
+);
 
 /// Process-shared map keyed by storage key or seat key.
 type SharedMap<T> = Arc<std::sync::Mutex<BTreeMap<String, T>>>;
@@ -2031,7 +2036,7 @@ impl LocalBroker {
             cloud_backend: Some(cloud_backend),
             account_policy: None,
             auto_policy: None,
-            auto_policy_cache: std::sync::Mutex::new(None),
+            auto_policy_cache: Arc::new(std::sync::Mutex::new(None)),
             current_accounts: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             cooldowns: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             usage_endpoint_override: None,
@@ -2045,6 +2050,16 @@ impl LocalBroker {
             refresh_holds: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             seat_cache: Arc::new(std::sync::Mutex::new(None)),
             seat_loads: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        }
+    }
+
+    /// `shared`'s account state behind the caller's own HTTP client. A pooled
+    /// connection is driven by the tokio runtime that opened it, so a subagent
+    /// on a short-lived runtime must not share a pool with other sessions.
+    fn sharing_state_with(shared: &Self, http: reqwest::Client) -> Self {
+        Self {
+            http,
+            ..shared.clone()
         }
     }
 
@@ -5412,6 +5427,7 @@ pub fn broker_from_source(
             // Runtime refresh and failover build adapters repeatedly. Keep
             // their local authority on the runtime-owned TokenCache, not a
             // global broker (which may belong to another remote principal).
+            // Only the state is shared: each caller sends with its own client.
             let key = (
                 storage::auth_file_path(),
                 crate::config::resolve_read_path("config"),
@@ -5420,10 +5436,10 @@ pub fn broker_from_source(
                 .local_brokers
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            brokers
+            let shared = brokers
                 .entry(key)
-                .or_insert_with(|| Arc::new(LocalBroker::new(http)))
-                .clone()
+                .or_insert_with(|| Arc::new(LocalBroker::new(http.clone())));
+            Arc::new(LocalBroker::sharing_state_with(shared, http))
         }
         super::CredentialSource::Remote {
             endpoint,
