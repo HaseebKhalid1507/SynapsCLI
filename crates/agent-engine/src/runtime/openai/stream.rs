@@ -2466,7 +2466,20 @@ fn handle_events(
             text_acc.push_str(t);
         }
         if let OaiEvent::ToolCallsComplete { calls, .. } = ev {
-            tool_blocks.extend(translate::tool_calls_to_content_blocks(calls, name_map));
+            let blocks = translate::tool_calls_to_content_blocks(calls, name_map);
+            // The crash draft follows finalized ToolUse events, not argument
+            // deltas from a response that might still be retried. Report the
+            // same names and inputs we hand to the executor.
+            if !suppress_stream_deltas {
+                for (call, block) in calls.iter().zip(&blocks) {
+                    let _ = tx.send(StreamEvent::Llm(crate::LlmEvent::ToolUse {
+                        tool_name: name_map.to_original(&call.function.name).to_owned(),
+                        tool_id: call.id.clone(),
+                        input: block["input"].clone(),
+                    }));
+                }
+            }
+            tool_blocks.extend(blocks);
         }
         if !suppress_stream_deltas {
             if let Some(se) = translate::oai_event_to_llm(ev) {
@@ -7737,6 +7750,46 @@ mod interrupted_broker_tests {
             assert_eq!(broker.seen.lock().unwrap().len(), 1);
         }
     }
+    #[tokio::test(start_paused = true)]
+    async fn chat_completions_reports_only_final_tool_calls_to_the_turn_draft() {
+        let partial = r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"old","function":{"name":"discard"}}]}}]}
+"#;
+        let complete = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"bash","arguments":"{\"command\":"}}]}}]}
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"pwd\"}"}},{"index":1,"id":"b","function":{"name":"ls","arguments":"{}"}}]}}]}
+data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}
+data: [DONE]
+"#;
+        for suppressed in [false, true] {
+            let broker = Arc::new(Broker {
+                bodies: vec![(partial, None), (complete, None)],
+                seen: Mutex::new(vec![]),
+            });
+            let (result, events) =
+                drive(broker, false, 1, suppressed, &CancellationToken::new()).await;
+            let content = result.unwrap();
+            assert_eq!(content["content"][0]["input"], json!({"command":"pwd"}));
+            assert_eq!(content["content"][1]["name"], "ls");
+            let calls: Vec<_> = events
+                .iter()
+                .filter_map(|ev| match ev {
+                    StreamEvent::Llm(crate::LlmEvent::ToolUse {
+                        tool_name,
+                        tool_id,
+                        input,
+                    }) => Some(
+                        json!({"type":"tool_use", "name":tool_name, "id":tool_id, "input":input}),
+                    ),
+                    _ => None,
+                })
+                .collect();
+            if suppressed {
+                assert!(calls.is_empty());
+            } else {
+                assert_eq!(json!(calls), content["content"]);
+            }
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn suppressed_retry_emits_no_llm_previews() {
         let broker = Arc::new(Broker {
