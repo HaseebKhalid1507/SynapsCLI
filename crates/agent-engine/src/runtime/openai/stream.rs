@@ -63,6 +63,15 @@ pub(crate) fn codex_retry_budget(configured_retries: u32) -> u32 {
     configured_retries.max(CODEX_PERSISTENT_RETRIES)
 }
 
+/// A completed response without text or tools isn't an outage. An event can
+/// legitimately need no reply; a prompt deserves a short retry, then an error.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum CodexEmptyPolicy {
+    #[default]
+    RequireOutput,
+    AllowSilence,
+}
+
 /// Backoff for retry attempt *n* (1-based): 1s·2^(n−1), capped at 64s.
 fn retry_delay(attempt: u32) -> std::time::Duration {
     std::time::Duration::from_millis(
@@ -633,6 +642,7 @@ pub(crate) async fn call_codex_stream_inner(
     max_tokens: Option<u32>,
     reasoning_level: agent_core::reasoning::ReasoningLevel,
     codex_request_role: crate::runtime::openai::catalog::CodexRequestRole,
+    empty_policy: CodexEmptyPolicy,
     cancel: &tokio_util::sync::CancellationToken,
     max_retries: u32,
     trace: &crate::runtime::trace::TraceContext,
@@ -653,6 +663,7 @@ pub(crate) async fn call_codex_stream_inner(
         max_tokens,
         reasoning_level,
         codex_request_role,
+        empty_policy,
         cancel,
         max_retries,
         trace,
@@ -768,6 +779,7 @@ pub(crate) async fn call_codex_stream_with_router(
     max_tokens: Option<u32>,
     reasoning_level: agent_core::reasoning::ReasoningLevel,
     codex_request_role: crate::runtime::openai::catalog::CodexRequestRole,
+    empty_policy: CodexEmptyPolicy,
     cancel: &tokio_util::sync::CancellationToken,
     max_retries: u32,
     trace: &crate::runtime::trace::TraceContext,
@@ -917,6 +929,9 @@ pub(crate) async fn call_codex_stream_with_router(
     let traced = tracer.is_some();
     let mut attempt = tr::StreamAttempt::new(tracer).with_telemetry(trace);
     let mut stream_retry = 0u32;
+    // This retry still consumes the shared HTTP/stream budget. Never inherit
+    // the exponential delay of an earlier transport error for a blank reply.
+    let mut retried_empty = false;
     // Account switches spent on this logical request. Bounded by
     // `MAX_CODEX_ACCOUNT_FAILOVERS`; independent of the transport retry
     // budget (a failover neither consumes nor resets `stream_retry`).
@@ -1178,13 +1193,34 @@ pub(crate) async fn call_codex_stream_with_router(
                 attempt.finish_failed(failure.code, http_status, trace_rid, parser.trace_usage());
                 return Err(format!("Codex{RESPONSES_PARTIAL_CAPACITY_SUFFIX}").into());
             }
-            if (capacity || failure.code == "responses_empty") && stream_retry < max_retries {
+            let empty = failure.code == "responses_empty";
+            if empty
+                && empty_policy == CodexEmptyPolicy::AllowSilence
+                && codex_request_role == super::catalog::CodexRequestRole::Foreground
+                && parser.confirmed_silence()
+            {
+                // Return to the turn loop now: a newer event can already be
+                // waiting in the steering channel. Never fabricate reply text.
+                attempt.finish_success(http_status, trace_rid, None, parser.trace_usage());
+                return Ok(json!({"role": "assistant", "content": []}));
+            }
+            if (capacity || (empty && !retried_empty)) && stream_retry < max_retries {
+                use crate::runtime::trace::RetryClass;
                 stream_retry += 1;
-                let delay = retry_delay(stream_retry);
-                let class = if capacity {
-                    crate::runtime::trace::RetryClass::Overloaded
+                let (class, delay, notice) = if capacity {
+                    let delay = retry_delay(stream_retry);
+                    let notice = format!(
+                        "Codex is at capacity — retrying in {}s ({stream_retry}/{max_retries}); no tools replayed.",
+                        delay.as_secs()
+                    );
+                    (RetryClass::Overloaded, delay, notice)
                 } else {
-                    crate::runtime::trace::RetryClass::Other
+                    retried_empty = true;
+                    (
+                        RetryClass::Other,
+                        retry_delay(1),
+                        "Codex returned no text or tools — retrying in 1s (1/1); no tools replayed.".to_string(),
+                    )
                 };
                 attempt.attempt_failed(
                     class,
@@ -1198,16 +1234,9 @@ pub(crate) async fn call_codex_stream_with_router(
                     code = failure.code,
                     "codex stream retry {stream_retry}/{max_retries} after {delay:?}"
                 );
-                if capacity {
-                    let notice = format!(
-                        "Codex is at capacity — retrying in {}s ({stream_retry}/{max_retries}); no tools replayed.",
-                        delay.as_secs()
-                    );
-                    wait_response_retry(tx, cancel, delay, false, notice).await
-                } else {
-                    wait_stream_retry(tx, cancel, stream_retry, max_retries, false).await
-                }
-                .inspect_err(|_| attempt.finish_canceled(None, None))?;
+                wait_response_retry(tx, cancel, delay, false, notice)
+                    .await
+                    .inspect_err(|_| attempt.finish_canceled(None, None))?;
                 attempt.restart_clock();
                 continue;
             }
@@ -1622,6 +1651,10 @@ struct CodexSseDecoder {
     /// take precedence over completion and are surfaced after the stream is
     /// drained; provider-controlled text is never retained.
     terminal_success: bool,
+    // `[DONE]` can terminate a stream but is not proof of an empty answer.
+    explicit_completion: bool,
+    // Never mistake refused, malformed or unhandled output for silence.
+    suspect_empty: bool,
     terminal_failure: Option<ResponsesStreamFailure>,
     emitted_output: bool,
     /// The model produced ANY content on this attempt — including events the
@@ -1797,6 +1830,8 @@ impl CodexSseDecoder {
             completed_tools: Vec::new(),
             saw_model_event: false,
             terminal_success: false,
+            explicit_completion: false,
+            suspect_empty: false,
             terminal_failure: None,
             emitted_output: false,
             saw_content_output: false,
@@ -1915,6 +1950,7 @@ impl CodexSseDecoder {
         text_acc: &mut String,
     ) {
         let Ok(event) = serde_json::from_str::<Value>(payload) else {
+            self.suspect_empty = true;
             tracing::debug!(
                 payload_bytes = payload.len(),
                 "discarding malformed Responses SSE payload"
@@ -1938,6 +1974,9 @@ impl CodexSseDecoder {
                 | "error"
         ) {
             self.saw_model_event = true;
+        }
+        if self.provider_label == "Codex" && !self.suspect_empty {
+            self.observe_silence(event_type, &event);
         }
         // Content-bearing event families. Anything the model emitted as
         // output — text, tool arguments, reasoning, content parts, output
@@ -2135,6 +2174,65 @@ impl CodexSseDecoder {
                 }
             }
         }
+    }
+
+    fn observe_silence(&mut self, event_type: &str, event: &Value) {
+        // A refusal, a tool fragment or text present only in a done frame
+        // isn't an intentionally blank answer, even if no delta reached us.
+        self.suspect_empty = match event_type {
+            "response.completed" | "response.done" => {
+                self.explicit_completion = true;
+                let response = &event["response"];
+                !response.is_object()
+                    || response.get("status").is_some_and(|s| s != "completed")
+                    || !response["error"].is_null()
+                    || !response["incomplete_details"].is_null()
+                    || response.get("output").is_some_and(|items| {
+                        !items
+                            .as_array()
+                            .is_some_and(|items| items.iter().all(Self::silent_item))
+                    })
+            }
+            "response.output_item.added" | "response.output_item.done" => {
+                !Self::silent_item(&event["item"])
+            }
+            "response.content_part.added" | "response.content_part.done" => {
+                !Self::silent_part(&event["part"])
+            }
+            "response.output_text.done" => event["text"] != "",
+            "response.output_text.delta" => event["delta"] != "",
+            "response.created"
+            | "response.in_progress"
+            | "response.metadata"
+            | "response.queued" => false,
+            // Reasoning alone is not a reply. Unknown kinds might be output
+            // this decoder doesn't understand, and must not hide a failure.
+            _ => !event_type.starts_with("response.reasoning"),
+        };
+    }
+
+    fn silent_part(part: &Value) -> bool {
+        part["type"] == "output_text" && part["text"] == ""
+    }
+
+    fn silent_item(item: &Value) -> bool {
+        if matches!(
+            item["status"].as_str(),
+            Some("incomplete" | "failed" | "cancelled")
+        ) {
+            return false;
+        }
+        item["type"] == "reasoning"
+            || (item["type"] == "message"
+                && item["content"]
+                    .as_array()
+                    .is_some_and(|parts| parts.iter().all(Self::silent_part)))
+    }
+
+    /// Only consulted on `responses_empty`: a failure or incomplete event
+    /// always wins, even if the stream also carried a completion.
+    fn confirmed_silence(&self) -> bool {
+        self.explicit_completion && !self.suspect_empty && self.buffer.is_empty()
     }
 
     fn terminal_result(&self) -> Result<(), ResponsesStreamFailure> {
@@ -3243,6 +3341,33 @@ mod codex_decoder_tests {
             decoder.terminal_result().expect_err("must fail").code,
             "responses_empty"
         );
+    }
+
+    #[test]
+    fn codex_silence_requires_a_real_completion_without_lost_output() {
+        let completed =
+            r#"data: {"type":"response.completed","response":{"status":"completed","output":[]}}"#;
+        for suspect in [
+            r#"data: {"type":"response.refusal.delta","delta":"no"}"#,
+            r#"data: {"type":"response.output_text.done","text":"missed"}"#,
+            r#"data: {"type":"response.output_item.done","item":{"type":"message","content":[{"type":"refusal"}]}}"#,
+            r#"data: {"type":"response.function_call_arguments.delta","delta":"{"}"#,
+            r#"data: {"type":"response.completed","response":{"status":"incomplete"}}"#,
+            r#"data: {"type":"response.done","response":{"error":{"code":"server_error"}}}"#,
+            r#"data: {"type":"response.completed","response":{"output":[{"type":"function_call"}]}}"#,
+            r#"data: {"type":"response.unknown_output.delta"}"#,
+            "data: {garbled",
+        ] {
+            let (decoder, _, _) = drive(&[suspect, "", completed, "", "data: [DONE]", ""]);
+            assert!(!decoder.confirmed_silence(), "{suspect}");
+        }
+        let (decoder, _, _) = drive(&["data: [DONE]", ""]);
+        assert!(!decoder.confirmed_silence());
+        let (decoder, _, _) = drive(&[
+            r#"data: {"type":"response.done","response":{"output":[{"type":"reasoning"},{"type":"message","content":[{"type":"output_text","text":""}]}]}}"#,
+            "",
+        ]);
+        assert!(decoder.confirmed_silence());
     }
 
     #[test]
@@ -5377,7 +5502,7 @@ mod codex_wire_tests {
 }
 
 #[cfg(test)]
-mod send_retry_tests {
+pub(super) mod send_retry_tests {
     //! Regression tests for transient-failure retry on the codex send path
     //! (incident: session 20260714-025948-3dab — a single transport failure
     //! against chatgpt.com aborted a whole autonomous turn because the codex
@@ -5420,7 +5545,7 @@ mod send_retry_tests {
 
     /// Stub broker that vends the fake codex token. Everything else is
     /// unreachable in these tests and fails closed.
-    struct TokenOnlyBroker;
+    pub(in crate::runtime::openai) struct TokenOnlyBroker;
 
     #[async_trait]
     impl crate::auth::CredentialBroker for TokenOnlyBroker {
@@ -5608,6 +5733,7 @@ mod send_retry_tests {
             None,
             agent_core::reasoning::ReasoningLevel::Medium,
             crate::runtime::openai::catalog::CodexRequestRole::Foreground,
+            Default::default(),
             &tokio_util::sync::CancellationToken::new(),
             max_retries,
             &crate::runtime::trace::TraceContext::disabled(),
@@ -5707,6 +5833,7 @@ mod send_retry_tests {
             None,
             agent_core::reasoning::ReasoningLevel::Medium,
             crate::runtime::openai::catalog::CodexRequestRole::Foreground,
+            Default::default(),
             cancel,
             retries,
             &crate::runtime::trace::TraceContext::disabled(),
@@ -5840,6 +5967,7 @@ mod send_retry_tests {
             None,
             ReasoningLevel::Ultra,
             crate::runtime::openai::catalog::CodexRequestRole::Foreground,
+            Default::default(),
             &tokio_util::sync::CancellationToken::new(),
             0,
             &crate::runtime::trace::TraceContext::disabled(),
@@ -5880,6 +6008,7 @@ mod send_retry_tests {
             None,
             ReasoningLevel::Medium,
             crate::runtime::openai::catalog::CodexRequestRole::Foreground,
+            Default::default(),
             &tokio_util::sync::CancellationToken::new(),
             0,
             &crate::runtime::trace::TraceContext::disabled(),
@@ -6336,6 +6465,7 @@ mod send_retry_tests {
             None,
             ReasoningLevel::Medium,
             crate::runtime::openai::catalog::CodexRequestRole::Foreground,
+            Default::default(),
             &tokio_util::sync::CancellationToken::new(),
             max_retries,
             &crate::runtime::trace::TraceContext::disabled(),
@@ -6617,6 +6747,57 @@ mod send_retry_tests {
         "data: {\"type\":\"error\",\"error\":{\"type\":\"service_unavailable_error\",\"code\":\"server_is_overloaded\",\"message\":\"ECHOED\"}}\n\n",
         "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"type\":\"service_unavailable_error\",\"code\":\"server_is_overloaded\",\"message\":\"ECHOED\"}}}\n\n",
     );
+
+    const EMPTY_COMPLETED: &str = concat!(
+        "data: {\"type\":\"response.output_text.done\",\"text\":\"\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n",
+        "data: [DONE]\n\n",
+    );
+
+    #[tokio::test]
+    async fn codex_empty_completion_does_not_spend_the_outage_budget() {
+        let empty = (StatusCode::OK, vec![], EMPTY_COMPLETED);
+        for budget in [0, codex_retry_budget(3), codex_retry_budget(100)] {
+            // A third POST would succeed: the persistent policy would make it.
+            let (url, seen) = spawn_scripted_codex(vec![
+                empty.clone(),
+                empty.clone(),
+                (StatusCode::OK, vec![], CODEX_SSE_SUCCESS),
+            ])
+            .await;
+            let router = ScriptedRouter::new(pinned("astra1", "acct_A", true), vec![]);
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let err = run_codex_with_router(&url, &router, budget, &tx)
+                .await
+                .expect_err("never silently swallow a user's prompt");
+            assert!(err.to_string().ends_with(RESPONSES_EMPTY_SUFFIX));
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), if budget == 0 { 1 } else { 2 });
+            assert_eq!(router.failover_calls.load(Ordering::SeqCst), 0);
+            let notes = notices(&mut rx);
+            assert_eq!(notes.len(), seen.len() - 1);
+            if budget > 0 {
+                assert_eq!(seen[0].body, seen[1].body);
+                assert!(notes[0].contains("1/1"), "{notes:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_empty_retry_and_http_errors_share_the_budget() {
+        let empty = (StatusCode::OK, vec![], EMPTY_COMPLETED);
+        let unavailable = (StatusCode::SERVICE_UNAVAILABLE, vec![], "{}");
+        for script in [
+            vec![empty.clone(), unavailable.clone()],
+            vec![unavailable, empty],
+        ] {
+            let (url, seen) = spawn_scripted_codex(script).await;
+            let router = ScriptedRouter::new(pinned("astra1", "acct_A", true), vec![]);
+            let (tx, _rx) = mpsc::unbounded_channel();
+            assert!(run_codex_with_router(&url, &router, 1, &tx).await.is_err());
+            assert_eq!(seen.lock().unwrap().len(), 2);
+        }
+    }
 
     #[tokio::test]
     async fn codex_overload_retries_only_the_current_request_on_the_same_account() {

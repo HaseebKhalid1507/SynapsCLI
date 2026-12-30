@@ -509,6 +509,8 @@ for tools, whether or not they ran (a usage budget or a rejected
 `context_checkpoint` batch can stop them). The `message` may be empty: a model
 that has nothing to add after its tool calls ends the turn on an empty reply,
 and that reply is still reported (`message: ""`, `content_block_count: 0`).
+The same applies when Codex completes an [automatic event turn](../events-reactor.md#silent-codex-event-turns)
+without text or tools. Neither case adds a blank assistant message to history.
 
 The event with `has_tool_use: false` is not "the turn is done":
 

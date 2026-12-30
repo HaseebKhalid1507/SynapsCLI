@@ -234,6 +234,16 @@ async fn drive_codex(
     max_retries: u32,
     cancel_at: Option<fn(&StreamEvent) -> bool>,
 ) -> (Outcome, Vec<StreamEvent>) {
+    drive_codex_round(upstream, trace, max_retries, cancel_at, Default::default()).await
+}
+
+async fn drive_codex_round(
+    upstream: &str,
+    trace: &TraceContext,
+    max_retries: u32,
+    cancel_at: Option<fn(&StreamEvent) -> bool>,
+    policy: crate::runtime::openai::stream::CodexEmptyPolicy,
+) -> (Outcome, Vec<StreamEvent>) {
     let cfg = ProviderConfig {
         base_url: upstream.to_string(),
         model: "gpt-5.6-sol".to_string(),
@@ -254,6 +264,7 @@ async fn drive_codex(
         None,
         agent_core::reasoning::ReasoningLevel::Medium,
         CodexRequestRole::Foreground,
+        policy,
         &cancel,
         max_retries,
         trace,
@@ -488,6 +499,76 @@ async fn an_empty_completed_codex_response_that_is_retried_records_its_usage() {
         (first.input_tokens, first.output_tokens),
         (Some(500), Some(3))
     );
+}
+
+#[tokio::test]
+async fn codex_silent_completion_is_billed_once_but_terminal_errors_still_fail() {
+    use crate::runtime::openai::stream::CodexEmptyPolicy::AllowSilence;
+    for (reply, silent) in [
+        (CODEX_EMPTY_COMPLETED, true),
+        (CODEX_INCOMPLETE_WITH_USAGE, false),
+        (CODEX_FAILED_WITH_USAGE, false),
+        ("data: [DONE]\n\n", false),
+    ] {
+        let upstream = spawn_stub("/codex/responses", vec![codex(reply)]).await;
+        let s = session();
+        let (result, events) = drive_codex_round(
+            &upstream,
+            &s.request_trace(CODEX_MODEL),
+            0,
+            None,
+            AllowSilence,
+        )
+        .await;
+        assert_eq!(result.is_ok(), silent);
+        assert!(!events.iter().any(retry_backoff));
+        let traces = s.sink.records();
+        assert_eq!(traces.len(), 1);
+        assert_eq!(traces[0].outcome.terminal == TurnOutcome::Completed, silent);
+        let records = s.api_log_records();
+        assert_eq!(records.len(), 1);
+        if silent {
+            assert!(result.unwrap()["content"].as_array().unwrap().is_empty());
+            assert_eq!(usage_of(&records[0]), (500, 0, 0, 3));
+        }
+    }
+}
+
+#[tokio::test]
+async fn codex_empty_retry_can_be_canceled_and_keeps_only_billed_attempts() {
+    for cancel in [true, false] {
+        let upstream = spawn_stub(
+            "/codex/responses",
+            vec![
+                codex(CODEX_EMPTY_COMPLETED),
+                codex(CODEX_EMPTY_COMPLETED),
+                codex(CODEX_COMPLETED),
+            ],
+        )
+        .await;
+        let s = session();
+        let (result, events) = drive_codex(
+            &upstream,
+            &s.request_trace(CODEX_MODEL),
+            10,
+            cancel.then_some(retry_backoff),
+        )
+        .await;
+        let error = result.unwrap_err().to_string();
+        assert_eq!(error.contains("canceled"), cancel);
+        assert_eq!(events.iter().filter(|ev| retry_backoff(ev)).count(), 1);
+        let records = s.api_log_records();
+        let traces = s.sink.records();
+        assert_eq!(records.len(), if cancel { 1 } else { 2 });
+        assert_eq!(traces.len(), records.len());
+        for (record, trace) in records.iter().zip(&traces) {
+            assert_eq!(usage_of(record), (500, 0, 0, 3));
+            assert!(matches!(
+                &trace.outcome.terminal,
+                TurnOutcome::ProviderFailed { code, .. } if code == "responses_empty"
+            ));
+        }
+    }
 }
 
 /// Chat Completions cut off after its usage chunk: the usage it reported

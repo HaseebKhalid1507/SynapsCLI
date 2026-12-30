@@ -137,6 +137,24 @@ it lands in `api_messages` so the model will see it on the next real turn.
 
 ---
 
+## Silent Codex event turns
+
+On `openai-codex/` models, an automatically started event turn can finish
+without text or tools when the provider explicitly completes the response.
+Synaps records the usage but appends no empty assistant message. The normal
+steering and pending-event checks still run: a follow-up that arrived during
+inference need not wait for another prompt. The event turn still counts
+against the usual budgets and auto-turn cap.
+
+A typed prompt, including an owner's steer once delivered, still requires
+output. For a completed but empty response Synaps retries the same request
+at most once, after one second, within the shared transport retry budget.
+A second empty reply is an error. The trigger comes from the host, not from
+text resembling an event. A failed or incomplete response, an interrupted
+stream and a bare `[DONE]` marker do not qualify as silent completions.
+
+---
+
 ## `events.auto_turn_cap` (AUTO_TURN_CAP)
 
 ```toml

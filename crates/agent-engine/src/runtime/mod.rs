@@ -3567,6 +3567,7 @@ impl Runtime {
             request_compression: self.request_compression.clone(),
             anthropic_execution_plan,
             codex_request_role: self.codex_request_role(),
+            codex_empty_policy: Default::default(),
             thinking_display: self.wire_thinking_display(),
             // Placeholder: the stream loop sets it per round once it has
             // applied request-local image retention.

@@ -233,6 +233,7 @@ impl ApiMethods {
             &crate::auth::TokenCache::new(),
             max_retries,
             crate::runtime::openai::catalog::CodexRequestRole::Internal,
+            Default::default(),
             // Internal text-only helper: no tool session identity here, so
             // an extension route (which cannot execute tools from this
             // empty-schema path anyway) fails closed to a local

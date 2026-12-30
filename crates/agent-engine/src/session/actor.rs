@@ -3157,11 +3157,15 @@ impl SessionActor {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .begin_turn();
-        let completion = crate::runtime::TurnCompletion::new();
+        let event_turn = trigger == TurnTrigger::EventAuto;
+        let completion = if event_turn {
+            crate::runtime::TurnCompletion::for_event()
+        } else {
+            crate::runtime::TurnCompletion::new()
+        };
         self.turn_completion = Some(completion.clone());
         self.cancel = Some(ct.clone());
         self.steer_tx = Some(s_tx);
-        let event_turn = trigger == TurnTrigger::EventAuto;
         self.owner_steer_budget = event_turn.then(Default::default);
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
