@@ -757,12 +757,24 @@ async fn xai_affinity_remote_runtime_turns_tool_round_and_worker() {
     let mut driver = rt.clone();
     driver.share_ttl_latches(&rt);
     turn(&driver).await;
-    let mut worker = rt.clone();
-    worker.set_codex_request_role(CodexRequestRole::Worker);
-    turn(&worker).await;
+    // A non-Grok parent passes a session environment, not a turn handle.
+    // Spawn policy installs that environment and role before selecting a model.
+    rt.set_model("openai-codex/gpt-6-astra".into());
+    assert!(!rt.effective_trace_context().xai_affinity.enabled());
+    for _ in 0..2 {
+        let mut worker = crate::Runtime::new_headless();
+        worker.credential_source = rt.credential_source.clone();
+        worker.set_tool_env(rt.env.clone());
+        worker.set_codex_request_role(CodexRequestRole::Worker);
+        worker.set_model("xai-auth/grok-4.5".into());
+        worker.set_api_retries(0);
+        turn(&worker).await;
+        worker.set_model("claude-sonnet-4-6".into());
+        assert!(!worker.effective_trace_context().xai_affinity.enabled());
+    }
 
     let requests = requests.lock().unwrap();
-    assert_eq!(requests.len(), 5);
+    assert_eq!(requests.len(), 6);
     for request in requests.iter() {
         assert_eq!(request["provider"], "xai-auth");
         assert_eq!(request["path"], "/responses");
@@ -774,10 +786,11 @@ async fn xai_affinity_remote_runtime_turns_tool_round_and_worker() {
     assert_ne!(requests[1]["body"]["input"], requests[2]["body"]["input"]);
     assert_eq!(requests[2]["body"]["prompt_cache_key"], key);
     assert_eq!(requests[3]["body"]["prompt_cache_key"], key);
-    assert_ne!(
-        requests[4]["body"]["prompt_cache_key"].as_str().unwrap(),
-        key
-    );
+    let first_worker = requests[4]["body"]["prompt_cache_key"].as_str().unwrap();
+    let second_worker = requests[5]["body"]["prompt_cache_key"].as_str().unwrap();
+    assert_ne!(first_worker, key);
+    assert_ne!(second_worker, key);
+    assert_ne!(first_worker, second_worker);
     let records = h.sink.records();
     assert!(!records.is_empty());
     assert!(records
