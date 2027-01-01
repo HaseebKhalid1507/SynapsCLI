@@ -58,6 +58,10 @@ def exclusion(row, reuse, legacy):
             return terminal
         if terminal != 'completed' or type(reuse.get('affinity')) is not bool:
             return 'unknown'
+        if reuse.get('retried') is not False:
+            return 'retry' if reuse.get('retried') is True else 'unknown'
+        if not uint(reuse.get('sequence')):
+            return 'unknown'
         if reuse.get('failover') is not False:
             return 'failover' if reuse.get('failover') is True else 'unknown'
         if reuse.get('status') != 'reported':
@@ -93,6 +97,9 @@ def compare(row, reuse, previous):
             return 'changed'
     if 'cache_reuse' not in row:
         return None
+    # Equal token totals don't prove adjacency when the bounded writer drops rows.
+    if reuse['sequence'] != previous['cache_reuse']['sequence'] + 1:
+        return 'unmatched_previous'
     if reuse['affinity'] != previous['cache_reuse']['affinity']:
         return 'changed'
     changes = reuse.get('changes')
@@ -150,6 +157,9 @@ def report(lines, legacy=False, size_bands=False):
         handle = row.get('worker_handle')
         if type(worker) is not bool or (worker and not (isinstance(handle, str) and handle.strip())):
             skipped['unknown_role_or_handle'] += 1
+            for key in previous:
+                if key[0] == runtime:
+                    previous[key] = None
             continue
         lane = (runtime, handle if worker else None)
         model = row.get('model')

@@ -11,14 +11,15 @@ SCRIPT = Path(__file__).resolve().parents[1] / 'scripts' / 'cache-gaps.py'
 gaps = runpy.run_path(str(SCRIPT))
 
 
-def row(ts, **fields):
+def row(ts, sequence=None, **fields):
     return dict({'ts': ts, 'total_ms': 1000, 'ttft_ms': 100, 'attempt': 1,
                  'runtime_session_id': 'runtime-private', 'session_id': 'session-private',
                  'model': 'xai-auth/grok-latest',
                  'usage': {'input': 10, 'cache_read': 90, 'cache_write': 0},
                  'context': {'messages': 2, 'tools': 4, 'system_bytes': 100},
                  'cache_reuse': {'status': 'reported', 'terminal': 'completed',
-                                 'affinity': False, 'failover': False, 'idle_ms': 1000,
+                                 'sequence': ts // 2000 if sequence is None else sequence,
+                                 'retried': False, 'affinity': False, 'failover': False, 'idle_ms': 1000,
                                  'previous_input': 100, 'previous_read': 90,
                                  'changes': dict.fromkeys(gaps['CHANGES'], False)}}, **fields)
 
@@ -37,11 +38,11 @@ class CacheGaps(unittest.TestCase):
         self.assertEqual(stats['ttft_ms'], {'n': 1, 'p50': 20, 'p95': 20})
 
     def test_idle_boundaries_and_clocks(self):
-        rows = [row(10000, total_ms=3500)]
+        rows = [row(10000, sequence=1, total_ms=3500)]
         for key in ('changes', 'previous_input', 'previous_read', 'idle_ms'):
             del rows[0]['cache_reuse'][key]
         for minute in (0, 2, 5, 10, 15, 30, 45, 60):
-            rows.append(row(rows[-1]['ts'] + minute * 60000 + 1000))
+            rows.append(row(rows[-1]['ts'] + minute * 60000 + 1000, sequence=len(rows) + 1))
             rows[-1]['cache_reuse']['idle_ms'] = minute * 60000
         group, = report(*rows)['groups']
         self.assertEqual(group['counts'], {'requests': 9, 'first': 1, 'scored': 8})
@@ -54,7 +55,7 @@ class CacheGaps(unittest.TestCase):
         self.assertEqual(gaps['percentiles'](range(1, 21)), {'n': 20, 'p50': 10, 'p95': 19})
 
     def test_explicit_zero_and_missing_timing(self):
-        new = row(302999, usage={'input': 70, 'cache_read': 0, 'cache_write': 30}, ttft_ms=None)
+        new = row(302999, sequence=2, usage={'input': 70, 'cache_read': 0, 'cache_write': 30}, ttft_ms=None)
         new['cache_reuse'].update(idle_ms=300000, previous_input=100, previous_read=90)
         stats, = report(row(2000), new)['groups'][0]['bins']
         self.assertEqual(stats['near_cold'], 1)
@@ -88,12 +89,24 @@ class CacheGaps(unittest.TestCase):
                 self.assertFalse(group['bins'])
 
     def test_no_strict_fallback(self):
-        for key in ('idle_ms', 'previous_input', 'previous_read', 'changes'):
+        for key in ('idle_ms', 'previous_input', 'previous_read', 'changes', 'sequence', 'retried'):
             new = row(4000)
             del new['cache_reuse'][key]
             group, = report(row(2000), new, legacy=True)['groups']
             self.assertEqual(group['counts']['unknown'], 1, key)
             self.assertFalse(group['bins'])
+
+    def test_missing_or_retried_predecessor_with_identical_totals(self):
+        start = row(2000, sequence=1)
+        resend = row(902000, sequence=2)  # hosted search fallback: fresh attempt 1
+        resend['cache_reuse']['retried'] = True
+        last = row(904000, sequence=3)
+        retained, = report(start, resend, last)['groups']
+        self.assertEqual(retained['counts']['retry'], 1)
+        self.assertFalse(retained['bins'])
+        dropped, = report(start, last)['groups']
+        self.assertEqual(dropped['counts']['unmatched_previous'], 1)
+        self.assertFalse(dropped['bins'])
 
     def test_changes_and_transitions(self):
         for key in (*gaps['CHANGES'], 'account'):
@@ -122,6 +135,8 @@ class CacheGaps(unittest.TestCase):
         self.assertEqual(workers['bins'][0]['idle_ms']['p50'], 2000)
         self.assertEqual(foreground['counts']['first'], 1)
         self.assertEqual(data['skipped']['unknown_role_or_handle'], 1)
+        broken = report(worker(2000, 'x'), worker(3000, None), worker(4000, 'x'))
+        self.assertFalse(broken['groups'][0]['bins'])
 
     def test_legacy_separate_opt_in_only(self):
         old = [row(t) for t in (2000, 4000, 6000, 8000)]

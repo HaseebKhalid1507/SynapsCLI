@@ -18,9 +18,11 @@ enter bins; first observations, unknowns and errors are **not** cold reads.
 - **Strict:** pair consecutive completed, `cache_reuse.status=reported` first
   attempts in the same runtime (workers also require the same handle, never
   the parent). Reject maintenance, retries, failover, rollover, window/model/
-  session/affinity changes and overlaps. Require explicit unchanged route,
+  session/affinity changes and overlaps. Require `retried=false` (including
+  resends under a fresh trace) and successive `sequence` numbers, so dropped
+  log records cannot bridge a gap. Require explicit unchanged route,
   model, system, tools, settings, history and affinity flags on the second
-  request. Account changes exclude a pair when visible; absence doesn't prove
+  request. Visible account/slot changes exclude a pair; absence doesn't prove
   account continuity. Require `idle_ms`, `previous_input` (whole prompt) and
   `previous_read`; both token counts must match the prior record.
 - **Legacy:** only `--approximate-legacy` scores pairs without `cache_reuse`,
