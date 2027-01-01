@@ -1,4 +1,5 @@
 use super::api::ApiMethods;
+use super::continuation::idle;
 use super::helpers::HelperMethods;
 use super::openai::stream::CodexEmptyPolicy;
 use super::types::{AuthState, LlmEvent, SessionEvent, StreamEvent};
@@ -902,8 +903,8 @@ impl StreamMethods {
         }
 
         // ═══ CONTEXT CONTINUATION: initial setup ═══
-        let context_enabled = {
-            let state = continuation
+        let (context_enabled, track_idle, mut idle_wake) = {
+            let mut state = continuation
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if state.durability_blocked {
@@ -912,7 +913,11 @@ impl StreamMethods {
                         .into(),
                 ));
             }
-            state.enabled()
+            let after_gap = state.event_idle.begin();
+            let track = turn_completion.event_started
+                && options.codex_request_role == super::openai::catalog::ExecutionRole::Foreground
+                && idle::enabled(&state.config, env.as_ref().map(|e| &e.vars));
+            (state.enabled(), track, track && after_gap)
         };
         prepare_or_cancel!(super::continuation::validate_restored_history(
             &messages,
@@ -1165,6 +1170,19 @@ impl StreamMethods {
             }};
         }
 
+        // Only a normal event completion can start an idle interval. A failed
+        // or canceled turn has already consumed the previous one at admission.
+        let complete_turn = || {
+            if track_idle {
+                continuation
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .event_idle
+                    .completed();
+            }
+            turn_completion.mark_completed();
+        };
+        let mut reassess_idle_head = false;
         let mut round_checkpoint = RoundCheckpoint::default();
         // Muse dangling-preamble continuation: at most once per user turn
         // (this run), so a model that keeps stopping on a preamble cannot loop.
@@ -1179,7 +1197,9 @@ impl StreamMethods {
             // Steering accepted while async stream setup was connecting must
             // reach the FIRST request, not wait until its tools have executed.
             // Subsequent rounds use the same path and normal request validation.
-            drain_steering!();
+            if drain_steering!() {
+                idle_wake = false;
+            }
 
             // ═══ ROUND CHECKPOINT ═══
             // Every iteration starts on a valid history (the prompt on the
@@ -1233,7 +1253,9 @@ impl StreamMethods {
             if time_checkpoint && !segment_has_provider_round {
                 finish_budget_exceeded!(agent_core::BudgetDimension::WallClock);
             }
-            if !time_checkpoint {
+            // An idle rollover rebuilds the same unsent first request. Keep
+            // its one round charge (even under a one-round event budget).
+            if !time_checkpoint && !std::mem::take(&mut reassess_idle_head) {
                 match budget_meter.begin_round() {
                     Ok(()) => {}
                     Err(agent_core::BudgetDimension::ProviderRounds) => {
@@ -1576,13 +1598,20 @@ impl StreamMethods {
                     s.last_band = Some(d.band);
                     d
                 };
-                let current_advisory;
-                if time_checkpoint
+                let due = time_checkpoint
                     || matches!(
                         decision.action,
                         ContextAction::Rollover | ContextAction::HardStop
-                    )
-                {
+                    );
+                // One opportunity, before the first send. An optional wake-up
+                // must never set a sticky rollover bit or defer a pending worker.
+                let idle_roll = std::mem::take(&mut idle_wake)
+                    && !due
+                    && idle::eligible(&decision, budget.used_tokens, assessment.fixed_tokens())
+                    && !idle::recently_refreshed(&options)
+                    && memory_backend.scope().is_ok();
+                let current_advisory;
+                if due || idle_roll {
                     let readable = {
                         let current = prepare_or_cancel!(tools.read());
                         let admitted = session_tool_set
@@ -1598,7 +1627,7 @@ impl StreamMethods {
                                 })
                         })
                     };
-                    if !readable {
+                    if !readable && due {
                         send_history!();
                         return Err(crate::RuntimeError::Config("rollover requires admitted builtin history retrieval tools; history retained".into()));
                     }
@@ -1613,18 +1642,22 @@ impl StreamMethods {
                         &subagent_registry,
                         orchestration.as_deref(),
                     );
-                    let gate = continuation
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .worker_gate(
-                            !pending_workers.is_empty(),
-                            decision.action == ContextAction::HardStop,
-                            time_checkpoint,
-                        );
-                    if gate == super::continuation::WorkerGate::EndTurnForTime {
+                    let gate = due.then(|| {
+                        continuation
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .worker_gate(
+                                !pending_workers.is_empty(),
+                                decision.action == ContextAction::HardStop,
+                                time_checkpoint,
+                            )
+                    });
+                    if gate == Some(super::continuation::WorkerGate::EndTurnForTime) {
                         finish_budget_exceeded!(agent_core::BudgetDimension::WallClock);
                     }
-                    if gate == super::continuation::WorkerGate::Defer {
+                    if idle_roll && (!readable || !pending_workers.is_empty()) {
+                        current_advisory = ContextAdvisory::from_assessment(&decision);
+                    } else if gate == Some(super::continuation::WorkerGate::Defer) {
                         current_advisory = Some(ContextAdvisory::WorkersPending);
                     } else {
                         let worker_manifest =
@@ -1659,7 +1692,7 @@ impl StreamMethods {
                                 );
                             match thresholds {
                                 Ok(t) => super::continuation::successor_budget(
-                                    t.target_tokens(&s.config),
+                                    if idle_roll { idle::TARGET } else { t.target_tokens(&s.config) },
                                     t.pressure_tokens,
                                     assessment.estimated_tokens().saturating_sub(
                                         super::context::estimate_history(&messages),
@@ -1681,6 +1714,14 @@ impl StreamMethods {
                         )
                         .await
                         {
+                            Ok(super::continuation::RolloverPreparation::Unproductive) if idle_roll => {
+                                current_advisory = ContextAdvisory::from_assessment(&decision);
+                            }
+                            Ok(super::continuation::RolloverPreparation::ArchiveFailed(error))
+                            | Err(error @ RuntimeError::Config(_)) if idle_roll && !cancel.is_cancelled() => {
+                                tracing::warn!(%error, "idle rollover skipped; history retained");
+                                current_advisory = ContextAdvisory::from_assessment(&decision);
+                            }
                             Ok(super::continuation::RolloverPreparation::Unproductive)
                                 if !time_checkpoint
                                     && decision.action != ContextAction::HardStop =>
@@ -1751,6 +1792,13 @@ impl StreamMethods {
                                 // Already published: the next round checkpoint
                                 // must not re-send the identical head.
                                 round_checkpoint.mark_published(&messages);
+                                if idle_roll {
+                                    reassess_idle_head = true;
+                                    tracing::info!(
+                                        window, used_tokens = budget.used_tokens,
+                                        "idle event rollover committed"
+                                    );
+                                }
                                 let carried = if pending_workers.is_empty() {
                                     String::new()
                                 } else {
@@ -2087,7 +2135,7 @@ impl StreamMethods {
                             false,
                         )
                         .await;
-                        turn_completion.mark_completed();
+                        complete_turn();
                         send_history!();
                         return Ok(());
                     }
@@ -2260,7 +2308,7 @@ impl StreamMethods {
                             }
                         }
                         if !response_cancelled {
-                            turn_completion.mark_completed();
+                            complete_turn();
                         }
                         send_history!();
                         return Ok(());
@@ -4200,6 +4248,9 @@ mod tests {
 // ─────────────────────────────────────────────────────────────────────────────
 #[cfg(test)]
 mod rich_output_tests {
+    #[cfg(unix)]
+    mod idle_events;
+
     use super::*;
     use crate::extensions::hooks::events::{HookKind, HookResult};
     use crate::extensions::permissions::PermissionSet;
