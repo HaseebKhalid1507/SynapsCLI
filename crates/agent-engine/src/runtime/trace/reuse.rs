@@ -21,6 +21,8 @@ pub(crate) enum Terminal {
 pub(crate) struct Evidence {
     status: &'static str,
     terminal: Terminal,
+    sequence: u64,
+    retried: bool,
     affinity: bool,
     failover: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -100,6 +102,7 @@ pub(crate) struct Probe {
     changes: Option<Changes>,
     affinity: bool,
     failover: bool,
+    retried: bool,
     start: Instant,
 }
 
@@ -130,11 +133,13 @@ impl Probe {
             changes,
             affinity: body.get("prompt_cache_key").is_some(),
             failover: false,
+            retried: false,
             start: Instant::now(),
         }
     }
 
     pub(crate) fn retry(&mut self) {
+        self.retried = true;
         self.prior = None;
         self.changes = None;
     }
@@ -157,7 +162,7 @@ impl Probe {
                     status = "invalid";
                 } else if input > 0 {
                     status = "reported";
-                    if fresh && terminal == Terminal::Completed {
+                    if fresh && terminal == Terminal::Completed && !self.retried && !self.failover {
                         state.previous = Some(Previous {
                             shape: self.shape,
                             input,
@@ -171,6 +176,8 @@ impl Probe {
         Evidence {
             status,
             terminal,
+            sequence: self.generation,
+            retried: self.retried,
             affinity: self.affinity,
             failover: self.failover,
             previous_input: prior.map(|p| p.input),
@@ -246,7 +253,8 @@ fn compare(
         settings: now.settings != old.settings,
         history: now.count < old.count || prefix != old.history,
         affinity: now.affinity != old.affinity,
-        account: now.account.zip(old.account).map(|(a, b)| a != b),
+        account: (now.account.is_some() || old.account.is_some())
+            .then_some(now.account != old.account),
     });
     (Some(now), changes)
 }
@@ -405,9 +413,9 @@ mod tests {
         let row = finish(&mut hop, 10);
         assert_eq!(row["failover"], true);
         assert!(row.get("previous_read").is_none());
-        assert_eq!(
-            finish(&mut prepare(&chain, &body), 40)["changes"]["account"],
-            true
-        );
+        assert_eq!(row["retried"], true);
+        let next = finish(&mut prepare(&chain, &body), 40);
+        assert!(next.get("previous_read").is_none());
+        assert_eq!(next["sequence"], row["sequence"].as_u64().unwrap() + 1);
     }
 }

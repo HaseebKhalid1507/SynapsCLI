@@ -371,6 +371,14 @@ impl StreamAttempt {
         self
     }
 
+    // A request reshaped after a rejection gets a fresh trace and attempt
+    // number, but it is still a resend for cache measurement.
+    pub(crate) fn mark_resend(&mut self) {
+        if let Some(probe) = &mut self.reuse {
+            probe.retry();
+        }
+    }
+
     pub(crate) fn account_failover(&mut self, account: &str) {
         if let Some(probe) = &mut self.reuse {
             probe.failover(account);
@@ -428,9 +436,7 @@ impl StreamAttempt {
     /// clocks reset per attempt). A finished request stays finished.
     pub fn restart_clock(&mut self) {
         if self.phase == Phase::AwaitingRetry {
-            if let Some(probe) = &mut self.reuse {
-                probe.retry();
-            }
+            self.mark_resend();
             if let Some(t) = self.telemetry.as_mut() {
                 t.attempt += 1;
             }

@@ -1730,11 +1730,12 @@ fn web_search_on() -> crate::runtime::openai::codex_wire::EnvOverrideGuard {
 async fn codex_tools_400_is_remembered_per_model_and_retried_once_without_search() {
     let _env = web_search_on();
     let (upstream, bodies) = spawn_web_search_rejecting_stub(false).await;
-    let h = harness();
+    let h = super::openai_telemetry_tests::session();
     let model = "gpt-zz-ws-retry";
+    let trace = h.request_trace("openai-codex/gpt-zz-ws-retry");
     let level = agent_core::reasoning::ReasoningLevel::Adaptive;
 
-    let (result, events) = drive_codex_model(&upstream, &h.trace, model, level).await;
+    let (result, events) = drive_codex_model(&upstream, &trace, model, level).await;
     result.expect("the retry without web_search succeeds");
     {
         let sent = bodies.lock().unwrap();
@@ -1757,7 +1758,7 @@ async fn codex_tools_400_is_remembered_per_model_and_retried_once_without_search
     assert_eq!(records.len(), 2);
 
     // Remembered for this process: the next request never attaches it.
-    let (result, events) = drive_codex_model(&upstream, &h.trace, model, level).await;
+    let (result, events) = drive_codex_model(&upstream, &trace, model, level).await;
     result.expect("second request succeeds");
     let sent = bodies.lock().unwrap();
     assert_eq!(sent.len(), 3, "no rejected send the second time");
@@ -1768,6 +1769,11 @@ async fn codex_tools_400_is_remembered_per_model_and_retried_once_without_search
             .all(|n| !n.contains("rejected")),
         "the rejection notice is one-time"
     );
+    let rows = h.api_log_records();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["attempt"], 1); // new trace, not a new user request
+    assert_eq!(rows[0]["cache_reuse"]["retried"], true);
+    assert_eq!(rows[1]["cache_reuse"]["retried"], false);
 }
 
 #[tokio::test]

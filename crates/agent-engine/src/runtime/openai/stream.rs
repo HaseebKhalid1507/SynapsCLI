@@ -1072,6 +1072,7 @@ pub(crate) async fn call_codex_stream_with_router(
                         body_bytes.len(),
                         Some(&account_id),
                     );
+                    attempt.mark_resend();
                     if failovers > 0 {
                         attempt.account_failover(&account_id);
                     }
@@ -4156,6 +4157,16 @@ async fn stream_broker_responses(
     trace: &crate::runtime::trace::TraceContext,
     exact_wire_bytes: bool,
 ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+    // This is a configured slot, not evidence of a broker's actual login.
+    // Don't consult account configuration for a telemetry-off request.
+    let selector = trace.request_telemetry().and_then(|_| {
+        let provider = profile.broker_provider.parse().ok()?;
+        Some(broker.account_selector(provider))
+    });
+    let account = match &selector {
+        Some(crate::auth::AccountSelector::Account(slot)) => Some(slot.label_str()),
+        _ => None,
+    };
     // Serialize ONCE via the sanctioned constructor: the digested bytes are
     // the very bytes the broker sends upstream (`body_bytes` handoff,
     // LocalBroker verbatim) — `body`/`body_bytes` cannot diverge. On a
@@ -4201,7 +4212,7 @@ async fn stream_broker_responses(
             (&cfg.provider, &cfg.base_url),
             proxy_request.body.as_ref().unwrap_or(&Value::Null),
             body_bytes.len(),
-            None,
+            account,
         );
     let mut stream_retry = 0u32;
 

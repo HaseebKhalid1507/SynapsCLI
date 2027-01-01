@@ -166,12 +166,17 @@ the preceding failed attempt was already recorded.
   `invalid`. Legacy usage buckets remain bounded and zero-filled. `affinity`
   means a body cache key was present, not that routing succeeded. `failover`
   records an observed account hop, not broker-internal selection.
+  `retried` includes a resend with a fresh trace after hosted search was
+  rejected. `sequence` is a counter local to this runtime's comparisons;
+  require consecutive numbers so a dropped row can't silently bridge a gap.
   `previous_input` is the **whole** prior prompt, not an estimate of tokens
   stored by the provider. `previous_read` is its cached slice, `idle_ms` the
   time from previous completion to request preparation. Only completed,
-  measured attempts establish a baseline. `changes` compares local translated
+  measured first attempts without observed failover establish a baseline. `changes` compares local translated
   route, model, leading instructions, tools, other settings, prior history
-  (appends allowed), key and, when visible, account. No raw values or tags
+  (appends allowed), key and, when visible, Codex account or configured
+  Responses slot (including entering/leaving automatic selection). Matching
+  slots do not guarantee account continuity. No raw values or tags
   are logged. Comparisons are omitted when unavailable (including bodies
   over 2 MiB). These flags describe differences, not misses, TTLs or remote
   broker bytes. The trace retains an absent cache count as absent.
