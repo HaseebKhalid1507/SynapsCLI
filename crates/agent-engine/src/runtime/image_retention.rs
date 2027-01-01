@@ -132,6 +132,10 @@ pub(crate) struct Retention {
     /// Image occurrences retired from this request, oldest first. Monotonic
     /// as the history grows.
     pub retired: usize,
+    /// Cause of new retirements since the last assistant boundary, not
+    /// the cumulative watermark (which repeats on every later request).
+    pub over_count: bool,
+    pub over_bytes: bool,
     /// `(message, top-level block)` of the oldest image occurrence the
     /// previous request (the history before the last assistant message) still
     /// sent. `None` when no such occurrence is left in the history.
@@ -219,8 +223,10 @@ pub(super) fn plan_projected(
         original.frontier
     };
     Ok(Retention {
-        retired: replay.retention.retired,
         frontier,
+        over_count: original.over_count || replay.retention.over_count,
+        over_bytes: original.over_bytes || replay.retention.over_bytes,
+        retired: replay.retention.retired,
     })
 }
 
@@ -251,11 +257,13 @@ fn replay(
     let mut positions: Vec<(usize, usize)> = Vec::new();
     let mut retired = 0;
     let mut previous_retired = 0;
+    let (mut over_count, mut over_bytes) = (false, false);
     let mut retained_bytes = 0usize;
     let mut documents = 0usize;
     for (index, message) in messages.iter().enumerate() {
         if Some(index) == previous_end {
             previous_retired = retired;
+            (over_count, over_bytes) = (false, false);
         }
         if message["role"] != "user" {
             continue;
@@ -287,6 +295,8 @@ fn replay(
         if !over(retired, retained_bytes, limits.max_images, limits.max_bytes) {
             continue;
         }
+        over_count |= sizes.len() - retired > limits.max_images;
+        over_bytes |= documents + retained_bytes > limits.max_bytes;
         let chunk_target = (retired + limits.min_chunk).min(batch_start);
         while retired < batch_start
             && (retired < chunk_target
@@ -310,6 +320,8 @@ fn replay(
     Ok(Replay {
         retention: Retention {
             retired: skip + retired,
+            over_count,
+            over_bytes,
             frontier: positions.get(previous_retired).copied(),
         },
         first: positions.first().copied(),
@@ -391,13 +403,13 @@ pub(super) enum RoundImages {
     /// ([`plan_projected`]), so the history is sent as is and only the context
     /// estimate counts this view.
     EstimateOnly(Vec<SharedMessage>),
-    /// Worker and routed budgets: send and estimate this view. `frontier` is
+    /// Worker and routed budgets: send and estimate this view. `retention.frontier` is
     /// the retention frontier, a position that is the same in the view (images
     /// are retired in place), for the transport's cache anchor
-    /// ([`super::api::ApiOptions::retention_frontier`]).
+    /// ([`super::api::ApiOptions::retention`]).
     Retained {
         view: Vec<SharedMessage>,
-        frontier: Option<(usize, usize)>,
+        retention: Retention,
     },
 }
 
@@ -414,11 +426,11 @@ impl RoundImages {
         }
     }
 
-    /// The frontier of a retention already applied to the sent messages.
-    pub(super) fn applied_frontier(&self) -> Option<(usize, usize)> {
+    /// Retention already applied to the sent messages.
+    pub(super) fn applied(&self) -> Retention {
         match self {
-            RoundImages::Retained { frontier, .. } => *frontier,
-            _ => None,
+            RoundImages::Retained { retention, .. } => *retention,
+            _ => Retention::default(),
         }
     }
 }
@@ -444,10 +456,7 @@ pub(super) fn round_images(
     );
     Ok(match budget {
         Budget::Native => RoundImages::EstimateOnly(view),
-        Budget::Worker | Budget::Routed => RoundImages::Retained {
-            view,
-            frontier: retention.frontier,
-        },
+        Budget::Worker | Budget::Routed => RoundImages::Retained { view, retention },
     })
 }
 
@@ -1032,7 +1041,7 @@ mod tests {
             let round = round_images(model, CodexRequestRole::Worker, &history).unwrap();
             let (sent, estimated) = round.views(&history);
             assert!(std::ptr::eq(sent, estimated));
-            assert_eq!(round.applied_frontier(), Some((2, 0)));
+            assert_eq!(round.applied().frontier, Some((2, 0)));
             for i in 0..7 {
                 let block = &sent[2 + 2 * i]["content"][0]["content"][1];
                 if i < 4 {
@@ -1056,7 +1065,7 @@ mod tests {
         assert_eq!(estimated[2]["content"][0]["content"][1]["text"], OMITTED);
         assert_eq!(estimated[80]["content"][0]["content"][1]["text"], OMITTED);
         assert_eq!(estimated[82]["content"][0]["content"][1]["type"], "image");
-        assert_eq!(round.applied_frontier(), None);
+        assert_eq!(round.applied().frontier, None);
     }
 
     /// Canonical bytes of the prefix ending at `(message, block)`, markers
@@ -1113,7 +1122,7 @@ mod tests {
             let native = plan_request(sent, Budget::Native).unwrap();
             let mut out = sent.to_vec();
             retire(&mut out, native.retired);
-            let frontier = earliest(round.applied_frontier(), native.frontier);
+            let frontier = earliest(round.applied().frontier, native.frontier);
             HelperMethods::annotate_retention_anchor(&mut out, frontier, CacheTtl::FiveMinutes);
             HelperMethods::annotate_cache_breakpoint(&mut out, CacheTtl::FiveMinutes);
             (out, frontier)

@@ -6,6 +6,8 @@ pub enum RuntimeError {
     Api(#[from] reqwest::Error),
     #[error("{0}")]
     ApiStatus(String),
+    #[error("account cooling: keep-warm skipped; no account switch")]
+    KeepWarmCooldown { until_ms: u64, model_only: bool },
     #[error("Auth error: {0}")]
     Auth(String),
     #[error("Config error: {0}")]

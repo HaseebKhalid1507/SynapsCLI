@@ -526,25 +526,16 @@ impl AuthMethods {
             ));
         };
         if let Some(until_ms) = broker.active_cooldown_for(&cred, model.map(quota_model_key)) {
-            if !matches!(selector, AccountSelector::Auto) {
-                tracing::info!(
-                    credential = %cred,
+            if matches!(selector, AccountSelector::Auto) {
+                return Err(RuntimeError::KeepWarmCooldown {
                     until_ms,
-                    "keep-warm: the session's account is cooling down, but its selector keeps the session on it; pinging"
-                );
-            } else {
-                let now = crate::epoch_millis();
-                tracing::info!(
-                    credential = %cred,
-                    until_ms,
-                    "keep-warm: the session's account is cooling down; not pinging and not switching"
-                );
-                return Err(RuntimeError::Auth(format!(
-                    "account cooling: '{}' is cooling down until {}; keep-warm never switches accounts",
-                    cred.account.label_str(),
-                    super::anthropic_quota::describe_reset_utc(until_ms, now)
-                )));
+                    model_only: model.is_some() && broker.active_cooldown(&cred).is_none(),
+                });
             }
+            tracing::info!(
+                until_ms,
+                "keep-warm: pinging despite cooldown (fixed account)"
+            );
         }
         if fresh && (source.is_remote() || !auth_file_changed(recorded_mtime)) {
             return Ok(());
@@ -2723,7 +2714,14 @@ mod tests {
         )
         .await
         .expect_err("a cooling seat stops the ping");
-        assert!(err.to_string().contains("account cooling"), "{err}");
+        assert!(matches!(
+            err,
+            RuntimeError::KeepWarmCooldown {
+                model_only: false,
+                ..
+            }
+        ));
+        assert!(!err.to_string().contains("work"));
         assert!(broker.auto().is_empty() && broker.explicit().is_empty());
         assert_eq!(auth.read().await.auth_token, "sk-HELD");
 
@@ -2749,7 +2747,13 @@ mod tests {
         )
         .await
         .expect_err("the ping's own model is cooling");
-        assert!(err.to_string().contains("account cooling"), "{err}");
+        assert!(matches!(
+            err,
+            RuntimeError::KeepWarmCooldown {
+                model_only: true,
+                ..
+            }
+        ));
         assert!(broker.auto().is_empty() && broker.explicit().is_empty());
     }
 

@@ -223,7 +223,13 @@ The watermark is recomputed from every original batch on retries and reloads.
 100 small one-image batches become 61 retained images at batch 101, hold the
 same retired prefix through batch 140, then retire the next chunk at 141.
 Identical images count as distinct occurrences. Omissions use a fixed label.
-No session schema, persistent watermark or runtime retention state is introduced.
+Image selection needs no session schema, persistent watermark or runtime state.
+
+For native Claude workers, consecutive retirements can move the cache marker
+beyond the provider's 20-block lookback. If the previous marked prefix is
+unchanged and still eligible, the outgoing copy keeps that marker instead.
+The next ordinary round advances it. This uses only in-memory metadata from
+the last accepted request, not a fifth breakpoint or a different image budget.
 
 A resized image can weigh more than its original, so the images this replay keeps
 are replayed once more at their **projected** sizes, with the same 20 MiB budget,

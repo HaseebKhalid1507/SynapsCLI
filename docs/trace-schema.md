@@ -231,7 +231,22 @@ the preceding failed attempt was already recorded.
   or the server found no divergence. An unknown or nonexistent previous id
   is not an error: the request returns 200 with
   `previous_message_not_found`. Readers map reason values they do not know
-  to `other`.
+  to `other`. A different account binding starts a new diagnostic chain,
+  including when the account changes on a retry.
+- **Local cache evidence** (`api-log.jsonl`, `basic`/`full`, native Messages
+  streams): `cache_continuity` compares against the last accepted request,
+  including pings. `binding` is `same`, `changed`, `unknown`, `failover` or
+  `refresh_changed`; no account or endpoint identifiers are recorded here.
+  `age_secs` and `ttl_secs` use the keep-warm clocks and conservative history
+  TTL. `prefix_changed` covers the non-message cache key. `read_shortfall` is
+  the positive difference between previous reads + writes and current reads,
+  not a bill or guaranteed savings. Only then is `likely_cause` populated;
+  `possible_expiry` is an estimate and `unknown` means inconclusive evidence.
+  `images` reports retirement watermarks, trigger, additional projected
+  retirements, streak, worker marker message indices and wire `block_gap`.
+  `sticky` means the old marker was reused, not that the provider hit it.
+  Cooldown skips emit `keepwarm_skipped_cooldown` in the runtime log, never
+  an API usage record.
 - **`/context`:** metadata-only report (system/tool/history counts+bytes,
   latest cache component change and reuse estimates, writer/degradation
   counters). Skills/memories and — outside history-owning surfaces —

@@ -1442,7 +1442,7 @@ impl StreamMethods {
             )
             .map_err(RuntimeError::Config)?;
             let (request_messages, estimate_messages) = round_images.views(request_messages);
-            let retention_frontier = round_images.applied_frontier();
+            let retention = round_images.applied();
 
             // Flag-off: borrow the turn's options untouched — no per-round
             // clone, exactly the pre-Task-18 request path. Flag-on: build one
@@ -1504,7 +1504,7 @@ impl StreamMethods {
                     anthropic_tool_split,
                     usage_counters: Some(std::sync::Arc::clone(&usage_counters)),
                     request_correlation: request_correlation.clone(),
-                    retention_frontier,
+                    retention,
                     context_rollover,
                     round_signal: round_signal.clone(),
                     ..options.clone()
@@ -1524,7 +1524,7 @@ impl StreamMethods {
                     request_tools_schema: offered.or_else(|| options.request_tools_schema.clone()),
                     usage_counters: Some(std::sync::Arc::clone(&usage_counters)),
                     request_correlation: request_correlation.clone(),
-                    retention_frontier,
+                    retention,
                     context_rollover,
                     round_signal: round_signal.clone(),
                     ..options.clone()

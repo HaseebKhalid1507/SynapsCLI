@@ -81,6 +81,7 @@ pub(crate) fn turn_error_for(
         E::Api(_) | E::NetworkTimeout(_) => provider("network_error"),
         E::ApiStatus(_) => provider("api_status"),
         E::Auth(_) => provider("auth_error"),
+        E::KeepWarmCooldown { .. } => provider("keepwarm_skipped_cooldown"),
         E::Config(_) => provider("config_error"),
         E::Session(_) => provider("session_error"),
         E::Timeout => provider("timeout"),
@@ -480,12 +481,12 @@ impl HelperMethods {
         messages: &mut [SharedMessage],
         frontier: Option<(usize, usize)>,
         ttl: CacheTtl,
-    ) {
+    ) -> bool {
         let Some((frontier_message, _)) = frontier else {
-            return;
+            return false;
         };
         if frontier_message >= messages.len() {
-            return;
+            return false;
         }
         // Durable history never carries markers (only request copies are
         // stamped). One that arrives with its own (a replayed or foreign
@@ -502,7 +503,7 @@ impl HelperMethods {
                 .as_array()
                 .is_some_and(|blocks| blocks.iter().any(carries_marker))
         }) {
-            return;
+            return false;
         }
         let wire_start = Self::wire_message_start(messages, frontier_message);
         let markable = |block: &Value| match block["type"].as_str() {
@@ -521,11 +522,12 @@ impl HelperMethods {
                 .map(|block_index| (message_index, block_index))
         });
         let Some((message_index, block_index)) = candidate else {
-            return;
+            return false;
         };
         let message = Arc::make_mut(&mut messages[message_index]);
         message["content"][block_index]["cache_control"] =
             cache_control_value(ttl, MarkerSite::MessageTail);
+        true
     }
 
     /// The first original message that thinking sanitation folds into the

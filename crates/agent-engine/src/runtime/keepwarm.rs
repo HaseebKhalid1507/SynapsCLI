@@ -153,10 +153,16 @@ pub struct CacheAnchorState {
 /// Runtime clones get a FRESH cell (a clone is a different request chain,
 /// like the TTL latches); `share_ttl_latches` shares it.
 #[derive(Debug, Default)]
-pub struct CacheAnchorCell(std::sync::Mutex<CacheAnchorState>);
+pub struct CacheAnchorCell(std::sync::Mutex<AnchorSlot>);
+
+#[derive(Debug, Default)]
+struct AnchorSlot {
+    state: CacheAnchorState,
+    continuity: Option<super::cache_continuity::Accepted>,
+}
 
 impl CacheAnchorCell {
-    fn lock(&self) -> std::sync::MutexGuard<'_, CacheAnchorState> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, AnchorSlot> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -165,7 +171,7 @@ impl CacheAnchorCell {
     /// A request is being handed to the HTTP client at `at`, whatever
     /// becomes of it.
     pub fn dispatch(&self, at: CacheAnchor) {
-        let mut slot = self.lock();
+        let slot = &mut self.lock().state;
         if slot.dispatched.is_none_or(|prev| prev.mono <= at.mono) {
             slot.dispatched = Some(at);
         }
@@ -174,7 +180,7 @@ impl CacheAnchorCell {
     /// The provider's cache usage for the request accepted at `at`.
     /// Ignored once a later request is the anchor.
     pub fn measure(&self, at: CacheAnchor, usage: CacheUsage) {
-        let mut slot = self.lock();
+        let slot = &mut self.lock().state;
         if slot.anchor == Some(at) {
             slot.usage = Some(usage);
         }
@@ -182,25 +188,44 @@ impl CacheAnchorCell {
 
     /// The whole cell, from one read.
     pub fn state(&self) -> CacheAnchorState {
-        *self.lock()
+        self.lock().state
     }
 
     /// Stamp a request whose cached prefix is not known: that of an earlier
     /// request no longer describes the newest one and is dropped.
     pub fn stamp(&self, at: CacheAnchor) {
-        self.stamp_with(at, None);
+        self.stamp_request(at, None, None);
     }
 
     /// Stamp an accepted request and the prefix it left.
     pub fn stamp_identified(&self, at: CacheAnchor, prefix: CachedPrefix) {
-        self.stamp_with(at, Some(prefix));
+        self.stamp_request(at, Some(prefix), None);
     }
 
-    fn stamp_with(&self, at: CacheAnchor, prefix: Option<CachedPrefix>) {
-        let mut slot = self.lock();
+    pub(super) fn clear_continuity(&self) {
+        self.lock().continuity = None;
+    }
+
+    pub(super) fn previous(&self) -> (CacheAnchorState, Option<super::cache_continuity::Accepted>) {
+        let slot = self.lock();
+        (slot.state, slot.continuity)
+    }
+
+    pub(super) fn stamp_request(
+        &self,
+        at: CacheAnchor,
+        prefix: Option<CachedPrefix>,
+        accepted: Option<super::cache_continuity::Accepted>,
+    ) {
+        let mut held = self.lock();
+        let AnchorSlot {
+            state: slot,
+            continuity,
+        } = &mut *held;
         if slot.anchor.is_none_or(|prev| prev.mono <= at.mono) {
             slot.anchor = Some(at);
             slot.prefix = prefix;
+            *continuity = accepted;
             slot.usage = None;
         }
         if slot.dispatched.is_none_or(|prev| prev.mono <= at.mono) {
@@ -209,12 +234,12 @@ impl CacheAnchorCell {
     }
 
     pub fn get(&self) -> Option<CacheAnchor> {
-        self.lock().anchor
+        self.lock().state.anchor
     }
 
     /// What the request [`Self::get`] returns left in the cache, when known.
     pub fn prefix(&self) -> Option<CachedPrefix> {
-        self.lock().prefix
+        self.lock().state.prefix
     }
 }
 
@@ -423,6 +448,8 @@ pub struct KeepWarmProbe {
 pub enum PingFailure {
     /// Worth a bounded retry: 429/5xx/529, network, in-stream transient.
     Transient(String),
+    /// Declined locally. No HTTP request, billing, or account switch.
+    Cooldown { until_ms: u64, model_only: bool },
     /// Stop: any other 4xx, auth, configuration, ineligible session.
     Fatal(String),
     /// Aborted by the actor (a turn started, the session is ending).
@@ -433,10 +460,37 @@ impl std::fmt::Display for PingFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PingFailure::Transient(m) => write!(f, "transient: {m}"),
+            PingFailure::Cooldown { .. } => f.write_str("skipped: account cooling"),
             PingFailure::Fatal(m) => write!(f, "{m}"),
             PingFailure::Canceled => f.write_str("canceled"),
         }
     }
+}
+
+/// Skips are not API requests: keep them out of the usage ledger.
+pub(crate) fn report_cooldown(
+    until_ms: u64,
+    model_only: bool,
+    period: Option<u64>,
+    ttl_secs: u64,
+    age_secs: u64,
+    prefix_tokens: u64,
+) {
+    tracing::info!(
+        event = "keepwarm_skipped_cooldown",
+        scope = if model_only { "model" } else { "account" },
+        remaining_ms = until_ms.saturating_sub(crate::epoch_millis()),
+        mode = if period.is_some() {
+            "idle"
+        } else {
+            "tool_round"
+        },
+        period,
+        ttl_secs,
+        age_secs,
+        prefix_tokens,
+        "keep-warm skipped locally"
+    );
 }
 
 /// Classify a ping error. `status` is the last HTTP status the transport saw
@@ -449,6 +503,13 @@ pub(crate) fn classify_failure(err: &RuntimeError, status: u16) -> PingFailure {
         return PingFailure::Fatal(format!("HTTP {status}"));
     }
     match err {
+        RuntimeError::KeepWarmCooldown {
+            until_ms,
+            model_only,
+        } => PingFailure::Cooldown {
+            until_ms: *until_ms,
+            model_only: *model_only,
+        },
         // `NetworkTimeout` (upload/header deadline, stream idle) is a network
         // blip like the `Api(timeout)` it replaced: back off, don't end the period.
         RuntimeError::Api(_)
@@ -990,7 +1051,7 @@ impl Runtime {
             codex_empty_policy: Default::default(),
             // The turns' own `thinking` object: the ping's prefix is theirs.
             thinking_display: self.wire_thinking_display(),
-            retention_frontier: round_images.applied_frontier(),
+            retention: round_images.applied(),
             // The base context: a ping must never consume `/trace next`.
             trace: self.trace_ctx.clone(),
             request_correlation: None,

@@ -924,13 +924,9 @@ pub struct ApiOptions {
     /// ([`crate::Runtime::wire_thinking_display`]). The default (summarized)
     /// keeps every body byte-identical to before the setting existed.
     pub thinking_display: crate::config::ThinkingDisplay,
-    /// Set by the stream loop (and the keep-warm ping) when request-local
-    /// image retention was already applied to the messages this request is
-    /// given (worker and routed budgets, `image_retention::round_images`):
-    /// the `(message, block)` position of that retention's frontier in those
-    /// messages. The native transport anchors a cache breakpoint ahead of the
-    /// earlier of this and its own replay's frontier. `None` otherwise.
-    pub retention_frontier: Option<(usize, usize)>,
+    /// Request-local budget already applied upstream; the native transport
+    /// anchors before the earlier of this and its own replay's frontier.
+    pub(super) retention: super::image_retention::Retention,
     /// Trace emission seam (Task 8). Default is a disabled context (no-op
     /// sink, zero request-path work); tests install a collecting sink and
     /// production installs the Task 11 writer-backed sink via the Runtime.
@@ -1582,7 +1578,7 @@ impl ApiMethods {
         // Arc-shared (#128): to_vec() on &[SharedMessage] is N refcount bumps,
         // not a deep copy; sanitize/annotate clone-on-write only what they edit.
         let mut cleaned_messages = messages.to_vec();
-        let retention =
+        let original =
             super::image_retention::plan_request(messages, super::image_retention::Budget::Native)
                 .map_err(RuntimeError::Config)?;
         // Deferred tool loading: send the session's loaded tools normally and
@@ -1605,7 +1601,7 @@ impl ApiMethods {
         // of the output budgets holds.
         let retention = await_or_cancel(
             cancel,
-            super::image_limits::enforce_image_limits(&mut cleaned_messages, retention),
+            super::image_limits::enforce_image_limits(&mut cleaned_messages, original),
         )
         .await?
         .map_err(RuntimeError::Config)?;
@@ -1614,9 +1610,9 @@ impl ApiMethods {
         // The frontier is a position in `messages`: anchor before sanitation
         // merges messages. A worker round arrives already retired upstream
         // (its frontier rides in the options) and replays as a no-op here.
-        HelperMethods::annotate_retention_anchor(
+        let anchored = HelperMethods::annotate_retention_anchor(
             &mut cleaned_messages,
-            super::image_retention::earliest(options.retention_frontier, retention.frontier),
+            super::image_retention::earliest(options.retention.frontier, retention.frontier),
             cache_ttl,
         );
         // Strict checks retain original per-source batch boundaries: sanitizing
@@ -1709,9 +1705,18 @@ impl ApiMethods {
         // room the input leaves (no-op on Claude 4.5 and later). Before the
         // keep-warm cut below, which only lowers it further.
         body.fit_max_tokens_to_window(Self::provider_window(options, model));
+        // Endpoint resolved once — identical across retry attempts.
+        let anthropic_base = options
+            .anthropic_base_url
+            .clone()
+            .or_else(|| std::env::var("SYNAPS_ANTHROPIC_BASE_URL").ok())
+            .unwrap_or_else(|| "https://api.anthropic.com".into());
+        let anthropic_url = format!("{}/v1/messages", anthropic_base.trim_end_matches('/'));
+
+        let binding = auth_binding.as_deref().map(super::cache_continuity::tag);
         // Cache diagnostics (`cache_diagnostics = true`): the foreground
         // chain only — pings and the setting-off path send no field.
-        let mut diagnostics = super::cache_diagnosis::diagnostics_for(options);
+        let mut diagnostics = super::cache_diagnosis::diagnostics_for(options, binding);
         if let Some(d) = &diagnostics {
             body.set_diagnostics(d.clone());
         }
@@ -1733,6 +1738,24 @@ impl ApiMethods {
                 history,
             )
         };
+        // Worker retention is the only policy allowed to move a marker.
+        // Plan after sanitation, but before fingerprinting or sending, so
+        // traces, probes, replay pings and real turns see the same bytes.
+        let cached_prefix = (options.cache_anchor.is_some() || options.compaction.is_some())
+            .then(|| identify(&body));
+        let continuity = super::cache_continuity::Plan::prepare(
+            options,
+            &cleaned_messages,
+            cached_prefix.map_or(0, |p| p.0),
+            super::cache_continuity::tag(&anthropic_url),
+            binding,
+            cache_ttl,
+            anchored,
+            original,
+            retention,
+        );
+        let cleaned_messages = continuity.messages.as_deref().unwrap_or(&cleaned_messages);
+        body.set_messages(cleaned_messages);
         // Keep-warm: cut the output cap (not part of the cache key), then
         // fingerprint the prefix exactly as it would go on the wire. A probe —
         // or a ping whose prefix no longer matches what is cached — returns
@@ -1764,8 +1787,6 @@ impl ApiMethods {
         // request is checked against before it is sent (it returns here,
         // before any trace, telemetry or network I/O, when it cannot read
         // what the last accepted request left).
-        let cached_prefix = (options.cache_anchor.is_some() || options.compaction.is_some())
-            .then(|| identify(&body));
         if let (Some(compaction), Some((identity, history))) = (&options.compaction, cached_prefix)
         {
             if compaction.expect.identity != identity {
@@ -1833,14 +1854,6 @@ impl ApiMethods {
         // separate Claude-compatible persistent budget (10 retries), because
         // these 200/SSE overload responses carry no retry headers.
         const MAX_429_RETRIES: u32 = 8;
-        // Endpoint resolved once — identical across retry attempts.
-        let anthropic_base = options
-            .anthropic_base_url
-            .clone()
-            .or_else(|| std::env::var("SYNAPS_ANTHROPIC_BASE_URL").ok())
-            .unwrap_or_else(|| "https://api.anthropic.com".into());
-        let anthropic_url = format!("{}/v1/messages", anthropic_base.trim_end_matches('/'));
-
         // ═══ TRACE (Task 8): one record per actual attempt ════════════════════
         // Emission rule documented in `trace::emit`. Tracing is metadata-only
         // and can never fail or delay the request.
@@ -1852,7 +1865,7 @@ impl ApiMethods {
                 &anthropic_url,
                 model,
                 &body_bytes,
-                &cleaned_messages,
+                cleaned_messages,
                 system_prompt.as_deref(),
                 &tools_schema,
                 has_tool_marker,
@@ -1938,6 +1951,7 @@ impl ApiMethods {
         let mut sent_at_ms;
         // The accepted attempt's stamp in `options.cache_anchor`.
         let mut accepted_at = None;
+        let mut sent_binding = binding;
 
         loop {
             let response = {
@@ -1953,6 +1967,29 @@ impl ApiMethods {
                         // Nothing to do here — sleep already happened.
                     }
 
+                    // A previous_message_id belongs to one binding. This
+                    // also covers 401 recovery, not just 429 failover.
+                    let next_binding = auth_binding.as_deref().map(super::cache_continuity::tag);
+                    if sent_binding != next_binding {
+                        sent_binding = next_binding;
+                        if let Some(d) = diagnostics
+                            .as_mut()
+                            .filter(|d| d.previous_message_id.is_some())
+                        {
+                            body_bytes = super::cache_diagnosis::restart(&body_bytes, d)
+                                .ok_or_else(|| {
+                                    RuntimeError::Config("invalid cache diagnostic prefix".into())
+                                })?
+                                .into();
+                            wire = await_or_cancel(
+                                cancel,
+                                options
+                                    .request_compression
+                                    .encode(&anthropic_url, &body_bytes),
+                            )
+                            .await?;
+                        }
+                    }
                     // Rebuild request (consumed on send)
                     let mut req = streaming_client
                         .post(&anthropic_url)
@@ -2016,12 +2053,14 @@ impl ApiMethods {
                                     // After an account hop the identity
                                     // built for the first seat is not this
                                     // request's: stamped as unknown.
-                                    match cached_prefix.filter(|_| anthropic_failovers == 0) {
-                                        Some(prefix) => {
-                                            anchor.stamp_identified(sent_at, prefix)
-                                        }
-                                        None => anchor.stamp(sent_at),
-                                    }
+                                    let prefix = cached_prefix.filter(|_| {
+                                        anthropic_failovers == 0 && sent_binding == binding
+                                    });
+                                    anchor.stamp_request(
+                                        sent_at,
+                                        prefix,
+                                        Some(continuity.accepted(sent_binding)),
+                                    );
                                     accepted_at = Some(sent_at);
                                 }
                                 if !anthropic_cooled.is_empty() {
@@ -2778,7 +2817,7 @@ impl ApiMethods {
             // compares against this one even if its stream later failed.
             if diagnostics.is_some() {
                 if let (Some(chain), Some(id)) = (&options.cache_diagnosis, &state.telem_msg_id) {
-                    chain.record(id);
+                    chain.record_for(id, sent_binding);
                 }
             }
             let server_diagnosis = state.server_diagnosis.take();
@@ -2828,6 +2867,12 @@ impl ApiMethods {
                     total_ms: clock.stream_end_or_now_ms(),
                     stop_reason: state.telem_stop_reason,
                     cost_usd: state.telem_usage.cost_usd(model),
+                    cache_continuity: Some(continuity.evidence(
+                        &state.telem_usage,
+                        server_diagnosis,
+                        anthropic_failovers > 0,
+                        sent_binding != binding,
+                    )),
                     usage: state.telem_usage,
                     ratelimit: telem_ratelimit,
                     cache_diag: server_diagnosis.map(|d| telemetry::CacheDiagRecord {
@@ -6682,6 +6727,44 @@ mod anthropic_failover_tests {
             "a change of kind (API key) resolves auto to the bare 5m marker: {:?}",
             markers[3]
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(anthropic_429_log_capture)]
+    async fn cache_diagnosis_never_forwards_previous_id_to_the_failover_account() {
+        use serde_json::Value;
+        let upstream = spawn_upstream(vec![
+            Reply::Rejected429 {
+                reset_in_secs: 3600,
+            },
+            Reply::SseOk,
+        ])
+        .await;
+        let router = ScriptedRouter::new(true, Ok(Some(pinned("claude2"))));
+        let auth = oauth_auth_pinned_to("claude4");
+        let chain = crate::runtime::cache_diagnosis::CacheDiagnosis::default();
+        let binding = auth
+            .read()
+            .await
+            .bound_credential
+            .as_deref()
+            .map(crate::runtime::cache_continuity::tag);
+        chain.record_for("msg_before", binding);
+        let options = ApiOptions {
+            cache_diagnosis: Some(chain),
+            cache_anchor: Some(Default::default()),
+            ..Default::default()
+        };
+        drive_with(&upstream, auth, &router, 0, options)
+            .await
+            .result
+            .unwrap();
+        let bodies = upstream.bodies();
+        assert_eq!(bodies.len(), 2);
+        let mut first: Value = serde_json::from_str(&bodies[0]).unwrap();
+        assert_eq!(first["diagnostics"]["previous_message_id"], "msg_before");
+        first["diagnostics"]["previous_message_id"] = Value::Null;
+        assert_eq!(first, serde_json::from_str::<Value>(&bodies[1]).unwrap());
     }
 
     #[tokio::test]

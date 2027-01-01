@@ -313,6 +313,8 @@ pub enum PeriodEnd {
         written: u64,
         prefix: u64,
     },
+    /// Local suppression under automatic selection, not an auth failure.
+    Cooldown,
     /// 4xx / auth / configuration: never retried.
     Rejected(String),
     /// Transient errors outlasted the backoff (or the TTL).
@@ -390,6 +392,7 @@ impl std::fmt::Display for PeriodEnd {
                 f,
                 "ping rewrote {written} of {prefix} prefix tokens (history no longer cached)"
             ),
+            PeriodEnd::Cooldown => f.write_str("ping skipped: account cooling"),
             PeriodEnd::Rejected(m) => write!(f, "ping rejected: {m}"),
             PeriodEnd::TransientExhausted(m) => write!(f, "transient errors: {m}"),
             PeriodEnd::CostCap { cap } => write!(f, "max_session_cost ${cap:.4} reached"),
@@ -499,7 +502,7 @@ pub struct Period {
 /// Cache age: the larger of monotonic and wall-clock elapsed time since the
 /// anchor. The monotonic clock stops while the machine sleeps; the
 /// provider's TTL does not.
-fn age(anchor: &CacheAnchor, now: Instant, wall: SystemTime) -> Duration {
+pub(crate) fn age(anchor: &CacheAnchor, now: Instant, wall: SystemTime) -> Duration {
     let mono = now.saturating_duration_since(anchor.mono);
     let wall = wall.duration_since(anchor.wall).unwrap_or_default();
     mono.max(wall)
@@ -902,6 +905,20 @@ impl Period {
     ) -> Result<Duration, PeriodEnd> {
         self.in_flight = false;
         let msg = match failure {
+            PingFailure::Cooldown {
+                until_ms,
+                model_only,
+            } => {
+                crate::runtime::keepwarm::report_cooldown(
+                    *until_ms,
+                    *model_only,
+                    Some(self.id),
+                    governing_ttl(self.ttl).as_secs(),
+                    age(&self.anchor, now, wall).as_secs(),
+                    self.prefix_tokens,
+                );
+                return Err(PeriodEnd::Cooldown);
+            }
             PingFailure::Fatal(m) => return Err(PeriodEnd::Rejected(m.clone())),
             PingFailure::Canceled => return Err(PeriodEnd::Rejected("canceled".into())),
             PingFailure::Transient(m) => m.clone(),
@@ -2655,6 +2672,22 @@ mod tests {
             p.ping_failed(&PingFailure::Transient("x".into()), at, wat),
             Err(PeriodEnd::BoundReached { .. })
         ));
+    }
+
+    #[test]
+    fn cooldown_is_a_local_skip_not_an_auth_failure_or_retry() {
+        let (mut p, at, wall) = fired(cfg(CacheKeepWarm::Auto, CacheTtl::OneHour, OPUS));
+        let failure = crate::runtime::keepwarm::classify_failure(
+            &crate::RuntimeError::KeepWarmCooldown {
+                until_ms: u64::MAX,
+                model_only: true,
+            },
+            0,
+        );
+        assert_eq!(p.ping_failed(&failure, at, wall), Err(PeriodEnd::Cooldown));
+        assert_eq!(p.ledger_usd(), 0.0);
+        assert_eq!(p.pings(), 0);
+        assert_eq!(PingTap::default().bill(OPUS, 123.0).cost_usd, 0.0);
     }
 
     #[test]
