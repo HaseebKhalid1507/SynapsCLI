@@ -977,3 +977,52 @@ async fn an_entered_stream_owes_exactly_one_record_even_when_dropped() {
     drop(attempt);
     assert_eq!(attempts(&s.api_log_records()), vec![1]);
 }
+
+#[tokio::test]
+async fn cache_reuse_distinguishes_missing_from_explicit_zero_on_both_wires() {
+    const CHAT_UNKNOWN: &str = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":40}}\n\n";
+    const CHAT_ZERO: &str = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":40,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\n";
+    const XAI_ZERO: &str = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":40,",
+        "\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":2}}}\n\n",
+    );
+    for chat in [true, false] {
+        let s = session();
+        for missing in [true, false, false] {
+            if chat {
+                let reply = if missing { CHAT_UNKNOWN } else { CHAT_ZERO };
+                let broker = scripted(vec![ends(&[
+                    Ok(CHAT_DELTA),
+                    Ok("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"),
+                    Ok(reply),
+                    Ok("data: [DONE]\n\n"),
+                ])]);
+                drive_chat(broker, &s.request_trace("local/test-model"), 0, None)
+                    .await
+                    .unwrap();
+            } else {
+                let reply = if missing { CODEX_COMPLETED } else { XAI_ZERO };
+                let broker = scripted(vec![ends(&[Ok(reply)])]);
+                drive_xai(broker, &s.request_trace("xai-auth/grok-4.7"), 0, None)
+                    .await
+                    .unwrap();
+            }
+        }
+        let rows = s.api_log_records();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["cache_reuse"]["status"], "unknown");
+        assert_eq!(rows[1]["cache_reuse"]["status"], "reported");
+        assert!(rows[1]["cache_reuse"].get("previous_read").is_none());
+        let last = &rows[2]["cache_reuse"];
+        assert_eq!(last["terminal"], "completed");
+        assert_eq!(last["previous_read"], 0);
+        assert_eq!(last["previous_input"], 40);
+        assert!(last["idle_ms"].is_u64());
+        assert_eq!(last["changes"]["history"], false);
+        assert!(last["changes"].get("account").is_none());
+        let traces = s.sink.records();
+        assert_eq!(traces[0].outcome.usage.unwrap().cache_read_tokens, None);
+        assert_eq!(traces[1].outcome.usage.unwrap().cache_read_tokens, Some(0));
+    }
+}

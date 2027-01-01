@@ -153,11 +153,27 @@ the preceding failed attempt was already recorded.
   skips that rotation and appends past the cap (counted). Writers that
   started with different N (the setting is read when a session's writer
   starts) prune to their own N: the smallest N in use wins.
-- **What api-log covers:** Anthropic **streaming** calls only: foreground
-  turns, keep-warm pings and subagent turns. Compaction (`call_api_simple`)
-  writes a trace record but no api-log record (#324), so summing api-log `cost_usd` will not match
-  `session_cost`. OpenAI-compatible and Google transports write trace
-  records only.
+- **What api-log covers:** native Anthropic streams and OpenAI-compatible
+  streams (Chat Completions, Codex, xAI and Muse). A streamed attempt can
+  have usage even on failure. Pre-stream HTTP errors have no API row.
+  Simple transcript compaction and Google calls aren't covered by this
+  accounting, so API-log costs needn't add up to `session_cost`.
+- **OpenAI-compatible cache evidence** (`cache_reuse`, basic/full): `terminal`
+  is `completed`, `retry`, `failed`, `canceled` or `dropped`. `status` is
+  `reported` only for explicit read counts (including zero) on a positive
+  provider prompt total; missing data is `unknown`, impossible splits are
+  `invalid`. Legacy usage buckets remain bounded and zero-filled. `affinity`
+  means a body cache key was present, not that routing succeeded. `failover`
+  records an observed account hop, not broker-internal selection.
+  `previous_input` is the **whole** prior prompt, not an estimate of tokens
+  stored by the provider. `previous_read` is its cached slice, `idle_ms` the
+  time from previous completion to request preparation. Only completed,
+  measured attempts establish a baseline. `changes` compares local translated
+  route, model, leading instructions, tools, other settings, prior history
+  (appends allowed), key and, when visible, account. No raw values or tags
+  are logged. Comparisons are omitted when unavailable (including bodies
+  over 2 MiB). These flags describe differences, not misses, TTLs or remote
+  broker bytes. The trace retains an absent cache count as absent.
 - **Timing versions:** a row that has `runtime_session_id` measures
   `ttft_ms` and `total_ms` from the attempt's send start (the trace clock).
   Older rows (no `runtime_session_id`) measured both from when the response
@@ -173,7 +189,7 @@ the preceding failed attempt was already recorded.
   provider's `request-id` header). The trace does not carry the persisted
   id; join through api-log. `turn_id` is minted per logical request (same
   counter as `request_id`), not per user turn. One api-log row is one
-  successful streamed attempt; the trace has one record per attempt, all
+  streamed attempt; the trace has one record per attempt, all
   sharing `request_id`, so the exact key is `(runtime_session_id,
   trace_request_id, attempt)` (`attempt` is the trace record's `attempt`).
   Ids written before the `-<seq>` suffix (`session-<pid>-<ms>`) could

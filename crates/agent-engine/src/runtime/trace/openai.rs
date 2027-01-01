@@ -24,6 +24,7 @@
 
 use super::emit::{AttemptClock, RequestStructure, RequestTracer, TraceContext};
 use super::key::TraceDigestKey;
+use super::reuse::{Probe, Terminal};
 use super::types::{
     EndpointMeta, RetryClass, StopReason, TraceId, TranslationAction, TranslationElement,
     TranslationLoss, TransportKind, UsageMeta, UsageProvenance,
@@ -294,6 +295,7 @@ pub struct StreamAttempt {
     clock: AttemptClock,
     phase: Phase,
     telemetry: Option<AttemptTelemetry>,
+    reuse: Option<Box<Probe>>,
 }
 
 /// Where the active attempt is in its life.
@@ -328,6 +330,7 @@ impl StreamAttempt {
             clock: AttemptClock::start(),
             phase: Phase::Sent,
             telemetry: None,
+            reuse: None,
         }
     }
 
@@ -345,6 +348,33 @@ impl StreamAttempt {
             attempt: 1,
         });
         self
+    }
+
+    pub(crate) fn observe_request(
+        mut self,
+        trace: &TraceContext,
+        route: (&str, &str),
+        body: &Value,
+        bytes: usize,
+        account: Option<&str>,
+    ) -> Self {
+        if let Some(t) = &self.telemetry {
+            self.reuse = Some(Box::new(Probe::begin(
+                &trace.reuse,
+                route,
+                body,
+                bytes,
+                account,
+                t.request.rollover.is_some_and(|r| r.first_request),
+            )));
+        }
+        self
+    }
+
+    pub(crate) fn account_failover(&mut self, account: &str) {
+        if let Some(probe) = &mut self.reuse {
+            probe.failover(account);
+        }
     }
 
     /// This attempt's response was accepted (a success status, or the
@@ -366,8 +396,8 @@ impl StreamAttempt {
     /// Write this attempt's telemetry record if it is owed: it entered its
     /// response stream, or `completed`. Callers settle the phase after.
     fn write_telemetry(
-        &self,
-        completed: bool,
+        &mut self,
+        terminal: Terminal,
         provider_request_id: Option<&TraceId>,
         stop_reason: Option<StopReason>,
         usage: Option<&UsageMeta>,
@@ -375,7 +405,7 @@ impl StreamAttempt {
         let Some(t) = &self.telemetry else {
             return;
         };
-        if !completed && self.phase != Phase::Streaming {
+        if terminal != Terminal::Completed && self.phase != Phase::Streaming {
             return;
         }
         let mut record = t.request.record(AttemptOutcome {
@@ -388,7 +418,8 @@ impl StreamAttempt {
         });
         record.set_correlation(&t.session, t.ids.as_ref().map(|(s, tu, r)| (s, tu, r)));
         // Non-blocking, bounded: can never delay or fail the request.
-        t.request.writer.enqueue_telemetry(record);
+        let reuse = self.reuse.as_mut().map(|p| p.finish(terminal, usage));
+        t.request.writer.enqueue_with_reuse(record, reuse);
     }
 
     /// The next attempt is being sent now: retry loops call this right
@@ -397,6 +428,9 @@ impl StreamAttempt {
     /// clocks reset per attempt). A finished request stays finished.
     pub fn restart_clock(&mut self) {
         if self.phase == Phase::AwaitingRetry {
+            if let Some(probe) = &mut self.reuse {
+                probe.retry();
+            }
             if let Some(t) = self.telemetry.as_mut() {
                 t.attempt += 1;
             }
@@ -440,7 +474,12 @@ impl StreamAttempt {
         if self.settled() {
             return;
         }
-        self.write_telemetry(false, provider_request_id.as_ref(), None, usage.as_ref());
+        self.write_telemetry(
+            Terminal::Retry,
+            provider_request_id.as_ref(),
+            None,
+            usage.as_ref(),
+        );
         if let Some(t) = self.tracer.as_mut() {
             t.attempt_failed_with_usage(
                 self.clock,
@@ -469,7 +508,7 @@ impl StreamAttempt {
         }
         self.clock.mark_stream_end();
         self.write_telemetry(
-            true,
+            Terminal::Completed,
             provider_request_id.as_ref(),
             stop_reason,
             usage.as_ref(),
@@ -507,7 +546,12 @@ impl StreamAttempt {
             return;
         }
         self.clock.mark_stream_end();
-        self.write_telemetry(false, provider_request_id.as_ref(), None, usage.as_ref());
+        self.write_telemetry(
+            Terminal::Canceled,
+            provider_request_id.as_ref(),
+            None,
+            usage.as_ref(),
+        );
         self.phase = Phase::Finished;
         if let Some(t) = self.tracer.take() {
             t.finish(
@@ -535,7 +579,12 @@ impl StreamAttempt {
             return;
         }
         self.clock.mark_stream_end();
-        self.write_telemetry(false, provider_request_id.as_ref(), None, usage.as_ref());
+        self.write_telemetry(
+            Terminal::Failed,
+            provider_request_id.as_ref(),
+            None,
+            usage.as_ref(),
+        );
         self.phase = Phase::Finished;
         if let Some(t) = self.tracer.take() {
             let terminal = t.failed_terminal(code);
@@ -559,7 +608,7 @@ impl Drop for StreamAttempt {
     fn drop(&mut self) {
         if self.phase == Phase::Streaming {
             self.clock.mark_stream_end();
-            self.write_telemetry(false, None, None, None);
+            self.write_telemetry(Terminal::Dropped, None, None, None);
         }
     }
 }

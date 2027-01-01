@@ -221,11 +221,20 @@ pub struct TelemetryWriter {
     stamp: Option<Arc<RecordStamp>>,
 }
 
+// Keep the public record source-compatible for callers using struct literals.
+#[derive(Debug, serde::Serialize)]
+struct ApiRow {
+    #[serde(flatten)]
+    record: TelemetryRecord,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_reuse: Option<crate::runtime::trace::reuse::Evidence>,
+}
+
 /// A queued persistence job: tagged by record kind. Boxed so the queue slot
 /// stays one pointer wide regardless of record size.
 #[derive(Debug)]
 enum Job {
-    Telemetry(Box<TelemetryRecord>),
+    Telemetry(Box<ApiRow>),
     Trace(Box<RequestTrace>),
 }
 
@@ -353,11 +362,22 @@ impl TelemetryWriter {
     }
 
     /// Enqueue a legacy telemetry record. Non-blocking; overflow drops.
-    pub fn enqueue_telemetry(&self, mut record: TelemetryRecord) {
+    pub fn enqueue_telemetry(&self, record: TelemetryRecord) {
+        self.enqueue_with_reuse(record, None);
+    }
+
+    pub(crate) fn enqueue_with_reuse(
+        &self,
+        mut record: TelemetryRecord,
+        cache_reuse: Option<crate::runtime::trace::reuse::Evidence>,
+    ) {
         if let Some(stamp) = &self.stamp {
             stamp.apply(&mut record);
         }
-        self.enqueue(Job::Telemetry(Box::new(record)));
+        self.enqueue(Job::Telemetry(Box::new(ApiRow {
+            record,
+            cache_reuse,
+        })));
     }
 
     /// Enqueue a metadata-only request trace. Non-blocking; overflow drops.

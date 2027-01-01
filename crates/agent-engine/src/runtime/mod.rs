@@ -1706,6 +1706,9 @@ impl Runtime {
     /// compaction successors remain the same conversation. Use
     /// [`Self::begin_conversation`] for explicit new/resume boundaries.
     pub fn set_session_id(&mut self, id: Option<String>) {
+        if self.session_id != id {
+            self.trace_ctx.reuse.clear();
+        }
         self.session_id = id;
     }
 
@@ -1715,6 +1718,7 @@ impl Runtime {
     /// stream/worker clones cannot grant consent to the next conversation.
     /// Ordinary turns and linked compaction successors must not call this.
     pub fn begin_conversation(&mut self, id: Option<String>) {
+        self.trace_ctx.reuse.clear();
         self.session_allow_all.revoke();
         self.session_allow_all = std::sync::Arc::new(crate::tools::SessionConfirmLatch::new());
         // New conversation, new cache-diagnosis chain (cleared in place so

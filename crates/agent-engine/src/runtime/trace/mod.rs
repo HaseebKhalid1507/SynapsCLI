@@ -38,6 +38,7 @@ pub mod extension;
 pub mod google;
 mod key;
 pub mod openai;
+pub(crate) mod reuse;
 mod types;
 
 pub use controls::{
