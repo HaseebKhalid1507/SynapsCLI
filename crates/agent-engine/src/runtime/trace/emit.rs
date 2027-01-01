@@ -158,6 +158,7 @@ pub struct TraceContext {
     /// Session-scoped previous-component cache snapshot (Task 12, §6.6).
     /// Bounded metadata only; shared across clones of this context.
     cache_snapshots: Arc<super::diagnostics::CacheSnapshotStore>,
+    pub(crate) reuse: Arc<super::reuse::Chain>,
     /// One-request redacted content capture (`/trace next content`);
     /// `None` in every default/session context.
     content_capture: Option<Arc<super::controls::ContentCapture>>,
@@ -280,6 +281,7 @@ impl TraceContext {
             degraded: Arc::new(AtomicU64::new(0)),
             request_seq: Arc::new(AtomicU64::new(0)),
             cache_snapshots: Arc::new(super::diagnostics::CacheSnapshotStore::new()),
+            reuse: Arc::default(),
             content_capture: None,
             one_shot_gate: None,
             request_telemetry: None,
@@ -303,6 +305,7 @@ impl TraceContext {
             degraded: Arc::clone(&self.degraded),
             request_seq: Arc::clone(&self.request_seq),
             cache_snapshots: Arc::clone(&self.cache_snapshots),
+            reuse: Arc::clone(&self.reuse),
             content_capture: None,
             one_shot_gate: None,
             request_telemetry: None,

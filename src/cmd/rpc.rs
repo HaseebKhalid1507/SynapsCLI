@@ -957,6 +957,7 @@ async fn handle_new_session(
         st.session = new_sess;
         st.context_head = Default::default();
         st.api_messages.clear();
+        st.runtime.set_session_id(Some(sid.clone()));
         st.runtime.reset_context_continuation(&sid, &[]);
         st.total_input_tokens = 0;
         st.total_output_tokens = 0;

@@ -112,6 +112,7 @@ pub struct StreamDecoder {
     /// provider value — read it only through a normalizing mapper (trace
     /// records store the normalized enum, never this string).
     pub finish_reason: Option<String>,
+    pub(super) reported_usage: Option<crate::runtime::trace::UsageMeta>,
     role_emitted: bool,
     done_emitted: bool,
 }
@@ -129,6 +130,7 @@ impl StreamDecoder {
             truncated: false,
             completed: false,
             finish_reason: None,
+            reported_usage: None,
             role_emitted: false,
             done_emitted: false,
         }
@@ -210,14 +212,20 @@ impl StreamDecoder {
             }
         }
         if let Some(u) = chunk.usage {
-            let cached = u
-                .prompt_tokens_details
-                .and_then(|d| d.cached_tokens)
-                .unwrap_or(0);
+            let cached = u.prompt_tokens_details.and_then(|d| d.cached_tokens);
+            // The public event uses legacy zero defaults. Keep field presence
+            // separately so a missing denominator never looks like a miss.
+            self.reported_usage = Some(crate::runtime::trace::UsageMeta {
+                provenance: crate::runtime::trace::UsageProvenance::ProviderReported,
+                input_tokens: u.prompt_tokens.map(u64::from),
+                output_tokens: u.completion_tokens.map(u64::from),
+                cache_read_tokens: cached.map(u64::from),
+                cache_write_tokens: None,
+            });
             sink.extend(Some(OaiEvent::Usage {
                 prompt_tokens: u.prompt_tokens.unwrap_or(0),
                 completion_tokens: u.completion_tokens.unwrap_or(0),
-                cached_tokens: cached,
+                cached_tokens: cached.unwrap_or(0),
             }));
         }
     }

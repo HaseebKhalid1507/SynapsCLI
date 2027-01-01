@@ -131,14 +131,25 @@ fn hangs(chunks: &[Result<&'static str, &'static str>]) -> Script {
 }
 
 /// A broker that answers each `proxy_stream` with the next script.
-struct ScriptedBroker(Mutex<VecDeque<Script>>);
+struct ScriptedBroker(Mutex<VecDeque<Script>>, crate::auth::AccountSelector);
 
 fn scripted(scripts: Vec<Script>) -> Arc<dyn CredentialBroker> {
-    Arc::new(ScriptedBroker(Mutex::new(scripts.into())))
+    scripted_for_account(scripts, "auto")
+}
+
+fn scripted_for_account(scripts: Vec<Script>, slot: &str) -> Arc<dyn CredentialBroker> {
+    Arc::new(ScriptedBroker(
+        Mutex::new(scripts.into()),
+        crate::auth::AccountSelector::parse(slot).unwrap(),
+    ))
 }
 
 #[async_trait]
 impl CredentialBroker for ScriptedBroker {
+    fn account_selector(&self, _: crate::auth::OAuthProviderId) -> crate::auth::AccountSelector {
+        self.1.clone()
+    }
+
     async fn access_token(
         &self,
         _p: agent_core::auth::OAuthProviderId,
@@ -976,4 +987,111 @@ async fn an_entered_stream_owes_exactly_one_record_even_when_dropped() {
     attempt.finish_canceled(Some(200), None);
     drop(attempt);
     assert_eq!(attempts(&s.api_log_records()), vec![1]);
+}
+
+#[tokio::test]
+async fn cache_reuse_distinguishes_missing_from_explicit_zero_on_both_wires() {
+    const CHAT_UNKNOWN: &str = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":40}}\n\n";
+    const CHAT_ZERO: &str = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":40,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\n";
+    const XAI_ZERO: &str = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":40,",
+        "\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":2}}}\n\n",
+    );
+    for chat in [true, false] {
+        let s = session();
+        for missing in [true, false, false] {
+            if chat {
+                let reply = if missing { CHAT_UNKNOWN } else { CHAT_ZERO };
+                let broker = scripted(vec![ends(&[
+                    Ok(CHAT_DELTA),
+                    Ok("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"),
+                    Ok(reply),
+                    Ok("data: [DONE]\n\n"),
+                ])]);
+                drive_chat(broker, &s.request_trace("local/test-model"), 0, None)
+                    .await
+                    .unwrap();
+            } else {
+                let reply = if missing { CODEX_COMPLETED } else { XAI_ZERO };
+                let broker = scripted(vec![ends(&[Ok(reply)])]);
+                drive_xai(broker, &s.request_trace("xai-auth/grok-4.7"), 0, None)
+                    .await
+                    .unwrap();
+            }
+        }
+        let rows = s.api_log_records();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["cache_reuse"]["status"], "unknown");
+        assert_eq!(rows[1]["cache_reuse"]["status"], "reported");
+        assert!(rows[1]["cache_reuse"].get("previous_read").is_none());
+        let last = &rows[2]["cache_reuse"];
+        assert_eq!(last["terminal"], "completed");
+        assert_eq!(last["previous_read"], 0);
+        assert_eq!(last["previous_input"], 40);
+        assert!(last["idle_ms"].is_u64());
+        assert_eq!(last["changes"]["history"], false);
+        assert!(last["changes"].get("account").is_none());
+        let traces = s.sink.records();
+        assert_eq!(traces[0].outcome.usage.unwrap().cache_read_tokens, None);
+        assert_eq!(traces[1].outcome.usage.unwrap().cache_read_tokens, Some(0));
+    }
+}
+
+#[tokio::test]
+async fn responses_compare_visible_slots_even_without_a_routing_key() {
+    let s = session();
+    for slot in ["private-a", "private-a", "private-b", "auto", "auto"] {
+        let broker = scripted_for_account(vec![ends(&[Ok(CODEX_WITH_CACHE_WRITES)])], slot);
+        drive_xai(broker, &s.request_trace("xai-auth/grok-4.7"), 0, None)
+            .await
+            .unwrap();
+    }
+    let rows = s.api_log_records();
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[1]["cache_reuse"]["changes"]["account"], false);
+    assert_eq!(rows[2]["cache_reuse"]["changes"]["account"], true);
+    assert_eq!(rows[3]["cache_reuse"]["changes"]["account"], true);
+    assert!(rows[4]["cache_reuse"]["changes"].get("account").is_none());
+    assert!(!serde_json::to_string(&rows).unwrap().contains("private-"));
+}
+
+#[tokio::test]
+async fn reported_reads_without_a_prompt_total_are_not_cache_misses() {
+    let s = session();
+    let chat = concat!(
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"completion_tokens\":1,\"prompt_tokens_details\":{\"cached_tokens\":7}}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    drive_chat(
+        scripted(vec![ends(&[Ok(CHAT_DELTA), Ok(chat)])]),
+        &s.request_trace("local/test-model"),
+        0,
+        None,
+    )
+    .await
+    .unwrap();
+    let xai = concat!(
+        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"output_tokens\":1,",
+        "\"input_tokens_details\":{\"cached_tokens\":7}}}}\n\n",
+    );
+    drive_xai(
+        scripted(vec![ends(&[Ok(RESPONSES_DELTA), Ok(xai)])]),
+        &s.request_trace("xai-auth/grok-4.7"),
+        0,
+        None,
+    )
+    .await
+    .unwrap();
+    let rows = s.api_log_records();
+    assert_eq!(rows.len(), 2);
+    for r in rows {
+        assert_eq!(r["cache_reuse"]["status"], "unknown");
+        assert_eq!(usage_of(&r), (0, 0, 0, 1));
+    }
+    for trace in s.sink.records() {
+        let u = trace.outcome.usage.unwrap();
+        assert_eq!((u.input_tokens, u.cache_read_tokens), (None, Some(7)));
+    }
 }

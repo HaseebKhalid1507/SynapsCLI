@@ -19,6 +19,7 @@ use tokio::sync::mpsc;
 /// only — token counts, no content.
 fn capture_oai_trace_signals(
     events: &[OaiEvent],
+    decoder: &StreamDecoder,
     attempt: &mut tr::StreamAttempt,
     usage: &mut Option<crate::runtime::trace::UsageMeta>,
 ) {
@@ -26,17 +27,8 @@ fn capture_oai_trace_signals(
         if !matches!(ev, OaiEvent::Warning(_)) {
             attempt.mark_first_model_event();
         }
-        if let OaiEvent::Usage {
-            prompt_tokens,
-            completion_tokens,
-            cached_tokens,
-        } = ev
-        {
-            *usage = Some(tr::provider_usage(
-                u64::from(*prompt_tokens),
-                u64::from(*completion_tokens),
-                u64::from(*cached_tokens),
-            ));
+        if matches!(ev, OaiEvent::Usage { .. }) {
+            *usage = decoder.reported_usage;
         }
     }
 }
@@ -455,7 +447,15 @@ pub(crate) async fn call_oai_stream_inner(
     if let Some(tracer) = &tracer {
         tr::capture_request_content(trace, tracer.request_id(), body_bytes.as_ref(), messages);
     }
-    let mut attempt = tr::StreamAttempt::new(tracer).with_telemetry(trace);
+    let mut attempt = tr::StreamAttempt::new(tracer)
+        .with_telemetry(trace)
+        .observe_request(
+            trace,
+            (&cfg.provider, &cfg.base_url),
+            proxy_request.body.as_ref().unwrap_or(&Value::Null),
+            body_bytes.len(),
+            None,
+        );
 
     let mut stream_retry = 0u32;
     loop {
@@ -538,7 +538,7 @@ pub(crate) async fn call_oai_stream_inner(
                 sink.clear();
                 decoder.push_line(line, &mut sink);
                 saw_done |= sink.iter().any(|e| matches!(e, OaiEvent::Done));
-                capture_oai_trace_signals(&sink, &mut attempt, &mut trace_usage);
+                capture_oai_trace_signals(&sink, &decoder, &mut attempt, &mut trace_usage);
                 handle_events(
                     &sink,
                     tx,
@@ -556,7 +556,7 @@ pub(crate) async fn call_oai_stream_inner(
             sink.clear();
             decoder.push_line(line, &mut sink);
             saw_done |= sink.iter().any(|e| matches!(e, OaiEvent::Done));
-            capture_oai_trace_signals(&sink, &mut attempt, &mut trace_usage);
+            capture_oai_trace_signals(&sink, &decoder, &mut attempt, &mut trace_usage);
             handle_events(
                 &sink,
                 tx,
@@ -596,7 +596,7 @@ pub(crate) async fn call_oai_stream_inner(
         }
         sink.clear();
         decoder.finish(&mut sink);
-        capture_oai_trace_signals(&sink, &mut attempt, &mut trace_usage);
+        capture_oai_trace_signals(&sink, &decoder, &mut attempt, &mut trace_usage);
         handle_events(
             &sink,
             tx,
@@ -927,7 +927,15 @@ pub(crate) async fn call_codex_stream_with_router(
     // Whether this request holds a tracer (and, on a `/trace next` context,
     // the one-shot gate): only then may a web_search resend reopen it.
     let traced = tracer.is_some();
-    let mut attempt = tr::StreamAttempt::new(tracer).with_telemetry(trace);
+    let mut attempt = tr::StreamAttempt::new(tracer)
+        .with_telemetry(trace)
+        .observe_request(
+            trace,
+            (&cfg.provider, &url),
+            &body,
+            body_bytes.len(),
+            Some(&account_id),
+        );
     let mut stream_retry = 0u32;
     // This retry still consumes the shared HTTP/stream budget. Never inherit
     // the exponential delay of an earlier transport error for a blank reply.
@@ -1007,6 +1015,7 @@ pub(crate) async fn call_codex_stream_with_router(
                                 None,
                             );
                             account_id = codex_account_id_for(&next)?;
+                            attempt.account_failover(&account_id);
                             pinned = next;
                             failovers += 1;
                             attempt.restart_clock();
@@ -1055,7 +1064,18 @@ pub(crate) async fn call_codex_stream_with_router(
                         )
                         .await,
                     )
-                    .with_telemetry(trace);
+                    .with_telemetry(trace)
+                    .observe_request(
+                        trace,
+                        (&cfg.provider, &url),
+                        &body,
+                        body_bytes.len(),
+                        Some(&account_id),
+                    );
+                    attempt.mark_resend();
+                    if failovers > 0 {
+                        attempt.account_failover(&account_id);
+                    }
                     continue;
                 }
             },
@@ -1169,6 +1189,7 @@ pub(crate) async fn call_codex_stream_with_router(
                             parser.trace_usage(),
                         );
                         account_id = codex_account_id_for(&next)?;
+                        attempt.account_failover(&account_id);
                         pinned = next;
                         failovers += 1;
                         attempt.restart_clock();
@@ -1667,7 +1688,7 @@ struct CodexSseDecoder {
     /// Trace (Task 10A): provider-reported usage from the terminal event
     /// (input including cached and written, output, cached slice, written
     /// slice when reported). `None` until observed.
-    observed_usage: Option<(u64, u64, u64, Option<u64>)>,
+    observed_usage: Option<crate::runtime::trace::UsageMeta>,
     /// `phase` of the most recent `message` output item (`None` when that
     /// item had no phase, or no message item was seen). Muse marks an
     /// unfinished preamble `commentary`; see [`muse_dangling_preamble`].
@@ -2375,14 +2396,14 @@ impl CodexSseDecoder {
             .get("response")
             .and_then(|r| r.get("usage"))
             .or_else(|| event.get("usage"));
-        let input = usage
+        let reported_input = usage
             .and_then(|u| u.get("input_tokens"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let output = usage
+            .and_then(Value::as_u64);
+        let reported_output = usage
             .and_then(|u| u.get("output_tokens"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
+            .and_then(Value::as_u64);
+        let input = reported_input.unwrap_or(0);
+        let output = reported_output.unwrap_or(0);
         self.saw_content_output |= output > 0;
         // Responses-API usage nests cache hits under input_tokens_details;
         // input_tokens INCLUDES them. Downstream accounting uses Anthropic
@@ -2390,24 +2411,28 @@ impl CodexSseDecoder {
         // cache_read/total), so report the cached slice separately and
         // subtract it from input — otherwise cache hits are invisible
         // (reported 0) and the context total double-counts.
-        let cached = usage
+        let reported_read = usage
             .and_then(|u| u.pointer("/input_tokens_details/cached_tokens"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-            .min(input);
+            .and_then(Value::as_u64);
+        let cached = reported_read.unwrap_or(0).min(input);
         // Cache writes (GPT-5.6 and later, "when available"): input_tokens'
         // third exclusive bucket, at the model's write price. Bounded by
         // what the reads leave; never invented when not reported.
-        let written = usage
+        let reported_write = usage
             .and_then(|u| u.pointer("/input_tokens_details/cache_write_tokens"))
-            .and_then(Value::as_u64)
-            .map(|w| w.min(input - cached));
-        let writes = written.unwrap_or(0);
+            .and_then(Value::as_u64);
+        let writes = reported_write.unwrap_or(0).min(input - cached);
         if input > 0 || output > 0 {
             // Trace capture (metadata only): the provider-reported totals as
             // sent — input including the cached and written slices.
             if self.observed_usage.is_none() {
-                self.observed_usage = Some((input, output, cached, written));
+                self.observed_usage = Some(crate::runtime::trace::UsageMeta {
+                    cache_read_tokens: reported_read,
+                    cache_write_tokens: reported_write,
+                    input_tokens: reported_input,
+                    output_tokens: reported_output,
+                    provenance: crate::runtime::trace::UsageProvenance::ProviderReported,
+                });
             }
             let _ = tx.send(StreamEvent::Session(
                 crate::runtime::types::SessionEvent::Usage {
@@ -2425,12 +2450,7 @@ impl CodexSseDecoder {
 
     /// Provider-reported usage for the trace record; `None` until observed.
     fn trace_usage(&self) -> Option<crate::runtime::trace::UsageMeta> {
-        self.observed_usage.map(|(input, output, cached, written)| {
-            crate::runtime::trace::UsageMeta {
-                cache_write_tokens: written,
-                ..tr::provider_usage(input, output, cached)
-            }
-        })
+        self.observed_usage
     }
 
     fn finish(&mut self) {
@@ -4130,6 +4150,16 @@ async fn stream_broker_responses(
     trace: &crate::runtime::trace::TraceContext,
     exact_wire_bytes: bool,
 ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+    // This is a configured slot, not evidence of a broker's actual login.
+    // Don't consult account configuration for a telemetry-off request.
+    let selector = trace.request_telemetry().and_then(|_| {
+        let provider = profile.broker_provider.parse().ok()?;
+        Some(broker.account_selector(provider))
+    });
+    let account = match &selector {
+        Some(crate::auth::AccountSelector::Account(slot)) => Some(slot.label_str()),
+        _ => None,
+    };
     // Serialize ONCE via the sanctioned constructor: the digested bytes are
     // the very bytes the broker sends upstream (`body_bytes` handoff,
     // LocalBroker verbatim) — `body`/`body_bytes` cannot diverge. On a
@@ -4168,7 +4198,15 @@ async fn stream_broker_responses(
     if let Some(tracer) = &tracer {
         tr::capture_request_content(trace, tracer.request_id(), body_bytes.as_ref(), messages);
     }
-    let mut attempt = tr::StreamAttempt::new(tracer).with_telemetry(trace);
+    let mut attempt = tr::StreamAttempt::new(tracer)
+        .with_telemetry(trace)
+        .observe_request(
+            trace,
+            (&cfg.provider, &cfg.base_url),
+            proxy_request.body.as_ref().unwrap_or(&Value::Null),
+            body_bytes.len(),
+            account,
+        );
     let mut stream_retry = 0u32;
 
     loop {
