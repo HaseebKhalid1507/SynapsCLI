@@ -156,8 +156,9 @@ the preceding failed attempt was already recorded.
 - **What api-log covers:** native Anthropic streams and OpenAI-compatible
   streams (Chat Completions, Codex, xAI and Muse). A streamed attempt can
   have usage even on failure. Pre-stream HTTP errors have no API row.
-  Simple transcript compaction and Google calls aren't covered by this
-  accounting, so API-log costs needn't add up to `session_cost`.
+  Native Anthropic transcript compaction also writes an API row. Do not
+  assume other simple requests or Google calls are covered; API-log costs
+  needn't add up to `session_cost`.
 - **OpenAI-compatible cache evidence** (`cache_reuse`, basic/full): `terminal`
   is `completed`, `retry`, `failed`, `canceled` or `dropped`. `status` is
   `reported` only for explicit read counts (including zero) on a positive

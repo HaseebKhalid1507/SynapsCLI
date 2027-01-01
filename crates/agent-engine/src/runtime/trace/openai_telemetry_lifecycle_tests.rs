@@ -1026,3 +1026,43 @@ async fn cache_reuse_distinguishes_missing_from_explicit_zero_on_both_wires() {
         assert_eq!(traces[1].outcome.usage.unwrap().cache_read_tokens, Some(0));
     }
 }
+
+#[tokio::test]
+async fn reported_reads_without_a_prompt_total_are_not_cache_misses() {
+    let s = session();
+    let chat = concat!(
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"completion_tokens\":1,\"prompt_tokens_details\":{\"cached_tokens\":7}}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    drive_chat(
+        scripted(vec![ends(&[Ok(CHAT_DELTA), Ok(chat)])]),
+        &s.request_trace("local/test-model"),
+        0,
+        None,
+    )
+    .await
+    .unwrap();
+    let xai = concat!(
+        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"output_tokens\":1,",
+        "\"input_tokens_details\":{\"cached_tokens\":7}}}}\n\n",
+    );
+    drive_xai(
+        scripted(vec![ends(&[Ok(RESPONSES_DELTA), Ok(xai)])]),
+        &s.request_trace("xai-auth/grok-4.7"),
+        0,
+        None,
+    )
+    .await
+    .unwrap();
+    let rows = s.api_log_records();
+    assert_eq!(rows.len(), 2);
+    for r in rows {
+        assert_eq!(r["cache_reuse"]["status"], "unknown");
+        assert_eq!(usage_of(&r), (0, 0, 0, 1));
+    }
+    for trace in s.sink.records() {
+        let u = trace.outcome.usage.unwrap();
+        assert_eq!((u.input_tokens, u.cache_read_tokens), (None, Some(7)));
+    }
+}

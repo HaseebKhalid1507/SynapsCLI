@@ -358,6 +358,27 @@ mod tests {
     }
 
     #[test]
+    fn history_replacement_ends_comparison_even_with_the_same_session_id() {
+        let mut runtime = crate::Runtime::new_headless();
+        runtime.set_session_id(Some("same".into()));
+        let chain = runtime.trace_context().reuse;
+        let body = json!({"input":[1]});
+        finish(&mut prepare(&chain, &body), 1);
+        runtime.reset_context_continuation("same", &[]);
+        assert!(finish(&mut prepare(&chain, &body), 2)
+            .get("previous_input")
+            .is_none());
+        runtime.begin_conversation(Some("same".into()));
+        assert!(finish(&mut prepare(&chain, &body), 3)
+            .get("previous_input")
+            .is_none());
+        runtime.set_session_id(Some("other".into()));
+        assert!(finish(&mut prepare(&chain, &body), 4)
+            .get("previous_input")
+            .is_none());
+    }
+
+    #[test]
     fn late_completion_reset_and_oversize_requests_are_conservative() {
         let chain: Arc<Chain> = Arc::default();
         let body = json!({"input":[1]});

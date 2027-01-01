@@ -1797,6 +1797,7 @@ impl crate::Runtime {
                 ..Default::default()
             };
         }
+        self.trace_ctx.reuse.clear();
         restore_window(messages, &self.continuation, &self.memory_backend);
     }
     pub fn context_management_enabled(&self) -> bool {

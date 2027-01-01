@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 /// only — token counts, no content.
 fn capture_oai_trace_signals(
     events: &[OaiEvent],
-    cached_reported: bool,
+    decoder: &StreamDecoder,
     attempt: &mut tr::StreamAttempt,
     usage: &mut Option<crate::runtime::trace::UsageMeta>,
 ) {
@@ -27,21 +27,8 @@ fn capture_oai_trace_signals(
         if !matches!(ev, OaiEvent::Warning(_)) {
             attempt.mark_first_model_event();
         }
-        if let OaiEvent::Usage {
-            prompt_tokens,
-            completion_tokens,
-            cached_tokens,
-        } = ev
-        {
-            let mut observed = tr::provider_usage(
-                u64::from(*prompt_tokens),
-                u64::from(*completion_tokens),
-                u64::from(*cached_tokens),
-            );
-            if !cached_reported {
-                observed.cache_read_tokens = None;
-            }
-            *usage = Some(observed);
+        if matches!(ev, OaiEvent::Usage { .. }) {
+            *usage = decoder.reported_usage;
         }
     }
 }
@@ -551,12 +538,7 @@ pub(crate) async fn call_oai_stream_inner(
                 sink.clear();
                 decoder.push_line(line, &mut sink);
                 saw_done |= sink.iter().any(|e| matches!(e, OaiEvent::Done));
-                capture_oai_trace_signals(
-                    &sink,
-                    decoder.cached_reported,
-                    &mut attempt,
-                    &mut trace_usage,
-                );
+                capture_oai_trace_signals(&sink, &decoder, &mut attempt, &mut trace_usage);
                 handle_events(
                     &sink,
                     tx,
@@ -574,12 +556,7 @@ pub(crate) async fn call_oai_stream_inner(
             sink.clear();
             decoder.push_line(line, &mut sink);
             saw_done |= sink.iter().any(|e| matches!(e, OaiEvent::Done));
-            capture_oai_trace_signals(
-                &sink,
-                decoder.cached_reported,
-                &mut attempt,
-                &mut trace_usage,
-            );
+            capture_oai_trace_signals(&sink, &decoder, &mut attempt, &mut trace_usage);
             handle_events(
                 &sink,
                 tx,
@@ -619,12 +596,7 @@ pub(crate) async fn call_oai_stream_inner(
         }
         sink.clear();
         decoder.finish(&mut sink);
-        capture_oai_trace_signals(
-            &sink,
-            decoder.cached_reported,
-            &mut attempt,
-            &mut trace_usage,
-        );
+        capture_oai_trace_signals(&sink, &decoder, &mut attempt, &mut trace_usage);
         handle_events(
             &sink,
             tx,
@@ -2423,14 +2395,14 @@ impl CodexSseDecoder {
             .get("response")
             .and_then(|r| r.get("usage"))
             .or_else(|| event.get("usage"));
-        let input = usage
+        let reported_input = usage
             .and_then(|u| u.get("input_tokens"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let output = usage
+            .and_then(Value::as_u64);
+        let reported_output = usage
             .and_then(|u| u.get("output_tokens"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
+            .and_then(Value::as_u64);
+        let input = reported_input.unwrap_or(0);
+        let output = reported_output.unwrap_or(0);
         self.saw_content_output |= output > 0;
         // Responses-API usage nests cache hits under input_tokens_details;
         // input_tokens INCLUDES them. Downstream accounting uses Anthropic
@@ -2456,7 +2428,9 @@ impl CodexSseDecoder {
                 self.observed_usage = Some(crate::runtime::trace::UsageMeta {
                     cache_read_tokens: reported_read,
                     cache_write_tokens: reported_write,
-                    ..tr::provider_usage(input, output, cached)
+                    input_tokens: reported_input,
+                    output_tokens: reported_output,
+                    provenance: crate::runtime::trace::UsageProvenance::ProviderReported,
                 });
             }
             let _ = tx.send(StreamEvent::Session(
