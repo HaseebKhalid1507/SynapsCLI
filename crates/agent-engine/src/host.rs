@@ -46,7 +46,8 @@ pub struct HostOpts {
     /// (the installed host wins — see [`EngineHost::boot_and_install`]).
     pub profile: Option<String>,
     /// Echoed to callers (`EngineBoot::no_extensions`) — extension discovery
-    /// is gated by the renderer after boot, not by the host. Not read here.
+    /// is gated by the renderer after boot, not by the host. Read here only
+    /// to skip arming fail-closed guard stand-ins nothing would replace.
     pub no_extensions: bool,
     /// When MCP servers without cached descriptors are discovered.
     /// [`McpDiscovery::Inline`] (in-process modes) discovers them during
@@ -124,6 +125,8 @@ pub struct EngineHost {
     /// The daemon's pin book (set once by `Daemon::start`): sessions on this
     /// host write their pin changes through it. `None` in-process.
     pin_sink: std::sync::RwLock<Option<Arc<dyn crate::session::PinSink>>>,
+    /// This process's one code sign-in, shared by all sessions.
+    code_login: OnceLock<crate::auth::codex_code_login::CodeLogin>,
 }
 
 /// (E-P2) Returned by [`EngineHost::claim_driver`] when another live session
@@ -220,6 +223,12 @@ impl EngineHost {
             Arc::clone(&tools),
         );
         ext_mgr.set_progressive_deferral(config.progressive_tool_disclosure);
+        // Fail-closed guards block from now until they load, not from when
+        // discovery reaches them; with no extensions nothing would load them.
+        if !opts.no_extensions {
+            let disabled = &config.disabled_plugins;
+            ext_mgr.pre_arm_guard_stand_ins(disabled).await;
+        }
         let extension_runtime = if config.progressive_tool_disclosure {
             Some(ext_mgr.extension_runtime())
         } else {
@@ -261,7 +270,27 @@ impl EngineHost {
             pending_mcp_discovery: std::sync::Mutex::new(pending_mcp_discovery),
             session_start_gate: crate::session::session_start::SessionStartGate::new(),
             pin_sink: std::sync::RwLock::new(None),
+            code_login: OnceLock::new(),
         }))
+    }
+
+    pub fn code_login(&self) -> &crate::auth::codex_code_login::CodeLogin {
+        self.code_login.get_or_init(Default::default)
+    }
+
+    pub(crate) fn code_login_running(&self) -> bool {
+        self.code_login
+            .get()
+            .is_some_and(|login| login.is_running())
+    }
+
+    /// Test seam: a fake issuer, set before the first use.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_code_login_for_tests(&self, login: crate::auth::codex_code_login::CodeLogin) {
+        assert!(
+            self.code_login.set(login).is_ok(),
+            "code login already in use"
+        );
     }
 
     /// [`McpDiscovery::Background`]: start the deferred MCP discovery in a

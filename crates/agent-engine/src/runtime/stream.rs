@@ -1,8 +1,9 @@
 use super::api::ApiMethods;
 use super::helpers::HelperMethods;
+use super::openai::stream::CodexEmptyPolicy;
 use super::types::{AuthState, LlmEvent, SessionEvent, StreamEvent};
 use super::{
-    emit_after_tool_call_outcome, emit_before_tool_call, resolve_before_tool_call_decision,
+    emit_after_tool_call_outcome, emit_before_tool_call_with_id, resolve_before_tool_call_decision,
     BeforeToolCallDecision,
 };
 use crate::extensions::hooks::events::{HookEvent, HookResult};
@@ -213,6 +214,12 @@ pub(super) struct StreamSession {
     pub(super) env_warned: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     pub(super) secret_prompt: Option<crate::tools::SecretPromptHandle>,
     pub(super) auto_approve_confirms: bool,
+    /// On a worker with routed hooks: its caller's prompt and policy for a
+    /// `before_tool_call` `Confirm` (see [`crate::runtime::WorkerConfirm`]).
+    /// `None` on every other turn, which answers with its own
+    /// `secret_prompt` / `auto_approve_confirms`. Read only for the hooks;
+    /// the tools' capabilities keep `secret_prompt`.
+    pub(super) worker_confirm: Option<crate::runtime::WorkerConfirm>,
     /// Session "Allow all" latch shared with the owning [`Runtime`].
     pub(super) session_allow_all: Arc<crate::tools::SessionConfirmLatch>,
     pub(super) telemetry_level: crate::runtime::telemetry::TelemetryLevel,
@@ -542,7 +549,7 @@ pub(super) fn rebuild_stale_tool_set(
 /// Fire `on_message_complete` for one finished assistant message and apply
 /// an advisory work phase the extension reports back. The one place the
 /// event is built. Called once for every assistant message the stream loop
-/// keeps (pushed to history, or the empty reply after a tool round, which
+/// keeps (pushed to history, or a legitimate empty completion, which
 /// is not pushed): the normal path, the empty reply, the usage-budget stop
 /// and the batched `context_checkpoint` rejection. A response the loop
 /// drops (an empty reply that is an error, a cancel or over a usage
@@ -818,6 +825,7 @@ impl StreamMethods {
             env_warned,
             secret_prompt,
             auto_approve_confirms,
+            worker_confirm,
             session_allow_all,
             telemetry_level,
             orchestration,
@@ -838,6 +846,12 @@ impl StreamMethods {
             owner_steer_budget,
             message_clock,
         } = session;
+        // Who answers a before_tool_call Confirm: this turn's own prompt and
+        // policy, or, on a worker, its caller's.
+        let (hook_confirm_prompt, hook_auto_approve) = match worker_confirm {
+            Some(route) => (route.prompt, route.auto_approve),
+            None => (secret_prompt.clone(), auto_approve_confirms),
+        };
         // Handed to every subagent this turn spawns (see `inherit_telemetry`).
         let worker_telemetry = crate::runtime::telemetry::WorkerTelemetry {
             level: telemetry_level,
@@ -1062,7 +1076,15 @@ impl StreamMethods {
             Some(tx.clone()),
         );
         options.tool_context = Some(turn_tools.clone());
-        let options = options;
+        // The trigger belongs to the host, not to the words in a message.
+        // Never turn a missing reply to a typed prompt into a silent success.
+        if turn_completion.event_started
+            && options.codex_request_role == super::openai::catalog::CodexRequestRole::Foreground
+            && super::openai::resolve_route(&model)
+                .is_some_and(|route| route.wire == super::openai::WireProtocol::CodexResponses)
+        {
+            options.codex_empty_policy = CodexEmptyPolicy::AllowSilence;
+        }
 
         let (activation_authority, activation_prompt_allowed) =
             activation_policy(activation_confirm, auto_approve_confirms);
@@ -1121,6 +1143,9 @@ impl StreamMethods {
                     None => (drain(), None),
                 };
                 if let Some(budget) = owner_budget {
+                    // From this drain on, the owner is waiting for a reply,
+                    // even when the two budgets happen to be identical.
+                    options.codex_empty_policy = CodexEmptyPolicy::RequireOutput;
                     if &budget != budget_meter.budget() {
                         tracing::info!(
                             event = "turn_budget_owner_steer",
@@ -1672,6 +1697,25 @@ impl StreamMethods {
                                 send_history!();
                                 return Err(super::continuation::unproductive_rollover_error());
                             }
+                            // Nothing was dropped: go on with the full
+                            // history while it fits, and retry after the
+                            // policy's cooldown.
+                            Ok(super::continuation::RolloverPreparation::ArchiveFailed(error))
+                                if !time_checkpoint
+                                    && decision.action != ContextAction::HardStop =>
+                            {
+                                tracing::warn!(%error, "context rollover deferred");
+                                continuation
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .policy
+                                    .defer_unproductive_rollover(assessment.used_tokens());
+                                current_advisory = Some(ContextAdvisory::ArchiveFailed);
+                            }
+                            Ok(super::continuation::RolloverPreparation::ArchiveFailed(error)) => {
+                                send_history!();
+                                return Err(error);
+                            }
                             Ok(super::continuation::RolloverPreparation::Ready(prepared)) => {
                                 // A cancel that landed while the successor was
                                 // being prepared must stop HERE: `persist_head`
@@ -1727,7 +1771,10 @@ impl StreamMethods {
                         }
                     }
                 } else {
-                    current_advisory = ContextAdvisory::from_assessment(&decision);
+                    current_advisory = continuation
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .cooldown_advisory(ContextAdvisory::from_assessment(&decision));
                 }
                 let transition = continuation
                     .lock()
@@ -2010,23 +2057,16 @@ impl StreamMethods {
 
             // Check if Claude wants to use tools
             if let Some(content) = response["content"].as_array() {
-                // Defense-in-depth (task #130): a response with zero content
-                // blocks is degenerate. Never push an empty assistant turn (it
-                // poisons history) and never treat it as a clean end-of-turn —
-                // that silent swallow is the "stopping" bug. The Anthropic path
-                // already converts this to an Err in classify_stream_outcome;
-                // this guards any other provider path that yields Ok(empty).
-                //
-                // EXCEPT on user cancellation: a cancelled stream legitimately
-                // returns empty content, and that is a clean stop — not an
-                // error. Surfacing the scary message there would make every
-                // cancel look like a crash.
-                //
-                // F19: after a tool_result round (round > 0), an empty end_turn
-                // is a legitimate "nothing more to add" — the model already
-                // emitted text before the tool_use. Commit history cleanly
-                // instead of dropping the entire turn as an error.
-                if content.is_empty() {
+                // A confirmed silent Codex event takes the normal no-tool path:
+                // fire the hook, drain new steering (e.g. a final transcript),
+                // and honor the completion gate. Other empty replies still hit
+                // the #130 guard, including the existing cancellation, usage
+                // limit and post-tool (F19) exceptions. Never persist a blank
+                // assistant message.
+                let silent_event = round_options.codex_empty_policy == CodexEmptyPolicy::AllowSilence
+                    && !response_cancelled
+                    && usage_exhausted.is_none();
+                if content.is_empty() && !silent_event {
                     if let Some(dimension) = usage_exhausted {
                         finish_budget_exceeded!(dimension);
                     }
@@ -2075,11 +2115,13 @@ impl StreamMethods {
                     }
                 }
 
-                // Add assistant's response to conversation
-                messages.push(Arc::new(json!({
-                    "role": "assistant",
-                    "content": content
-                })));
+                // A silent event has no assistant message to persist or replay.
+                if !content.is_empty() {
+                    messages.push(Arc::new(json!({
+                        "role": "assistant",
+                        "content": content
+                    })));
+                }
 
                 if let Some(dimension) = usage_exhausted {
                     // Keep the paid-for response; none of its calls run.
@@ -2396,17 +2438,18 @@ impl StreamMethods {
                                 let runtime_name = authorized.runtime_name().to_string();
                                 let decision = resolve_before_tool_call_decision(
                                     input.clone(),
-                                    emit_before_tool_call(
+                                    emit_before_tool_call_with_id(
                                         &hook_bus,
                                         &tool_name,
                                         Some(&runtime_name),
                                         input.clone(),
                                         session_id.as_deref(),
                                         cwd.as_deref(),
+                                        Some(&tool_id),
                                     )
                                     .await,
-                                    secret_prompt.as_ref(),
-                                    auto_approve_confirms,
+                                    hook_confirm_prompt.as_ref(),
+                                    hook_auto_approve,
                                     Some(&session_allow_all),
                                 )
                                 .await;
@@ -2432,7 +2475,9 @@ impl StreamMethods {
                                         &input,
                                         cwd.as_deref(),
                                     );
-                                    match await_tool_call(&cancel, tool.execute_rich(input, dispatch_tools.for_call(Some(tx_d)))).await {
+                                    let caller_hooks = crate::tools::CallerHooks { bus: hook_bus.clone(), auto_approve: hook_auto_approve };
+                                    let run = tool.execute_rich(input, dispatch_tools.for_call(Some(tx_d)));
+                                    match await_tool_call(&cancel, crate::tools::CALLER_HOOKS.scope(caller_hooks, run)).await {
                                         (Some(res), _) => {
                                             let plain_success = matches!(res, Ok(crate::ToolOutput::Text(_)));
                                             let (output, rich_blocks) = match res {
@@ -2455,6 +2500,7 @@ impl StreamMethods {
                                                 session_id.as_deref(),
                                                 cwd.as_deref(),
                                                 tool_spill.is_enabled(),
+                                                Some(&tool_id),
                                             ).await;
                                             // Hook policy: a Replace transform wins over the rich
                                             // blocks — the hook saw only the summary, so keeping
@@ -2778,12 +2824,12 @@ impl StreamMethods {
                         let turn_completion_inner = turn_completion.clone();
                         let dispatch_tools_inner = dispatch_tools.clone();
                         let hook_bus_inner = hook_bus.clone();
-                        let prompt_inner = secret_prompt.clone();
                         let model_inner = model.clone();
                         let cwd_inner = cwd.clone();
                         let session_id_inner = session_id.clone();
                         let tool_spill_inner = tool_spill.clone();
-                        let auto_approve_inner = auto_approve_confirms;
+                        let hook_prompt_inner = hook_confirm_prompt.clone();
+                        let hook_auto_inner = hook_auto_approve;
                         let session_allow_all_inner = session_allow_all.clone();
 
                         join_set.spawn(async move {
@@ -2822,16 +2868,17 @@ impl StreamMethods {
                                         authorized.runtime_name().to_string();
                                     let decision = resolve_before_tool_call_decision(
                                         input.clone(),
-                                        emit_before_tool_call(
+                                        emit_before_tool_call_with_id(
                                             &hook_bus_inner,
                                             &tool_name_for_hook,
                                             Some(&runtime_name_for_hook),
                                             input.clone(),
                                             session_id_inner.as_deref(),
                                             cwd_inner.as_deref(),
+                                            Some(&tool_id),
                                         ).await,
-                                        prompt_inner.as_ref(),
-                                        auto_approve_inner,
+                                        hook_prompt_inner.as_ref(),
+                                        hook_auto_inner,
                                         Some(&session_allow_all_inner),
                                     ).await;
                                     if let BeforeToolCallDecision::Block { reason } = decision {
@@ -2877,7 +2924,9 @@ impl StreamMethods {
                                     );
                                     let tx_d = delta_channel.sender;
 
-                                    match await_tool_call(&cancel_token, t.execute_rich(input, dispatch_tools_inner.for_call(Some(tx_d)))).await {
+                                    let caller_hooks = crate::tools::CallerHooks { bus: hook_bus_inner.clone(), auto_approve: hook_auto_inner };
+                                    let run = t.execute_rich(input, dispatch_tools_inner.for_call(Some(tx_d)));
+                                    match await_tool_call(&cancel_token, crate::tools::CALLER_HOOKS.scope(caller_hooks, run)).await {
                                         (Some(res), _) => {
                                             let plain_success = matches!(res, Ok(crate::ToolOutput::Text(_)));
                                             let (output, rich_blocks, errored) = match res {
@@ -2894,6 +2943,7 @@ impl StreamMethods {
                                                 session_id_inner.as_deref(),
                                                 cwd_inner.as_deref(),
                                                 tool_spill_inner.is_enabled(),
+                                                Some(&tool_id),
                                             ).await;
                                             // Hook Replace wins over rich blocks (see single-tool site).
                                             let rich_blocks = drop_rich_if_rewritten(rich_blocks, &outcome.output, &output, outcome.replaced);
@@ -4420,6 +4470,7 @@ mod rich_output_tests {
                     None,
                     None,
                     keep_uncut,
+                    None,
                 )
                 .await;
                 assert_eq!(outcome.replaced, hook == Some(true));
@@ -4632,6 +4683,7 @@ mod rich_output_tests {
             env_warned: Default::default(),
             secret_prompt: None,
             auto_approve_confirms: true,
+            worker_confirm: None,
             session_allow_all: Arc::new(crate::tools::SessionConfirmLatch::new()),
             telemetry_level: crate::runtime::telemetry::TelemetryLevel::Off,
             orchestration: None,
@@ -5804,6 +5856,169 @@ mod rich_output_tests {
         }
     }
 
+    /// Records the calling turn's hook route each call runs under
+    /// ([`crate::tools::CALLER_HOOKS`]): the bus pointer and auto-approve.
+    struct CallerHooksProbe(Arc<std::sync::Mutex<SeenRoutes>>);
+    type SeenRoutes = Vec<Option<(usize, bool)>>;
+    #[async_trait::async_trait]
+    impl Tool for CallerHooksProbe {
+        fn name(&self) -> &str {
+            "caller_hooks_probe"
+        }
+        fn description(&self) -> &str {
+            "records the caller hook route in scope"
+        }
+        fn parameters(&self) -> Value {
+            json!({"type":"object","properties":{}})
+        }
+        fn origin(&self) -> crate::tools::ToolOrigin {
+            crate::tools::ToolOrigin::Builtin
+        }
+        fn effect(&self) -> crate::tools::catalog::ToolEffect {
+            crate::tools::catalog::ToolEffect::ReadOnly
+        }
+        async fn execute(&self, _params: Value, _ctx: ToolContext) -> Result<String> {
+            let route = crate::tools::CALLER_HOOKS
+                .try_with(|c| (Arc::as_ptr(&c.bus) as usize, c.auto_approve))
+                .ok();
+            self.0.lock().unwrap().push(route);
+            Ok("probed".to_string())
+        }
+    }
+
+    /// Every tool call runs with its turn's hook route in scope (the bus the
+    /// turn's own hooks use, and its auto-approve policy), on the single and
+    /// the parallel lane: a worker started from the call routes its
+    /// `before_tool_call` hooks through it.
+    #[tokio::test]
+    async fn tool_calls_run_with_the_turns_hook_route_in_scope() {
+        let single = &[("toolu_a", "caller_hooks_probe")][..];
+        let parallel = &[
+            ("toolu_a", "caller_hooks_probe"),
+            ("toolu_b", "caller_hooks_probe"),
+        ][..];
+        for uses in [single, parallel] {
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let bus = Arc::new(crate::extensions::hooks::HookBus::new());
+            let _ = drive(
+                vec![Arc::new(CallerHooksProbe(seen.clone()))],
+                uses,
+                bus.clone(),
+            )
+            .await;
+            let seen = seen.lock().unwrap().clone();
+            // The harness turn auto-approves confirms.
+            let want = Some((Arc::as_ptr(&bus) as usize, true));
+            assert_eq!(seen, vec![want; uses.len()], "{} tool use(s)", uses.len());
+        }
+        assert!(
+            crate::tools::CALLER_HOOKS.try_with(|_| ()).is_err(),
+            "out of scope outside a tool call"
+        );
+    }
+
+    /// Asks the user about every call.
+    struct AskingHook;
+    #[async_trait::async_trait]
+    impl crate::extensions::runtime::ExtensionHandler for AskingHook {
+        fn id(&self) -> &str {
+            "guard"
+        }
+        async fn handle(
+            &self,
+            _event: &crate::extensions::hooks::events::HookEvent,
+        ) -> crate::extensions::hooks::events::HookResult {
+            crate::extensions::hooks::events::HookResult::Confirm {
+                message: "look".into(),
+                sources: vec![],
+                generations: vec![],
+                tool: None,
+                modified_input: None,
+                modified_by: vec![],
+            }
+        }
+        async fn shutdown(&self) {}
+    }
+
+    /// Records whether a tool's context holds a secret prompt.
+    struct PromptProbe(Arc<std::sync::Mutex<Vec<bool>>>);
+    #[async_trait::async_trait]
+    impl Tool for PromptProbe {
+        fn name(&self) -> &str {
+            "prompt_probe"
+        }
+        fn description(&self) -> &str {
+            "records whether it can prompt"
+        }
+        fn parameters(&self) -> Value {
+            json!({"type":"object","properties":{}})
+        }
+        fn origin(&self) -> crate::tools::ToolOrigin {
+            crate::tools::ToolOrigin::Builtin
+        }
+        fn effect(&self) -> crate::tools::catalog::ToolEffect {
+            crate::tools::catalog::ToolEffect::ReadOnly
+        }
+        async fn execute(&self, _params: Value, ctx: ToolContext) -> Result<String> {
+            let can_prompt = ctx.capabilities.secret_prompt.is_some();
+            self.0.lock().unwrap().push(can_prompt);
+            Ok("probed".to_string())
+        }
+    }
+
+    /// A worker's confirm route (`worker_confirm`) answers a hook's
+    /// `Confirm` and nothing else: its tools get the turn's own prompt (none
+    /// on a worker), on the single and the parallel lane.
+    #[tokio::test]
+    async fn the_hook_confirm_prompt_never_reaches_a_tool() {
+        let single = &[("toolu_a", "prompt_probe")][..];
+        let parallel = &[("toolu_a", "prompt_probe"), ("toolu_b", "prompt_probe")][..];
+        for uses in [single, parallel] {
+            let (tx, mut rx) =
+                mpsc::unbounded_channel::<crate::tools::SecretPromptRequest>();
+            let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = asked.clone();
+            let answering = tokio::spawn(async move {
+                while let Some(request) = rx.recv().await {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let _ = request.response_tx.send(Some("y".to_string()));
+                }
+            });
+            let bus = Arc::new(crate::extensions::hooks::HookBus::new());
+            let mut permissions = crate::extensions::permissions::PermissionSet::new();
+            permissions.grant(crate::extensions::permissions::Permission::ToolsIntercept);
+            bus.subscribe(
+                crate::extensions::hooks::events::HookKind::BeforeToolCall,
+                Arc::new(AskingHook),
+                None,
+                None,
+                permissions,
+            )
+            .await
+            .unwrap();
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let prompt = crate::tools::SecretPromptHandle::new(tx);
+            let _ = drive_configured(
+                "claude-sonnet-4-6",
+                vec![Arc::new(json!({"role":"user","content":"go"})) as SharedMessage],
+                vec![Arc::new(PromptProbe(seen.clone()))],
+                uses,
+                bus,
+                std::time::Duration::from_secs(20),
+                |session| {
+                    session.worker_confirm = Some(crate::runtime::WorkerConfirm {
+                        prompt: Some(prompt),
+                        auto_approve: false,
+                    });
+                },
+            )
+            .await;
+            answering.abort();
+            assert_eq!(seen.lock().unwrap().clone(), vec![false; uses.len()]);
+            assert_eq!(asked.load(Ordering::SeqCst), uses.len(), "the hook asked");
+        }
+    }
+
     #[tokio::test]
     #[serial_test::serial(synaps_base_dir)]
     async fn rich_output_and_hook_replace() {
@@ -6572,6 +6787,127 @@ mod rich_output_tests {
         );
     }
 
+    // Hold the first reply until a final transcript (or the owner) has
+    // steered. A retry of the original bytes cannot satisfy these assertions.
+    #[tokio::test]
+    async fn codex_silent_event_delivers_pending_steering_without_a_blank_message() {
+        use crate::runtime::{
+            budget::OwnerSteerBudget, openai::CODEX_TEST_ENDPOINT, TurnCompletion,
+        };
+        const EMPTY: &str = concat!(
+            "data: {\"type\":\"response.content_part.added\",\"part\":{\"type\":\"output_text\",\"text\":\"\"}}\n\n",
+            "data: {\"type\":\"response.output_text.done\",\"text\":\"\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":14,\"output_tokens\":3}}}\n\n",
+        );
+        const TEXT: &str = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"heard\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{}}\n\n",
+        );
+        for (owner, follow_up) in [(false, false), (false, true), (true, true)] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (steer_tx, steer_rx) = mpsc::unbounded_channel();
+            let (hooks, hook) = phase_hook_bus(false).await;
+            let completion = TurnCompletion::for_event();
+            let lift = Arc::new(OwnerSteerBudget::default());
+            let mut session = harness_session(
+                String::new(),
+                probe_registry(),
+                tx,
+                crate::tools::shell::SessionManager::new(
+                    crate::tools::shell::ShellConfig::default(),
+                ),
+                hooks,
+                fresh_tool_session(),
+                Default::default(),
+                false,
+                "openai-codex/gpt-6.3-astra",
+            );
+            session.turn_completion = completion.clone();
+            session.steering_rx = Some(steer_rx);
+            session.owner_steer_budget = Some(lift.clone());
+            session.reasoning_level = agent_core::reasoning::ReasoningLevel::Medium;
+            let budget = session.turn_budget.clone();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let seen = requests.clone();
+            let app = Router::new().route(
+                "/codex/responses",
+                post(move |body: bytes::Bytes| {
+                    let mut seen = seen.lock().unwrap();
+                    seen.push(serde_json::from_slice::<Value>(&body).unwrap());
+                    let reply = match seen.len() {
+                        1 => {
+                            if follow_up {
+                                let steer = || steer_tx.send("FINAL".into()).is_ok();
+                                if owner {
+                                    assert!(lift.send_owner_steer(budget.clone(), steer));
+                                } else {
+                                    assert!(steer());
+                                }
+                            }
+                            EMPTY
+                        }
+                        // Once the owner steers, output is required even when the
+                        // turn budget hasn't changed: the next blank must retry.
+                        2 if owner => EMPTY,
+                        _ => TEXT,
+                    };
+                    async move { ([("content-type", "text/event-stream")], reply) }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let initial = vec![Arc::new(json!({"role":"user","content":"draft"}))];
+            let run = CODEX_TEST_ENDPOINT.scope(
+                format!("http://{addr}"),
+                StreamMethods::run_stream_internal(session, initial),
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(12), run)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(completion.completed());
+            let mut history = Vec::new();
+            let (mut delivered, mut retries, mut billed) = (0, 0, 0);
+            while let Ok(event) = rx.try_recv() {
+                match event {
+                    StreamEvent::Session(SessionEvent::Error(e)) => panic!("{e:?}"),
+                    StreamEvent::Session(SessionEvent::MessageHistory(m)) => history = m,
+                    StreamEvent::Session(SessionEvent::Retry(_)) => retries += 1,
+                    StreamEvent::Session(SessionEvent::Usage { input_tokens, .. }) => {
+                        billed += input_tokens
+                    }
+                    StreamEvent::Agent(crate::AgentEvent::SteeringDelivered { .. }) => {
+                        delivered += 1
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(retries, usize::from(owner));
+            assert_eq!(delivered, usize::from(follow_up));
+            assert_eq!(billed, if owner { 28 } else { 14 });
+            assert_eq!(history.len(), if follow_up { 3 } else { 1 });
+            let seen = requests.lock().unwrap();
+            assert_eq!(seen.len(), 1 + delivered + retries);
+            assert!(!seen[0]["input"].to_string().contains("FINAL"));
+            if follow_up {
+                assert_eq!(history[2]["content"][0]["text"], "heard");
+                assert_eq!(seen[1]["input"].to_string().matches("FINAL").count(), 1);
+                assert!(!seen[1]["input"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["role"] == "assistant"));
+                if owner {
+                    assert_eq!(seen[1], seen[2]);
+                }
+            }
+            let messages = hook.messages.lock().unwrap();
+            assert_eq!(messages.len(), 1 + delivered);
+            assert_eq!(messages[0].as_deref(), Some(""));
+        }
+    }
+
     /// F19 regression: an empty end_turn AFTER a tool_result round is a
     /// legitimate "nothing more to add" — the model already spoke before the
     /// tool_use. History must be intact (text + tool_use + tool_result), and
@@ -6701,6 +7037,7 @@ mod rich_output_tests {
             env_warned: Default::default(),
             secret_prompt: None,
             auto_approve_confirms: true,
+            worker_confirm: None,
             session_allow_all: Arc::new(crate::tools::SessionConfirmLatch::new()),
             telemetry_level: crate::runtime::telemetry::TelemetryLevel::Off,
             orchestration: None,

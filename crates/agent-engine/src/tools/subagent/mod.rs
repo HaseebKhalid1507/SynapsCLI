@@ -263,6 +263,97 @@ pub(crate) fn is_wall_clock_stop(error: &agent_core::TurnError) -> bool {
     )
 }
 
+/// The calling turn's `before_tool_call` route: its hook bus and its
+/// `auto_approve_confirms`. Carries no prompt handle (the caller's own tool
+/// context has that).
+#[derive(Clone)]
+pub(crate) struct CallerHooks {
+    pub(crate) bus: std::sync::Arc<crate::extensions::hooks::HookBus>,
+    pub(crate) auto_approve: bool,
+}
+
+tokio::task_local! {
+    /// In scope while one of a turn's tool calls runs: the stream wraps each
+    /// tool execution in it. A worker started by that call routes its own
+    /// `before_tool_call` hooks through it ([`WorkerHooks`]).
+    pub(crate) static CALLER_HOOKS: CallerHooks;
+}
+
+/// Where a worker's `before_tool_call` hooks go: its caller's hook chain,
+/// run on the caller's runtime, with the caller's conversation id and the
+/// worker's id on each event; and a `Confirm` is answered by the caller's
+/// confirm step (its prompt, its auto-approve policy, its "Allow all"
+/// latch, which the worker already shares). So a worker's call gets the
+/// answer its caller would get for the same call.
+///
+/// Captured from the caller's tool call (the stream's [`CALLER_HOOKS`] scope
+/// and tool context) before the worker thread starts, and applied to the
+/// worker's runtime before its stream, on both runtime paths (host-built
+/// and legacy fresh). `subagent.tool_hooks = off` leaves the worker with an
+/// empty hook bus (no hooks run for its calls, as before). A caller outside
+/// a stream tool call (no scope) also leaves it empty.
+#[derive(Clone)]
+pub(crate) struct WorkerHooks {
+    route: Option<(CallerHooks, tokio::runtime::Handle)>,
+    session_id: Option<String>,
+    prompt: Option<crate::tools::SecretPromptHandle>,
+    subagent_id: String,
+}
+
+impl WorkerHooks {
+    /// Capture the route of the calling tool call; `subagent_id` is the
+    /// worker's id as its caller sees it (`sa_N`). Must run in the calling
+    /// tool call's task (where [`CALLER_HOOKS`] is in scope), not on the
+    /// worker's thread.
+    pub(crate) fn of(caller: &crate::tools::ToolCapabilities, subagent_id: &str) -> Self {
+        let route = CALLER_HOOKS
+            .try_with(Clone::clone)
+            .ok()
+            .zip(tokio::runtime::Handle::try_current().ok());
+        Self {
+            route,
+            session_id: caller.session_id.clone(),
+            prompt: caller.secret_prompt.clone(),
+            subagent_id: subagent_id.to_string(),
+        }
+    }
+
+    /// Route `runtime`'s `before_tool_call` hooks to the caller, when the
+    /// operator turned worker hooks on. A worker with no caller route (one
+    /// started outside a stream tool call) then has every call blocked: a
+    /// guard is never skipped. Call after
+    /// [`apply_subagent_runtime_policy`], whose output-transform view the
+    /// routed bus keeps.
+    pub(crate) fn apply(&self, runtime: &mut crate::Runtime, config: &crate::config::SynapsConfig) {
+        if !config.subagent.tool_hooks {
+            return;
+        }
+        let (bus, auto_approve) = match &self.route {
+            Some((caller, host)) => (
+                crate::extensions::hooks::HookBus::worker_route(
+                    std::sync::Arc::clone(&caller.bus),
+                    host.clone(),
+                    self.session_id.clone(),
+                    self.subagent_id.clone(),
+                ),
+                caller.auto_approve,
+            ),
+            None => (
+                crate::extensions::hooks::HookBus::worker_route_missing(self.subagent_id.clone()),
+                false,
+            ),
+        };
+        let bus = bus.with_worker_transforms_of(runtime.hook_bus());
+        runtime.bind_worker_hooks(
+            std::sync::Arc::new(bus),
+            crate::runtime::WorkerConfirm {
+                prompt: self.prompt.clone(),
+                auto_approve,
+            },
+        );
+    }
+}
+
 /// The window a worker on `model` runs with, given the configured
 /// `context_window`. The setting is one per user, not per model, so a worker
 /// on any model gets it, as the foreground keeps it across `/model`, except a
@@ -2635,3 +2726,6 @@ mod configured_default_model_tests {
         assert!(take(&seen).is_empty(), "nothing reached the provider");
     }
 }
+
+#[cfg(test)]
+mod worker_hooks_tests;

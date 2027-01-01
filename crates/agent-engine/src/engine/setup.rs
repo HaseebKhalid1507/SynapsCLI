@@ -726,6 +726,7 @@ mod tests {
         let draft = TurnDraft {
             base_len: 1,
             partial_text: "partial".into(),
+            tools: Vec::new(),
         };
         write_turn_draft(&dir, &session.id, &draft).unwrap();
 
@@ -754,6 +755,7 @@ mod tests {
             &TurnDraft {
                 base_len: 1,
                 partial_text: "partial".into(),
+                tools: Vec::new(),
             },
         )
         .unwrap();
@@ -800,6 +802,7 @@ mod tests {
         let draft = TurnDraft {
             base_len: 1,
             partial_text: "partial".into(),
+            tools: Vec::new(),
         };
         write_turn_draft(&dir, &id, &draft).unwrap();
         // Make the snapshot unwritable: a non-empty directory where the

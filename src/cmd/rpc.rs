@@ -327,10 +327,14 @@ async fn spawn_prompt(
     let cancel = CancellationToken::new();
     let cancel_clone = cancel.clone();
     let cancel_check = cancel.clone();
-    let turn_completion = agent_engine::runtime::TurnCompletion::new();
+    let is_auto_turn = prompt_id.starts_with("auto:");
+    let turn_completion = if is_auto_turn {
+        agent_engine::runtime::TurnCompletion::for_event()
+    } else {
+        agent_engine::runtime::TurnCompletion::new()
+    };
     let pid = prompt_id.clone();
     let wtx = writer_tx.clone();
-    let is_auto_turn = prompt_id.starts_with("auto:");
 
     // Snapshot messages under the lock.
     // For auto: IDs we also re-validate the reservation atomically — same lock

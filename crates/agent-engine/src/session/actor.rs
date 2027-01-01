@@ -82,7 +82,7 @@ pub(crate) struct TurnDraftState {
     /// Text streamed in the in-flight response so far.
     text: String,
     /// Tools the in-flight response has called (complete `ToolUse`s), which
-    /// may be running. Not persisted.
+    /// may be running. Persisted at once: a crash cuts them too.
     tools: Vec<String>,
     /// Changed since the last flush.
     dirty: bool,
@@ -3157,11 +3157,15 @@ impl SessionActor {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .begin_turn();
-        let completion = crate::runtime::TurnCompletion::new();
+        let event_turn = trigger == TurnTrigger::EventAuto;
+        let completion = if event_turn {
+            crate::runtime::TurnCompletion::for_event()
+        } else {
+            crate::runtime::TurnCompletion::new()
+        };
         self.turn_completion = Some(completion.clone());
         self.cancel = Some(ct.clone());
         self.steer_tx = Some(s_tx);
-        let event_turn = trigger == TurnTrigger::EventAuto;
         self.owner_steer_budget = event_turn.then(Default::default);
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -3249,8 +3253,8 @@ impl SessionActor {
 
     fn turn_draft_reset_text(&mut self) {
         let d = &mut self.turn_draft;
-        d.tools.clear();
-        if !d.text.is_empty() {
+        if !d.text.is_empty() || !d.tools.is_empty() {
+            d.tools.clear();
             d.text.clear();
             d.dirty = true;
         }
@@ -3289,7 +3293,9 @@ impl SessionActor {
                 self.turn_draft_reset_text()
             }
             crate::LlmEvent::ToolUse { tool_name, .. } => {
-                self.turn_draft.tools.push(tool_name.clone())
+                self.turn_draft.tools.push(tool_name.clone());
+                self.turn_draft.dirty = true;
+                self.flush_turn_draft();
             }
             _ => {}
         }
@@ -3316,6 +3322,7 @@ impl SessionActor {
             agent_core::core::session_draft::TurnDraft {
                 base_len: self.turn_draft.base_len,
                 partial_text: self.turn_draft.text.clone(),
+                tools: self.turn_draft.tools.clone(),
             },
         );
     }
@@ -4866,8 +4873,16 @@ impl SessionActor {
         if let SessionQuery::CacheExpiry = query {
             return self.ask_cache_expiry(from, id);
         }
-        // Status/View never wake a parked session (the idle probe must not).
-        if self.is_parked() {
+        // Status/View never wake a parked session (the idle probe must not),
+        // and neither do the sign-in queries (`session::auth_query`).
+        let is_auth = matches!(
+            query,
+            SessionQuery::AuthStatus { .. }
+                | SessionQuery::AuthLoginStart { .. }
+                | SessionQuery::AuthLoginStatus { .. }
+                | SessionQuery::AuthLoginCancel { .. }
+        );
+        if self.is_parked() && !is_auth {
             let value = match query {
                 SessionQuery::Status => serde_json::json!({
                     "session": self.journal_id_now(),
@@ -4975,6 +4990,10 @@ impl SessionActor {
                     "should_compact": a.should_compact(),
                 })
             }
+            SessionQuery::AuthStatus { .. }
+            | SessionQuery::AuthLoginStart { .. }
+            | SessionQuery::AuthLoginStatus { .. }
+            | SessionQuery::AuthLoginCancel { .. } => self.auth_answer(from, &query),
             SessionQuery::ContextReport => {
                 use crate::engine::commands::{context_command, CommandResult};
                 match context_command(&self.runtime, Some(&self.conv.api_messages)) {

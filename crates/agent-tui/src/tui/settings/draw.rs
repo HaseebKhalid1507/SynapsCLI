@@ -831,6 +831,7 @@ pub(crate) fn config_row_display(key: &str) -> Option<String> {
         "subagent.max_concurrent" => ranged_config_display(key, 1..=u64::MAX, 16),
         "subagent.max_total" => ranged_config_display(key, 1..=u64::MAX, 64),
         "subagent.max_depth" => ranged_config_display(key, 1..=u64::from(u16::MAX), 4),
+        "subagent.tool_hooks" => bool_config_display(key, false),
         "session_persistence" => checked_config_display(key, |v| v == "journal", "json"),
         "agent_name" | "identity" => raw_config(key).unwrap_or_else(|| DEFAULT_DISPLAY.to_string()),
         "events.auto_turn" => bool_config_display(key, true),

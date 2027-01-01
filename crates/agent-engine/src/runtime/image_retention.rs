@@ -65,9 +65,10 @@ struct Limits {
     /// At least this many older occurrences go per retirement.
     min_chunk: usize,
     /// Native: serialized block size, documents count, and the current batch
-    /// is protected (refused, never retired). Otherwise: base64 payload bytes,
-    /// documents are ignored, and the current batch is trimmed oldest first
-    /// only as far as the high-water limits require.
+    /// is protected (refused, never retired; [`plan_projected`] trims it).
+    /// Otherwise: base64 payload bytes, documents are ignored, and the current
+    /// batch is trimmed oldest first only as far as the high-water limits
+    /// require.
     native: bool,
 }
 
@@ -78,6 +79,14 @@ const NATIVE_LIMITS: Limits = Limits {
     low_bytes: LOW_WATER,
     min_chunk: CHUNK,
     native: true,
+};
+/// The native byte budget over projected sizes ([`plan_projected`]). Resizing
+/// never changes how many images there are: the count limit stays with the
+/// replay over the originals.
+const PROJECTED_LIMITS: Limits = Limits {
+    max_images: usize::MAX,
+    low_images: usize::MAX,
+    ..NATIVE_LIMITS
 };
 const WORKER_LIMITS: Limits = Limits {
     max_images: WORKER_IMAGE_COUNT,
@@ -157,9 +166,87 @@ pub(crate) fn plan_request(
     if limits.native {
         resource_prepass(messages)?;
     }
+    let replay = replay(messages, limits, 0, limits.native, |_, item| {
+        if limits.native {
+            serialized_size(item, MAX_ORIGINAL_BYTES)
+                .ok_or_else(|| "Original attachment exceeds resource limit".to_string())
+        } else {
+            Ok(base64_len(item))
+        }
+    })?;
+    Ok(replay.retention)
+}
+
+/// The native byte budget again, over what the images weigh once projected.
+///
+/// [`plan`] measures originals, and a resized image can weigh more than its
+/// original (a well-compressed 2380 px screenshot re-encodes larger at
+/// 2000 px). A history just under the budget could so exceed it on the wire,
+/// where the strict check failed that request and every later one.
+///
+/// `original` is the native replay's own result and `sizes[i]` the wire size
+/// of image occurrence `i` (read only from `original.retired` on). The images
+/// `original` kept are replayed with the same bytes and chunks, so between
+/// two retirements of the original replay this one is a pure function of an
+/// append-only history: it retires in chunks too, not once per request. When
+/// the original replay retires again, this one starts over behind it.
+///
+/// Never refuses: a batch that is over the budget by itself is trimmed oldest
+/// first. Documents are sent as they are and [`plan`] already made them fit,
+/// so the result always passes the strict check.
+pub(super) fn plan_projected(
+    messages: &[SharedMessage],
+    original: Retention,
+    sizes: &[usize],
+) -> Result<Retention, String> {
+    let replay = replay(
+        messages,
+        &PROJECTED_LIMITS,
+        original.retired,
+        false,
+        |occurrence, item| match occurrence.and_then(|i| sizes.get(i)) {
+            Some(size) => Ok(*size),
+            None => serialized_size(item, MAX_ORIGINAL_BYTES)
+                .ok_or_else(|| "Original attachment exceeds resource limit".to_string()),
+        },
+    )?;
+    // The original replay retired just now when the oldest image it had sent
+    // before is not the oldest one it keeps. The anchor belongs ahead of that
+    // older image then; otherwise this replay knows the later, exact one.
+    let frontier = if original.frontier == replay.first {
+        replay.retention.frontier
+    } else {
+        original.frontier
+    };
+    Ok(Retention {
+        retired: replay.retention.retired,
+        frontier,
+    })
+}
+
+struct Replay {
+    retention: Retention,
+    /// Position of the first image occurrence replayed (`skip`).
+    first: Option<(usize, usize)>,
+}
+
+/// The one replay behind every budget. The first `skip` image occurrences are
+/// already retired and take no part. `weigh` gives the bytes an item counts
+/// for: an image with its occurrence index, or (native only) a document with
+/// `None`. `refuse`: a batch that cannot fit by itself is an error; otherwise
+/// it is trimmed oldest first, only as far as the high-water limits require.
+fn replay(
+    messages: &[SharedMessage],
+    limits: &Limits,
+    skip: usize,
+    refuse: bool,
+    weigh: impl Fn(Option<usize>, &Value) -> Result<usize, String>,
+) -> Result<Replay, String> {
     // The previous request ended with the user batch before the response that
     // closes it: the last assistant message.
     let previous_end = messages.iter().rposition(|m| m["role"] == "assistant");
+    // `sizes`, `positions` and `retired` count from occurrence `skip`.
+    let mut seen = 0usize;
     let mut sizes: Vec<usize> = Vec::new();
     let mut positions: Vec<(usize, usize)> = Vec::new();
     let mut retired = 0;
@@ -177,18 +264,18 @@ pub(crate) fn plan_request(
         if let Some(blocks) = message["content"].as_array() {
             for (block_index, block) in blocks.iter().enumerate() {
                 media(std::slice::from_ref(block), &mut |item| {
-                    let bytes = if limits.native {
-                        serialized_size(item, MAX_ORIGINAL_BYTES)
-                            .ok_or("Original attachment exceeds resource limit")?
-                    } else {
-                        base64_len(item)
-                    };
                     if item["type"] == "image" {
+                        let occurrence = seen;
+                        seen += 1;
+                        if occurrence < skip {
+                            return Ok(());
+                        }
+                        let bytes = weigh(Some(occurrence), item)?;
                         sizes.push(bytes);
                         positions.push((index, block_index));
                         retained_bytes += bytes;
                     } else if limits.native {
-                        documents += bytes;
+                        documents += weigh(None, item)?;
                     }
                     Ok(())
                 })?;
@@ -209,7 +296,7 @@ pub(crate) fn plan_request(
             retired += 1;
         }
         if over(retired, retained_bytes, limits.max_images, limits.max_bytes) {
-            if limits.native {
+            if refuse {
                 return Err(PROTECTED.into());
             }
             while retired < sizes.len()
@@ -220,9 +307,12 @@ pub(crate) fn plan_request(
             }
         }
     }
-    Ok(Retention {
-        retired,
-        frontier: positions.get(previous_retired).copied(),
+    Ok(Replay {
+        retention: Retention {
+            retired: skip + retired,
+            frontier: positions.get(previous_retired).copied(),
+        },
+        first: positions.first().copied(),
     })
 }
 
@@ -297,8 +387,8 @@ pub(super) enum RoundImages {
     /// Nothing retired: send and estimate the history as is.
     Unchanged,
     /// Native budget: the native Anthropic transport replays it from the
-    /// ORIGINAL history itself (projection checks every original, retired
-    /// ones included), so the history is sent as is and only the context
+    /// ORIGINAL history itself, then once more over the projected sizes
+    /// ([`plan_projected`]), so the history is sent as is and only the context
     /// estimate counts this view.
     EstimateOnly(Vec<SharedMessage>),
     /// Worker and routed budgets: send and estimate this view. `frontier` is
@@ -618,6 +708,80 @@ mod tests {
             retiring >= 8 && refused >= 1,
             "oracle coverage: {retiring} retiring, {refused} refused"
         );
+    }
+
+    /// Serialized size of every image occurrence, in order.
+    fn image_sizes(messages: &[SharedMessage]) -> Vec<usize> {
+        let mut sizes = Vec::new();
+        for message in messages {
+            if let Some(blocks) = message["content"].as_array() {
+                media(blocks, &mut |item| {
+                    if item["type"] == "image" {
+                        sizes.push(serialized_size(item, usize::MAX).unwrap());
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            }
+        }
+        sizes
+    }
+
+    #[test]
+    fn the_projected_replay_is_the_native_one_over_other_sizes() {
+        // The originals are tiny (their own replay retires nothing by bytes);
+        // `weighty` is the same history with the projected sizes for real.
+        let tiny = image_pool(&[10, 11, 12]);
+        let real = image_pool(&[10, 1_500_000, 3_000_000]);
+        let mut retiring = 0;
+        for seed in 1..8 {
+            // Under 100 images: the count limit belongs to the original replay.
+            let light = random_history(&mut Lcg(seed), &tiny, 16);
+            let weighty = random_history(&mut Lcg(seed), &real, 16);
+            let (Ok(original), Ok(expected)) = (
+                plan_request(&light, Budget::Native),
+                plan_request(&weighty, Budget::Native),
+            ) else {
+                continue;
+            };
+            assert_eq!(original.retired, 0);
+            retiring += usize::from(expected.retired > 0);
+            let sizes = image_sizes(&weighty);
+            assert_eq!(plan_projected(&light, original, &sizes), Ok(expected));
+            // Sizes equal to the originals' change nothing.
+            assert_eq!(
+                plan_projected(&weighty, expected, &image_sizes(&weighty)),
+                Ok(expected)
+            );
+        }
+        assert!(retiring >= 3, "{retiring} retiring histories");
+    }
+
+    #[test]
+    fn a_new_original_retirement_keeps_the_older_anchor() {
+        // 100 images, then one more: the count limit retires 40 at this step.
+        let mut h: Vec<SharedMessage> = Vec::new();
+        for _ in 0..101 {
+            h.push(batch(1, 10));
+            h.push(Arc::new(json!({"role":"assistant","content":"ok"})));
+        }
+        h.pop();
+        let original = plan_request(&h, Budget::Native).unwrap();
+        assert_eq!((original.retired, original.frontier), (40, Some((0, 0))));
+        // The 61 kept ones weigh 400 kB each on the wire: more have to go, and
+        // the anchor stays ahead of the first image the last request sent.
+        let sizes = vec![400_000; 101];
+        let projected = plan_projected(&h, original, &sizes).unwrap();
+        assert!(projected.retired > 40);
+        assert_eq!(projected.frontier, Some((0, 0)));
+        // One exchange later the original replay stands still, and the anchor
+        // follows the projected one.
+        h.push(Arc::new(json!({"role":"assistant","content":"ok"})));
+        h.push(Arc::new(json!({"role":"user","content":"next"})));
+        let original = plan_request(&h, Budget::Native).unwrap();
+        let next = plan_projected(&h, original, &sizes).unwrap();
+        assert_eq!(next.retired, projected.retired);
+        assert_eq!(next.frontier, Some((2 * projected.retired, 0)));
     }
 
     #[test]

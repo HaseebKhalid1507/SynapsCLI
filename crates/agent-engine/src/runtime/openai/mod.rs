@@ -28,6 +28,12 @@ pub use types::{
 };
 pub use wire::StreamDecoder;
 
+#[cfg(test)]
+tokio::task_local! {
+    // Redirect both the endpoint and the broker together for stream-loop tests.
+    pub(super) static CODEX_TEST_ENDPOINT: String;
+}
+
 static EXTENSION_MANAGER: std::sync::RwLock<Option<Arc<tokio::sync::RwLock<ExtensionManager>>>> =
     std::sync::RwLock::new(None);
 
@@ -228,6 +234,7 @@ pub async fn try_route(
         cache,
         max_retries,
         codex_request_role,
+        stream::CodexEmptyPolicy::RequireOutput,
         tool_session_id,
         session_tool_set,
         None,
@@ -273,6 +280,7 @@ pub(crate) async fn try_route_with_memory_backend(
     cache: &crate::auth::TokenCache,
     max_retries: u32,
     codex_request_role: catalog::CodexRequestRole,
+    codex_empty_policy: stream::CodexEmptyPolicy,
     tool_session_id: Option<&crate::tools::activation::SessionId>,
     session_tool_set: Option<&crate::tools::activation::SharedSessionToolSet>,
     tool_context: Option<&crate::tools::TurnToolContext>,
@@ -396,6 +404,15 @@ pub(crate) async fn try_route_with_memory_backend(
                     "internal sync routing is unavailable for this streaming provider".into(),
                 ));
             }
+            #[cfg(test)]
+            let (cfg, broker) = match CODEX_TEST_ENDPOINT.try_with(Clone::clone) {
+                Ok(base_url) => (
+                    ProviderConfig { base_url, ..cfg },
+                    Arc::new(stream::send_retry_tests::TokenOnlyBroker)
+                        as Arc<dyn crate::auth::CredentialBroker>,
+                ),
+                Err(_) => (cfg, broker),
+            };
             Some(
                 stream::call_codex_stream_inner(
                     &cfg,
@@ -409,10 +426,12 @@ pub(crate) async fn try_route_with_memory_backend(
                     max_tokens,
                     reasoning_level,
                     codex_request_role,
+                    codex_empty_policy,
                     cancel,
                     // Codex transport rides out chatgpt.com edge bursts with the
                     // same persistent posture as Anthropic OAuth overloads (10
-                    // retries), not the generic three-attempt budget.
+                    // retries), not the generic three-attempt budget. Empty
+                    // completions have a separate, tighter ceiling within it.
                     stream::codex_retry_budget(max_retries),
                     trace,
                 )

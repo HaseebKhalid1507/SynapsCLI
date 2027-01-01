@@ -12,7 +12,9 @@
 //!   stale;
 //! - `partial_text` = the text the model has streamed so far in that
 //!   response (text only: unsigned thinking and unfinished tool calls are
-//!   never replayable).
+//!   never replayable);
+//! - `tools` = the names of the tools that response has called, which may
+//!   be running: written at once, so a crash leaves a note about them.
 //!
 //! Only the holder of the session lock writes a draft, and only the holder
 //! reads one back: a draft found when the holder loads the session means the
@@ -38,6 +40,10 @@ use serde::{Deserialize, Serialize};
 /// model's max output tokens; this only guards pathological streams).
 pub const TURN_DRAFT_MAX_TEXT_BYTES: usize = 1024 * 1024;
 
+/// Upper bound on the tool names a draft holds; with their length bound they
+/// fit the framing allowance of [`TURN_DRAFT_MAX_FILE_BYTES`].
+pub const TURN_DRAFT_MAX_TOOLS: usize = 16;
+
 /// Upper bound on a draft file read at load: the capped text JSON-escaped
 /// in the worst case (`\u00XX` = 6 bytes per input byte) plus framing. A
 /// larger file was not written by Synaps and is rejected unread.
@@ -50,6 +56,10 @@ pub struct TurnDraft {
     /// Text streamed so far in the in-flight response.
     #[serde(default)]
     pub partial_text: String,
+    /// Tools the in-flight response has called (names only), at most
+    /// [`TURN_DRAFT_MAX_TOOLS`]. Absent: none, or an older writer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
 }
 
 fn artifact(id: &str) -> String {
@@ -78,6 +88,13 @@ pub fn read_turn_draft(dir: &Path, id: &str) -> std::io::Result<Option<TurnDraft
 pub fn write_turn_draft(dir: &Path, id: &str, draft: &TurnDraft) -> std::io::Result<()> {
     let mut draft = draft.clone();
     truncate_on_char_boundary(&mut draft.partial_text, TURN_DRAFT_MAX_TEXT_BYTES);
+    draft.tools.truncate(TURN_DRAFT_MAX_TOOLS);
+    for tool in &mut draft.tools {
+        // The name comes from the model: the note calls an empty one unrecognised.
+        if !crate::core::host_note::is_plausible_tool_name(tool) {
+            tool.clear();
+        }
+    }
     let bytes = serde_json::to_vec(&draft).map_err(std::io::Error::other)?;
     write_artifact(dir, &artifact(id), &bytes)
 }
@@ -175,7 +192,25 @@ mod tests {
         TurnDraft {
             base_len,
             partial_text: text.into(),
+            tools: Vec::new(),
         }
+    }
+
+    #[test]
+    fn tools_are_kept_bounded_and_an_older_draft_has_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("sessions");
+        let mut d = draft(1, "x");
+        d.tools = vec!["bash".into(), "`rm`\n".into(), "a".repeat(5000)];
+        write_turn_draft(&dir, "s1", &d).unwrap();
+        assert_eq!(read_turn_draft(&dir, "s1").unwrap().unwrap().tools, ["bash", "", ""]);
+        // The largest draft is still one that is read back.
+        d.partial_text = "\u{1}".repeat(TURN_DRAFT_MAX_TEXT_BYTES);
+        d.tools = vec!["t".repeat(128); 100];
+        write_turn_draft(&dir, "s1", &d).unwrap();
+        assert_eq!(read_turn_draft(&dir, "s1").unwrap().unwrap().tools.len(), TURN_DRAFT_MAX_TOOLS);
+        let old: TurnDraft = serde_json::from_str(r#"{"base_len":1,"partial_text":"x"}"#).unwrap();
+        assert!(old.tools.is_empty());
     }
 
     #[test]

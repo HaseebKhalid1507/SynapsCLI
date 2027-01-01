@@ -1,13 +1,16 @@
 //! Anthropic-only outgoing image projection. The side rule is independent of
-//! image count. Original-batch count/byte retirement lives in image_retention.
-use super::attachments::MAX_IMAGE_BYTES;
+//! image count. Count/byte retirement lives in image_retention: over the
+//! originals before projection, and over the projected sizes here, since a
+//! resized image can weigh more than its original.
+use super::attachments::{serialized_size, MAX_HISTORY_ENCODED_BYTES, MAX_IMAGE_BYTES};
+use super::image_retention::{plan_projected, Retention, MAX_ORIGINAL_BYTES, OMITTED};
 use crate::SharedMessage;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use image::{io::Reader, GenericImageView, ImageEncoder, ImageFormat};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     io::{Cursor, Write},
     sync::{Arc, Mutex, OnceLock},
 };
@@ -20,8 +23,11 @@ const MAX_PIXELS: u64 = 16_000_000;
 const MAX_ALLOC: u64 = 128 * 1024 * 1024;
 const CACHE_BYTES: usize = 16 * 1024 * 1024;
 const CACHE_COUNT: usize = 16;
+/// Remembered projected sizes (about 60 bytes each).
+const SIZE_COUNT: usize = 4096;
 const INVALID: &str = "Image projection failed: corrupt or unsupported image; export a static PNG/JPEG at most 2000 pixels per side and reattach it";
 const RESOURCE: &str = "Image projection exceeds resource limits; export a static PNG/JPEG at most 2000 pixels per side and reattach it";
+const NEW_INPUT_OVER_BUDGET: &str = "The images in this message exceed the request budget once resized to at most 2000 pixels per side; attach fewer images at a time or export smaller ones";
 /// What a history image that cannot be sent leaves in its place.
 const UNSENDABLE: &str = "[Image omitted: it could not be sent within the image limits. Re-export it as a static PNG or JPEG at most 2000 pixels per side and attach or read it again if it is still needed.]";
 
@@ -85,10 +91,28 @@ struct Projection {
     note: String,
 }
 
+/// What a projected image puts on the wire in place of its original's data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Size {
+    data: usize,
+    mime: usize,
+}
+impl From<&Projection> for Size {
+    fn from(p: &Projection) -> Self {
+        Self {
+            data: p.data.len(),
+            mime: p.mime.len(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Cache {
     entries: VecDeque<([u8; 32], Arc<Projection>)>,
     bytes: usize,
+    /// Sizes outlive the evicted outputs: an image retired for its projected
+    /// size is weighed on every request, and must not be encoded for that.
+    sizes: HashMap<[u8; 32], Size>,
 }
 impl Cache {
     fn get(&self, key: &[u8; 32]) -> Option<Arc<Projection>> {
@@ -98,6 +122,10 @@ impl Cache {
             .map(|(_, v)| v.clone())
     }
     fn insert(&mut self, key: [u8; 32], value: Arc<Projection>) {
+        if self.sizes.len() >= SIZE_COUNT {
+            self.sizes.clear();
+        }
+        self.sizes.insert(key, Size::from(&*value));
         let size = value.data.len() + value.note.len();
         if size > CACHE_BYTES {
             return;
@@ -169,7 +197,47 @@ fn animated_png(bytes: &[u8]) -> bool {
     false
 }
 
+/// The wire form of one image.
+#[derive(Clone, Debug)]
+enum Projected {
+    /// Within the side limit: sent byte-identical.
+    Original,
+    /// Resized; the output is at hand.
+    Resized(Arc<Projection>),
+    /// Resized on an earlier request; the output was evicted.
+    Measured(Size),
+}
+
+impl Projected {
+    /// Serialized size of `block` as it is sent. JSON never escapes base64 or
+    /// a media type, so swapping them changes the size by their lengths alone.
+    fn wire_size(&self, block: &Value) -> usize {
+        // Preflight bounds every original; an unbounded one weighs too much.
+        let original = serialized_size(block, MAX_ORIGINAL_BYTES).unwrap_or(MAX_ORIGINAL_BYTES);
+        let size = match self {
+            Projected::Original => return original,
+            Projected::Resized(projection) => Size::from(&**projection),
+            Projected::Measured(size) => *size,
+        };
+        let len = |field: &str| block["source"][field].as_str().map_or(0, str::len);
+        (original + size.data + size.mime).saturating_sub(len("data") + len("media_type"))
+    }
+}
+
+/// [`project`] for its size: an image measured before is not encoded again.
+fn measure(block: &Value, cache: &Mutex<Cache>) -> Result<Projected, String> {
+    look_up(block, cache, true)
+}
+
 fn project(block: &Value, cache: &Mutex<Cache>) -> Result<Option<Arc<Projection>>, String> {
+    match look_up(block, cache, false)? {
+        Projected::Resized(projection) => Ok(Some(projection)),
+        _ => Ok(None),
+    }
+}
+
+/// `size_is_enough`: answer [`Projected::Measured`] rather than encode again.
+fn look_up(block: &Value, cache: &Mutex<Cache>, size_is_enough: bool) -> Result<Projected, String> {
     let source = &block["source"];
     let data = source["data"].as_str().ok_or(INVALID)?;
     let mime = source["media_type"].as_str().ok_or(INVALID)?;
@@ -185,8 +253,14 @@ fn project(block: &Value, cache: &Mutex<Cache>) -> Result<Option<Arc<Projection>
     hash.update([0]);
     hash.update(data.as_bytes());
     let key: [u8; 32] = hash.finalize().into();
-    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        return Ok(Some(hit));
+    {
+        let cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = cache.get(&key) {
+            return Ok(Projected::Resized(hit));
+        }
+        if let Some(size) = cache.sizes.get(&key).filter(|_| size_is_enough) {
+            return Ok(Projected::Measured(*size));
+        }
     }
     let bytes = STANDARD.decode(data).map_err(|_| INVALID)?;
     if bytes.len() > MAX_IMAGE_BYTES {
@@ -207,7 +281,7 @@ fn project(block: &Value, cache: &Mutex<Cache>) -> Result<Option<Arc<Projection>
     // Preserve preexisting structural validation for small originals; do not
     // decode their pixels, even if corrupt data may later be rejected upstream.
     if w.max(h) <= MAX_SIDE {
-        return Ok(None);
+        return Ok(Projected::Original);
     }
     if u64::from(w) * u64::from(h) > MAX_PIXELS {
         return Err(RESOURCE.into());
@@ -251,66 +325,127 @@ fn project(block: &Value, cache: &Mutex<Cache>) -> Result<Option<Arc<Projection>
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(key, value.clone());
-    Ok(Some(value))
+    Ok(Projected::Resized(value))
 }
 
-#[cfg(test)]
-fn enforce(messages: &mut [SharedMessage], cache: &Mutex<Cache>) -> Result<usize, String> {
-    enforce_with_retirement(messages, 0, cache)
+/// One image occurrence: its wire form, or the note that replaces it.
+type Outcome = Result<Projected, &'static str>;
+
+/// Every image the original replay kept, as it would be sent, and what each
+/// occurrence weighs on the wire.
+fn measure_kept(
+    messages: &[SharedMessage],
+    slots: &[Slot],
+    retired: usize,
+    new_input: impl Fn(Slot) -> bool,
+    cache: &Mutex<Cache>,
+) -> Result<(Vec<Outcome>, Vec<usize>), String> {
+    let mut kept = Vec::with_capacity(slots.len());
+    let mut sizes = Vec::with_capacity(slots.len());
+    // Outputs are held for sending, but never more than one request can carry:
+    // what is sent is always the newest images, so past the budget the oldest
+    // output is dropped and only its size stays.
+    let (mut held, mut oldest) = (0usize, 0usize);
+    for (occurrence, &slot) in slots.iter().enumerate() {
+        // A retired image is not projected: its output would be discarded, and
+        // its error would fail every request that no longer sends it.
+        if occurrence < retired {
+            kept.push(Err(OMITTED));
+            sizes.push(0);
+            continue;
+        }
+        let block = block_at(messages, slot);
+        match measure(block, cache) {
+            // New input that cannot be sent is refused, as before.
+            Err(error) if new_input(slot) => return Err(error),
+            // A history image that cannot be sent never fails the request.
+            Err(_) => {
+                kept.push(Err(UNSENDABLE));
+                sizes.push(0);
+            }
+            Ok(projected) => {
+                sizes.push(projected.wire_size(block));
+                if let Projected::Resized(projection) = &projected {
+                    held += projection.data.len();
+                }
+                kept.push(Ok(projected));
+            }
+        }
+        while held > MAX_HISTORY_ENCODED_BYTES {
+            if let Ok(Projected::Resized(projection)) = &kept[oldest] {
+                let size = Size::from(&**projection);
+                held -= size.data;
+                kept[oldest] = Ok(Projected::Measured(size));
+            }
+            oldest += 1;
+        }
+    }
+    Ok((kept, sizes))
 }
 
+/// Project the images `original` (the replay over the originals) kept, retire
+/// what no longer fits at the projected sizes, and rewrite `messages` as they
+/// are sent. Returns the retention that was applied.
 fn enforce_with_retirement(
     messages: &mut [SharedMessage],
-    retired_count: usize,
+    original: Retention,
     cache: &Mutex<Cache>,
-) -> Result<usize, String> {
+) -> Result<Retention, String> {
     let slots = image_slots(messages);
     // New input: the top-level images of a newest user message, the person's
     // own attachments. Media in a tool_result is never new input.
-    let new_input = messages
+    let newest = messages
         .len()
         .checked_sub(1)
         .filter(|&m| messages[m]["role"] == "user");
+    let new_input = |slot: Slot| slot.inner.is_none() && Some(slot.msg) == newest;
+    let (mut kept, sizes) = measure_kept(messages, &slots, original.retired, new_input, cache)?;
+    let retention = plan_projected(messages, original, &sizes)?;
+    if retention.retired > original.retired {
+        let over = original.retired..retention.retired;
+        // The person's own attachments are refused, never dropped silently.
+        if slots[over.clone()].iter().any(|&slot| new_input(slot)) {
+            return Err(NEW_INPUT_OVER_BUDGET.into());
+        }
+        tracing::debug!(
+            originals = original.retired,
+            retired = retention.retired,
+            "projected image sizes exceed the request budget: older images retired"
+        );
+        kept[over].fill(Err(OMITTED));
+    }
     // Reverse order keeps original slot indices valid when adding adjacent text.
-    for (occurrence, &slot) in slots.iter().enumerate().rev() {
-        // A retired image is not projected: its output would be discarded, and
-        // its error would fail every request that no longer sends it.
-        let projected = if occurrence < retired_count {
-            Err(super::image_retention::OMITTED)
-        } else {
-            match project(block_at(messages, slot), cache) {
-                // New input that cannot be sent is refused, as before.
-                Err(error) if slot.inner.is_none() && Some(slot.msg) == new_input => {
-                    return Err(error)
-                }
-                // A history image that cannot be sent never fails the request.
-                projected => projected.map_err(|_| UNSENDABLE),
-            }
+    for (&slot, kept) in slots.iter().zip(&kept).rev() {
+        let projection = match kept {
+            Ok(Projected::Original) => continue,
+            Ok(Projected::Resized(projection)) => Ok(projection.clone()),
+            // Evicted since it was measured: encode it again (deterministic).
+            Ok(Projected::Measured(_)) => match project(block_at(messages, slot), cache)? {
+                Some(projection) => Ok(projection),
+                None => continue,
+            },
+            Err(note) => Err(*note),
         };
-        if !matches!(projected, Ok(None)) {
-            let message = Arc::make_mut(&mut messages[slot.msg]);
-            let (blocks, index) = match slot.inner {
-                Some(inner) => (
-                    message["content"][slot.block]["content"]
-                        .as_array_mut()
-                        .unwrap(),
-                    inner,
-                ),
-                None => (message["content"].as_array_mut().unwrap(), slot.block),
-            };
-            let projected = match projected {
-                Ok(projected) => projected.unwrap(),
-                Err(note) => {
-                    blocks[index] = json!({"type": "text", "text": note});
-                    continue;
-                }
-            };
-            blocks[index]["source"]["data"] = Value::String(projected.data.clone());
-            blocks[index]["source"]["media_type"] = Value::String(projected.mime.into());
-            blocks.insert(index + 1, json!({"type": "text", "text": projected.note}));
+        let message = Arc::make_mut(&mut messages[slot.msg]);
+        let (blocks, index) = match slot.inner {
+            Some(inner) => (
+                message["content"][slot.block]["content"]
+                    .as_array_mut()
+                    .unwrap(),
+                inner,
+            ),
+            None => (message["content"].as_array_mut().unwrap(), slot.block),
+        };
+        match projection {
+            Ok(projection) => {
+                blocks[index]["source"]["data"] = Value::String(projection.data.clone());
+                blocks[index]["source"]["media_type"] = Value::String(projection.mime.into());
+                blocks.insert(index + 1, json!({"type": "text", "text": projection.note}));
+            }
+            Err(note) => blocks[index] = json!({"type": "text", "text": note}),
         }
     }
-    Ok(retired_count)
+    Ok(retention)
 }
 
 /// A query job's projection does not wait for the decoder: with the permit
@@ -345,13 +480,17 @@ pub async fn hold_gate_for_tests() -> tokio::sync::OwnedSemaphorePermit {
 /// Acquire before spawn, then MOVE the permit inside blocking work. Cancellation
 /// of the async waiter cannot admit another decoder while this one still runs.
 /// Only projected bytes/metadata survive in the process-wide bounded memo cache.
+///
+/// `original` is the native replay over the originals; the result is what was
+/// applied, with the projected sizes counted: it always passes the strict
+/// check on the outgoing history.
 pub(super) async fn enforce_image_limits(
     messages: &mut [SharedMessage],
-    retired_count: usize,
-) -> Result<usize, String> {
+    original: Retention,
+) -> Result<Retention, String> {
     static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
     if image_slots(messages).is_empty() {
-        return Ok(0);
+        return Ok(original);
     }
     let permit = if NONBLOCKING.try_with(|n| *n).unwrap_or(false) {
         Arc::clone(gate())
@@ -364,17 +503,17 @@ pub(super) async fn enforce_image_limits(
             .map_err(|_| RESOURCE)?
     };
     let mut outgoing = messages.to_vec();
-    let (outgoing, omitted) = blocking_with_permit(permit, move || {
-        let omitted = enforce_with_retirement(
+    let (outgoing, retention) = blocking_with_permit(permit, move || {
+        let retention = enforce_with_retirement(
             &mut outgoing,
-            retired_count,
+            original,
             CACHE.get_or_init(|| Mutex::new(Cache::default())),
         )?;
-        Ok::<_, String>((outgoing, omitted))
+        Ok::<_, String>((outgoing, retention))
     })
     .await?;
     messages.clone_from_slice(&outgoing);
-    Ok(omitted)
+    Ok(retention)
 }
 
 async fn blocking_with_permit<T: Send + 'static>(
@@ -416,6 +555,21 @@ mod tests {
     fn cache() -> Mutex<Cache> {
         Mutex::new(Cache::default())
     }
+    /// A replay over the originals that retired `retired` images.
+    fn already(retired: usize) -> Retention {
+        Retention {
+            retired,
+            frontier: None,
+        }
+    }
+    fn enforce(messages: &mut [SharedMessage], cache: &Mutex<Cache>) -> Result<usize, String> {
+        enforce_with_retirement(messages, already(0), cache).map(|r| r.retired)
+    }
+    async fn limit(messages: &mut [SharedMessage], retired: usize) -> Result<usize, String> {
+        enforce_image_limits(messages, already(retired))
+            .await
+            .map(|r| r.retired)
+    }
     /// The exact words a history image that cannot be sent leaves.
     const NOTE: &str = "[Image omitted: it could not be sent within the image limits. Re-export it as a static PNG or JPEG at most 2000 pixels per side and attach or read it again if it is still needed.]";
     const MODEL: &str = "anthropic/claude-sonnet-4-6";
@@ -445,7 +599,7 @@ mod tests {
         let mut previous: Vec<SharedMessage> = Vec::new();
         for n in [1, 20, 21, 22] {
             let mut outgoing = original[..n].to_vec();
-            assert_eq!(enforce_image_limits(&mut outgoing, 0).await.unwrap(), 0);
+            assert_eq!(limit(&mut outgoing, 0).await.unwrap(), 0);
             assert_eq!(&outgoing[..previous.len()], previous.as_slice());
             assert_eq!(outgoing[0]["content"][0]["tool_use_id"], "t0");
             assert_eq!(outgoing[0]["content"][0]["is_error"], false);
@@ -655,10 +809,7 @@ mod tests {
                 let retired = super::super::image_retention::plan(&original).unwrap();
                 assert_eq!(retired, if n == 101 { 40 } else { 0 });
                 let mut outgoing = original.clone();
-                assert_eq!(
-                    enforce_image_limits(&mut outgoing, retired).await,
-                    Ok(retired)
-                );
+                assert_eq!(limit(&mut outgoing, retired).await, Ok(retired));
                 // Retired: OMITTED, never projected. Otherwise the note.
                 let note = if n == 101 {
                     super::super::image_retention::OMITTED
@@ -677,10 +828,7 @@ mod tests {
         let original = history(101, &large);
         let mut outgoing = original.clone();
         let retired = super::super::image_retention::plan(&original).unwrap();
-        assert_eq!(
-            enforce_image_limits(&mut outgoing, retired).await.unwrap(),
-            40
-        );
+        assert_eq!(limit(&mut outgoing, retired).await.unwrap(), 40);
         for message in &outgoing[..40] {
             let content = message["content"][0]["content"].as_array().unwrap();
             assert_eq!(content.len(), 2); // no resize note for retired images
@@ -725,7 +873,7 @@ mod tests {
                 .find("HelperMethods::wire_tool_references(&mut cleaned_messages")
                 .unwrap();
             let project = source
-                .find("image_limits::enforce_image_limits(&mut cleaned_messages, retired_count)")
+                .find("image_limits::enforce_image_limits(&mut cleaned_messages, retention)")
                 .unwrap();
             let check = source
                 .find("attachments::validate_messages(model, &cleaned_messages)")
@@ -756,14 +904,14 @@ mod tests {
         let mut outgoing = history(1, &img);
         let r = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            without_waiting(enforce_image_limits(&mut outgoing, 0)),
+            without_waiting(limit(&mut outgoing, 0)),
         )
         .await
         .expect("never waits");
         assert_eq!(r, Err(IMAGE_GATE_BUSY.to_string()));
         let turn = tokio::spawn(async move {
             let mut outgoing = history(1, &img);
-            enforce_image_limits(&mut outgoing, 0).await
+            limit(&mut outgoing, 0).await
         });
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert!(!turn.is_finished(), "a turn waits for the permit");
@@ -861,7 +1009,7 @@ mod tests {
             let retired = super::super::image_retention::plan(&original).unwrap();
             assert_eq!(retired, 0);
             let mut outgoing = original.clone();
-            assert_eq!(enforce_image_limits(&mut outgoing, retired).await, Ok(0));
+            assert_eq!(limit(&mut outgoing, retired).await, Ok(0));
             let note = json!({"type": "text", "text": NOTE});
             assert_eq!(outgoing[0]["content"][1], note);
             assert_eq!(outgoing[2]["content"][0]["content"][1], note);
@@ -885,15 +1033,12 @@ mod tests {
             {"type": "text", "text": "look"}, bad.clone()]})));
         super::super::attachments::validate_history_for_request(MODEL, &original).unwrap();
         let mut outgoing = original.clone();
-        assert_eq!(
-            enforce_image_limits(&mut outgoing, 0).await,
-            Err(RESOURCE.to_string())
-        );
+        assert_eq!(limit(&mut outgoing, 0).await, Err(RESOURCE.to_string()));
         assert_eq!(outgoing, original);
         // A tool result is never new input, even as the newest message.
         let mut outgoing = vec![text_message("user", "read it")];
         outgoing.extend(history(1, &bad));
-        assert_eq!(enforce_image_limits(&mut outgoing, 0).await, Ok(0));
+        assert_eq!(limit(&mut outgoing, 0).await, Ok(0));
         assert_eq!(outgoing[1]["content"][0]["content"][1]["text"], NOTE);
     }
 
@@ -906,7 +1051,10 @@ mod tests {
         assert_eq!(retired, 40);
         let c = cache();
         let mut outgoing = original.clone();
-        assert_eq!(enforce_with_retirement(&mut outgoing, retired, &c), Ok(40));
+        assert_eq!(
+            enforce_with_retirement(&mut outgoing, already(retired), &c),
+            Ok(already(40))
+        );
         for message in &outgoing[..2] {
             assert_eq!(
                 message["content"][0]["content"][1]["text"],
@@ -921,13 +1069,19 @@ mod tests {
     /// every 4, which deflate matches, so the source is small; after the
     /// 2000 px resize no nearby rows match, and as RGBA it exceeds the cap.
     fn opaque_2048_png() -> Value {
+        repeated_rows_png(2048, 3)
+    }
+
+    /// 2048 px wide, every 4 rows repeated, `bits` of noise per sample.
+    fn repeated_rows_png(height: u32, bits: u32) -> Value {
         let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let base = if bits < 8 { 96 } else { 0 };
         let rows: Vec<u8> = (0..4 * 2048 * 3)
             .map(|_| {
                 seed = seed
                     .wrapping_mul(6_364_136_223_846_793_005)
                     .wrapping_add(1_442_695_040_888_963_407);
-                96 + (seed >> 61) as u8
+                base + (seed >> (64 - bits)) as u8
             })
             .collect();
         let mut png = Vec::new();
@@ -936,7 +1090,12 @@ mod tests {
             image::codecs::png::CompressionType::Default,
             image::codecs::png::FilterType::Adaptive,
         )
-        .write_image(&rows.repeat(512), 2048, 2048, image::ColorType::Rgb8)
+        .write_image(
+            &rows.repeat(height as usize / 4),
+            2048,
+            height,
+            image::ColorType::Rgb8,
+        )
         .unwrap();
         assert!(png.len() < MAX_IMAGE_BYTES);
         json!({"type": "image", "source": {"type": "base64", "media_type": "image/png",
@@ -968,5 +1127,186 @@ mod tests {
         let rgb = encode(&image::DynamicImage::new_rgb8(2, 2), false, MAX_IMAGE_BYTES).unwrap();
         let rgb = image::load_from_memory(&rgb).unwrap();
         assert_eq!(rgb.color(), image::ColorType::Rgb8);
+    }
+
+    // ─── Projected sizes over the request budget ─────────────────────────
+
+    /// About 100 kB, and megabytes once resized: 2000x585 RGB is noise that
+    /// deflate cannot shrink, and always fits the per-image cap as PNG.
+    fn grows_when_resized() -> Value {
+        repeated_rows_png(600, 8)
+    }
+    /// The originals' replay, as the transport runs it before projection.
+    fn native(messages: &[SharedMessage]) -> Retention {
+        use super::super::image_retention::{plan_request, Budget};
+        plan_request(messages, Budget::Native).unwrap()
+    }
+    /// Projection as the transport runs it, strict wire check included.
+    fn send(
+        messages: &[SharedMessage],
+        cache: &Mutex<Cache>,
+    ) -> Result<(Vec<SharedMessage>, Retention), String> {
+        super::super::attachments::validate_history_for_request(MODEL, messages)?;
+        let mut outgoing = messages.to_vec();
+        let retention = enforce_with_retirement(&mut outgoing, native(messages), cache)?;
+        super::super::attachments::validate_messages(MODEL, &outgoing)?;
+        Ok((outgoing, retention))
+    }
+    /// A tool loop: each round reads one image. Image `i` is in message `2 + 2i`.
+    fn read_loop(images: &[Value]) -> Vec<SharedMessage> {
+        let mut messages = vec![text_message("user", "go")];
+        for (i, img) in images.iter().enumerate() {
+            messages.push(Arc::new(json!({"role": "assistant", "content": [
+                {"type": "tool_use", "id": format!("t{i}"), "name": "read", "input": {}}]})));
+            messages.push(Arc::new(json!({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": format!("t{i}"), "content": [img]}]})));
+        }
+        messages
+    }
+    fn sent_images(messages: &[SharedMessage]) -> usize {
+        image_slots(messages).len()
+    }
+
+    #[test]
+    fn wire_size_is_exactly_what_the_strict_check_counts() {
+        let c = cache();
+        for img in [
+            grows_when_resized(),
+            fixture(2001, 40, false),
+            fixture(2001, 40, true),
+            fixture(20, 20, false),
+        ] {
+            let mut messages = history(1, &img);
+            let measured = measure(&img, &c).unwrap();
+            assert_eq!(enforce(&mut messages, &c), Ok(0));
+            let sent = &messages[0]["content"][0]["content"][1];
+            assert_eq!(
+                measured.wire_size(&img),
+                serde_json::to_string(sent).unwrap().len()
+            );
+            // The same from the size alone, once the output is evicted.
+            c.lock().unwrap().entries.clear();
+            let again = measure(&img, &c).unwrap();
+            assert_eq!(again.wire_size(&img), measured.wire_size(&img));
+        }
+    }
+
+    /// 2026-12-26: 14 screenshots, 20.6 MB of originals (under the 20 MiB
+    /// budget), two of them wider than 2000 px. Resized, they weighed more, the
+    /// strict check failed the request, and so every later one.
+    #[test]
+    fn resized_images_over_the_budget_retire_older_ones_in_chunks() {
+        let c = cache();
+        let img = grows_when_resized();
+        let original = serialized_size(&img, usize::MAX).unwrap();
+        let projected = measure(&img, &c).unwrap().wire_size(&img);
+        assert!(projected > 4 * original, "{original} -> {projected}");
+        let fit = MAX_HISTORY_ENCODED_BYTES / projected;
+        let rounds = 3 * fit + 2;
+        assert!(rounds * original < MAX_HISTORY_ENCODED_BYTES);
+        let full = read_loop(&vec![img; rounds]);
+        let (mut previous, mut last): (Vec<SharedMessage>, usize) = (Vec::new(), 0);
+        let mut retirements = 0;
+        for round in 1..=rounds {
+            let messages = &full[..1 + 2 * round];
+            // By their originals, nothing would ever be retired.
+            assert_eq!(native(messages).retired, 0);
+            let (outgoing, retention) = send(messages, &c).unwrap();
+            assert_eq!(sent_images(&outgoing), round - retention.retired);
+            assert!(retention.retired >= last, "monotonic");
+            assert!(retention.retired < round, "the newest image is always sent");
+            // Ahead of the oldest image the previous request sent, nothing
+            // changed: that is where the transport puts its cache anchor.
+            let frontier = retention.frontier.unwrap();
+            assert_eq!(frontier, (2 + 2 * last, 0));
+            let unchanged = frontier.0.min(previous.len());
+            assert!(outgoing[..unchanged] == previous[..unchanged]);
+            if retention.retired == last {
+                // No retirement: the previous request is a prefix of this one.
+                assert!(outgoing[..previous.len()] == previous[..]);
+            } else {
+                retirements += 1;
+                assert_eq!(
+                    outgoing[2]["content"][0]["content"][0]["text"],
+                    super::super::image_retention::OMITTED
+                );
+            }
+            (previous, last) = (outgoing, retention.retired);
+        }
+        // One retirement per full budget, not one per new image.
+        assert_eq!(retirements, 3);
+        // Durable history keeps every original.
+        assert_eq!(sent_images(&full), rounds);
+    }
+
+    #[test]
+    fn an_oversized_batch_of_tool_images_is_trimmed_not_failed() {
+        let c = cache();
+        let img = grows_when_resized();
+        let fit = MAX_HISTORY_ENCODED_BYTES / measure(&img, &c).unwrap().wire_size(&img);
+        assert!(fit < 8);
+        let results = (0..8).map(
+            |i| json!({"type": "tool_result", "tool_use_id": format!("t{i}"), "content": [img]}),
+        );
+        let messages = vec![Arc::new(
+            json!({"role": "user", "content": results.collect::<Vec<_>>()}),
+        )];
+        let (outgoing, retention) = send(&messages, &c).unwrap();
+        assert_eq!(retention.retired, 8 - fit);
+        assert_eq!(sent_images(&outgoing), fit);
+        let results = outgoing[0]["content"].as_array().unwrap();
+        for (i, result) in results.iter().enumerate() {
+            assert_eq!(result["tool_use_id"], format!("t{i}"));
+            assert_eq!(result["content"][0]["type"] == "text", i < 8 - fit);
+        }
+    }
+
+    #[test]
+    fn a_refused_attachment_batch_does_not_fail_the_next_message() {
+        let c = cache();
+        let img = grows_when_resized();
+        let mut messages = vec![Arc::new(json!({"role": "user", "content": vec![img; 8]}))];
+        // The person's own attachments are refused, not dropped behind a note.
+        let refused = send(&messages, &c).map(|(_, retention)| retention);
+        assert_eq!(refused, Err(NEW_INPUT_OVER_BUDGET.to_string()));
+        // Still in the history when they write again: that must go through.
+        messages.push(text_message("user", "yo"));
+        let (outgoing, retention) = send(&messages, &c).unwrap();
+        assert!(retention.retired > 0 && retention.retired < 8);
+        assert_eq!(sent_images(&outgoing), 8 - retention.retired);
+    }
+
+    #[test]
+    fn images_retired_by_their_projected_size_are_not_encoded_again() {
+        let c = cache();
+        let large = grows_when_resized();
+        let fit = MAX_HISTORY_ENCODED_BYTES / measure(&large, &c).unwrap().wire_size(&large);
+        // The oldest image is one of a kind, and retired by the large ones.
+        let mut images = vec![fixture(2001, 2, false)];
+        images.extend(vec![large; fit + 1]);
+        let messages = read_loop(&images);
+        let (first, retention) = send(&messages, &c).unwrap();
+        assert!(retention.retired >= 1);
+        c.lock().unwrap().entries.clear();
+        let (again, _) = send(&messages, &c).unwrap();
+        assert!(first == again);
+        // Only the large image was needed, so only it was encoded.
+        assert_eq!(c.lock().unwrap().entries.len(), 1);
+        assert_eq!(c.lock().unwrap().sizes.len(), 2);
+    }
+
+    #[test]
+    fn remembered_sizes_are_bounded() {
+        let mut c = Cache::default();
+        let value = project(&fixture(2001, 2, false), &cache())
+            .unwrap()
+            .unwrap();
+        for i in 0..SIZE_COUNT + 1 {
+            let mut key = [0; 32];
+            key[..8].copy_from_slice(&i.to_le_bytes());
+            c.insert(key, value.clone());
+            assert!(c.sizes.len() <= SIZE_COUNT);
+        }
+        assert_eq!(c.entries.len(), CACHE_COUNT);
     }
 }
