@@ -136,6 +136,19 @@ pub fn humanize_proxy_status_error(
     label: Option<&str>,
 ) -> Option<String> {
     let label = label.and_then(|l| VETTED_PROXY_ERROR_TYPES.iter().find(|t| **t == l).copied());
+    // xAI's error bodies carry no class we know; the status is the answer.
+    if provider == "xai-auth" && label.is_none() {
+        return match status {
+            404 => Some(format!(
+                "{provider}: model not found (HTTP 404). It doesn't exist, or your xAI account has no access to it. \
+                 Pick another with /model."
+            )),
+            429 => Some(format!(
+                "{provider}: rate limited (HTTP 429). This may also be your plan's usage limit. Wait and try again, or switch models with /model."
+            )),
+            _ => None,
+        };
+    }
     match (status, label?) {
         (403, "access_terminated_error") => {
             let mut msg = format!(
@@ -423,6 +436,19 @@ mod tests {
         assert!(q1.contains("quota exhausted"), "got: {q1}");
         assert_eq!(q1, q2);
         assert_ne!(rl, q1);
+    }
+
+    #[test]
+    fn xai_statuses_without_a_class_are_still_explained() {
+        let missing = humanize_proxy_status_error("xai-auth", 404, None).unwrap();
+        assert!(missing.contains("no access") && missing.contains("/model"), "{missing}");
+        let limit = humanize_proxy_status_error("xai-auth", 429, None).unwrap();
+        assert!(limit.starts_with("xai-auth: rate limited (HTTP 429). "), "{limit}");
+        // A label that isn't ours is never repeated.
+        let odd = humanize_proxy_status_error("xai-auth", 404, Some("team 1234")).unwrap();
+        assert_eq!(odd, missing);
+        assert_eq!(humanize_proxy_status_error("xai-auth", 500, None), None);
+        assert_eq!(humanize_proxy_status_error("groq", 404, None), None);
     }
 
     #[test]

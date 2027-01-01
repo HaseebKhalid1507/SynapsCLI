@@ -30,7 +30,7 @@ use agent_core::reasoning::ReasoningLevel;
 use serde::Deserialize;
 
 use super::{
-    capability_cache, CatalogModel, CatalogProviderKind, CatalogSource, Modality, PricingSummary,
+    capability_cache, valid_server_model_id, CatalogModel, CatalogProviderKind, CatalogSource, Modality, PricingSummary,
     ReasoningSupport,
 };
 
@@ -59,18 +59,6 @@ pub fn muse_static_model(id: &str) -> Option<&'static MuseModelDescriptor> {
     MUSE_TEXT_MODELS.iter().find(|model| model.id == id)
 }
 
-/// Conservative id shape for live rows: lowercase ascii alnum plus `.-_`,
-/// starting alphanumeric, bounded length. Anything else is dropped.
-fn valid_muse_id(id: &str) -> bool {
-    let bytes = id.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= 128
-        && bytes[0].is_ascii_alphanumeric()
-        && bytes.iter().all(|b| {
-            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_')
-        })
-}
-
 /// Serializes tests that replace the process-global `muse/*` cache rows
 /// (`capability_cache::replace_provider` is provider-wide, so concurrent
 /// tests would clobber each other's live rows).
@@ -88,7 +76,7 @@ pub(crate) fn test_cache_guard() -> std::sync::MutexGuard<'static, ()> {
 /// shape only. Existence is Meta's decision (a typo surfaces as an upstream
 /// error on the first turn, exactly like other server-catalog providers).
 pub fn muse_routable_id(id: &str) -> bool {
-    valid_muse_id(id)
+    valid_server_model_id(id)
 }
 
 /// True when `id` is KNOWN: a static seed, or an exact row the live Muse
@@ -320,7 +308,7 @@ pub fn parse_muse_catalog_models(body: &str) -> Result<Vec<CatalogModel>, String
         if row.visibility.as_deref() == Some("hidden")
             || meta.is_hidden == Some(true)
             || !text_output
-            || !valid_muse_id(&row.id)
+            || !valid_server_model_id(&row.id)
         {
             continue;
         }
@@ -611,10 +599,10 @@ mod tests {
     #[test]
     fn id_shape_guard() {
         for ok in ["muse-wonder-1.0", "muse_spark.1", "a"] {
-            assert!(valid_muse_id(ok), "{ok}");
+            assert!(valid_server_model_id(ok), "{ok}");
         }
         for bad in ["", "Muse", "-x", "a/b", "a b", "../x", &"a".repeat(129)] {
-            assert!(!valid_muse_id(bad), "{bad}");
+            assert!(!valid_server_model_id(bad), "{bad}");
         }
     }
 }

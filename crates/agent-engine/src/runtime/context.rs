@@ -84,6 +84,13 @@ pub const MIN_COMPACTION_MESSAGES: usize = 4;
 /// compaction every turn.
 pub const IMAGE_TOKEN_ESTIMATE: u64 = 1_600;
 
+/// Base64 characters of a PDF per estimated token. A PDF's size says little
+/// about its tokens (scans are large, text is small), so this is a rough
+/// guess for the one request before the provider's own count takes over
+/// ([`UsageAnchor`]). Charged as text, a 1 MB PDF would read as over 500,000
+/// tokens and never be sent.
+const PDF_BASE64_CHARS_PER_TOKEN: u64 = 40;
+
 /// Provider-side per-message framing charge (role tags, message boundaries)
 /// on top of the serialized content itself.
 const PER_MESSAGE_FRAMING_TOKENS: u64 = 4;
@@ -456,11 +463,11 @@ pub(crate) fn estimate_history(messages: &[SharedMessage]) -> u64 {
 }
 
 /// One message as it goes on the wire: without its host-only `_synaps_*`
-/// keys (stripped before every provider request). Messages without base64
-/// images or reasoning blocks are charged on their serialized form; the
-/// others block by block, images at [`IMAGE_TOKEN_ESTIMATE`] and reasoning
-/// by [`estimate_reasoning_block`]. Nested `tool_result.content[]` images
-/// are charged flat too.
+/// keys (stripped before every provider request). Messages without inline
+/// images, PDFs or reasoning blocks are charged on their serialized form; the
+/// others block by block, media by [`media_tokens`] and reasoning by
+/// [`estimate_reasoning_block`]. Media nested in `tool_result.content[]` is
+/// charged the same.
 fn estimate_message(estimator: &TokenEstimator, msg: &Value) -> u64 {
     let wire = super::continuation::WireMessage(msg);
     let Some(blocks) = msg["content"].as_array() else {
@@ -469,18 +476,18 @@ fn estimate_message(estimator: &TokenEstimator, msg: &Value) -> u64 {
     // Zero drift for messages without images or reasoning: charge exactly
     // as before.
     if !blocks.iter().any(|b| {
-        is_base64_image(b)
+        media_tokens(b).is_some()
             || is_reasoning_block(b)
             || b["content"]
                 .as_array()
-                .is_some_and(|a| a.iter().any(is_base64_image))
+                .is_some_and(|a| a.iter().any(|b| media_tokens(b).is_some()))
     }) {
         return estimate_serialized(estimator, &wire);
     }
     let mut total = 0u64;
     for block in blocks {
-        if is_base64_image(block) {
-            total += IMAGE_TOKEN_ESTIMATE;
+        if let Some(tokens) = media_tokens(block) {
+            total += tokens;
             continue;
         }
         if is_reasoning_block(block) {
@@ -491,11 +498,7 @@ fn estimate_message(estimator: &TokenEstimator, msg: &Value) -> u64 {
             if let Some(inner) = block["content"].as_array() {
                 total += 8; // wrapper keys: type, tool_use_id
                 for b in inner {
-                    total += if is_base64_image(b) {
-                        IMAGE_TOKEN_ESTIMATE
-                    } else {
-                        estimate_serialized(estimator, b)
-                    };
+                    total += media_tokens(b).unwrap_or_else(|| estimate_serialized(estimator, b));
                 }
                 continue;
             }
@@ -543,8 +546,20 @@ fn estimate_reasoning_block(estimator: &TokenEstimator, block: &Value) -> u64 {
     text.max(opaque) + REASONING_BLOCK_FRAMING_TOKENS
 }
 
-fn is_base64_image(b: &Value) -> bool {
-    b["type"] == "image" && b["source"]["type"] == "base64"
+/// The charge of an inline picture or PDF; `None` for any other block.
+fn media_tokens(b: &Value) -> Option<u64> {
+    if b["source"]["type"] != "base64" {
+        return None;
+    }
+    match b["type"].as_str()? {
+        "image" => Some(IMAGE_TOKEN_ESTIMATE),
+        // At least one page, which the provider may read as a picture too.
+        "document" => {
+            let chars = b["source"]["data"].as_str().map_or(0, str::len) as u64;
+            Some((chars / PDF_BASE64_CHARS_PER_TOKEN).max(IMAGE_TOKEN_ESTIMATE))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -677,6 +692,23 @@ mod tests {
             {"type": "text", "text": "a".repeat(2_500)},
         ]}))]);
         assert!((1_100..1_130).contains(&mixed), "{mixed}");
+    }
+
+    /// A PDF is not charged as text: a large one still fits before its first
+    /// request, and a small one costs at least a page.
+    #[test]
+    fn pdfs_are_charged_by_a_bounded_guess() {
+        let tokens = |chars: usize| {
+            let pdf = json!({"type": "document", "title": "a.pdf", "source":
+                {"type": "base64", "media_type": "application/pdf", "data": "A".repeat(chars)}});
+            let result = json!({"type": "tool_result", "tool_use_id": "t", "content": [pdf.clone()]});
+            let top = estimate_history(&[Arc::new(json!({"role": "user", "content": [pdf]}))]);
+            let nested = estimate_history(&[Arc::new(json!({"role": "user", "content": [result]}))]);
+            assert_eq!(nested, top + 8);
+            top - PER_MESSAGE_FRAMING_TOKENS
+        };
+        assert_eq!(tokens(100), IMAGE_TOKEN_ESTIMATE);
+        assert_eq!(tokens(4_000_000), 100_000);
     }
 
     /// Host-only `_synaps_*` keys never reach the wire, so they are not
@@ -1031,12 +1063,6 @@ mod tests {
     fn openai_wires_account_reasoning_inside_the_output_reserve() {
         for model in ["openai-codex/gpt-5.2-codex", "xai-auth/grok-4"] {
             let accounting = thinking_accounting_for_model(model);
-            // xai-auth requires a cataloged model; skip honestly if the
-            // catalog drops it rather than asserting a stale fixture.
-            if model.starts_with("xai-auth") && accounting == ThinkingAccounting::SeparateFromOutput
-            {
-                continue;
-            }
             assert_eq!(
                 accounting,
                 ThinkingAccounting::InsideOutputBudget,

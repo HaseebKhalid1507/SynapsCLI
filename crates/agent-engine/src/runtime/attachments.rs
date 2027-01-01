@@ -69,7 +69,10 @@ pub(crate) fn native_image_retention(model: &str) -> bool {
 /// Anthropic defers only the aggregate budget to synchronous original replay.
 pub fn validate_history_for_request(model: &str, messages: &[crate::SharedMessage]) -> Result<(), String> {
     super::image_retention::resource_prepass(messages)?;
-    if !native_image_retention(model) { return validate_messages(model, messages); }
+    if !native_image_retention(model) {
+        let sent = without_unsupported_media(model, messages);
+        return validate_messages(model, sent.as_deref().unwrap_or(messages));
+    }
     validate_history(model, messages, super::image_retention::MAX_ORIGINAL_BYTES)?;
     super::image_retention::plan(messages)?;
     Ok(())
@@ -96,6 +99,95 @@ fn validate_history(model: &str, messages: &[crate::SharedMessage], limit: usize
     validator.broker_budget(messages)
 }
 
+/// What a picture or PDF leaves in a request to a model that can't take it.
+const IMAGE_NOT_SENT: &str = "[Image not shown: the selected model does not take pictures. It is still in the conversation for a model that does.]";
+const PDF_NOT_SENT: &str = "[PDF not shown: the selected model does not take PDF files. It is still in the conversation for a model that does.]";
+
+/// The history with a short text in place of each earlier picture or PDF the
+/// selected model can't take, or `None` when nothing has to change. So a
+/// conversation with pictures goes on after a model switch; the durable
+/// history keeps them. Attachments of the newest user message are left in,
+/// and validation refuses them: new input never disappears silently. Applies
+/// to the OpenAI-compatible wires; other transports stay strict.
+pub(crate) fn without_unsupported_media(
+    model: &str,
+    messages: &[crate::SharedMessage],
+) -> Option<Vec<crate::SharedMessage>> {
+    if !messages.iter().any(|m| m.get("content").is_some_and(contains_media)) {
+        return None;
+    }
+    let transport = Transport::for_model(model).ok()?;
+    if transport.wire == WireProtocol::AnthropicMessages || transport.image && transport.pdf {
+        return None;
+    }
+    let newest = messages.len() - 1;
+    replace_media(messages, |message, nested, block| {
+        let new_input = message == newest && !nested;
+        match media_kind(block)? {
+            AttachmentKind::Image if !transport.image && !new_input => Some(IMAGE_NOT_SENT),
+            AttachmentKind::Pdf if !transport.pdf && !new_input => Some(PDF_NOT_SENT),
+            _ => None,
+        }
+    })
+}
+
+/// The history with `note` in place of every PDF, or `None` without one.
+pub(crate) fn without_pdfs(
+    messages: &[crate::SharedMessage],
+    note: &'static str,
+) -> Option<Vec<crate::SharedMessage>> {
+    replace_media(messages, |_, _, block| {
+        matches!(media_kind(block), Some(AttachmentKind::Pdf)).then_some(note)
+    })
+}
+
+fn media_kind(block: &Value) -> Option<AttachmentKind> {
+    match (block["type"].as_str()?, block["source"]["type"].as_str()?) {
+        ("image", _) => Some(AttachmentKind::Image),
+        ("document", "base64") => Some(AttachmentKind::Pdf),
+        ("document", "text") => Some(AttachmentKind::Text),
+        _ => None,
+    }
+}
+
+/// Copy of `messages` in which `note(message index, inside a tool result,
+/// block)` replaced user media with text; `None` when it replaced nothing.
+fn replace_media(
+    messages: &[crate::SharedMessage],
+    note: impl Fn(usize, bool, &Value) -> Option<&'static str>,
+) -> Option<Vec<crate::SharedMessage>> {
+    let mut out: Option<Vec<crate::SharedMessage>> = None;
+    for (m, message) in messages.iter().enumerate() {
+        if message["role"] != "user" {
+            continue;
+        }
+        let Some(blocks) = message["content"].as_array() else {
+            continue;
+        };
+        for (b, block) in blocks.iter().enumerate() {
+            let mut put = |inner: Option<usize>, text: &str| {
+                let out = out.get_or_insert_with(|| messages.to_vec());
+                let target = &mut std::sync::Arc::make_mut(&mut out[m])["content"][b];
+                let target = match inner {
+                    Some(i) => &mut target["content"][i],
+                    None => target,
+                };
+                *target = serde_json::json!({"type": "text", "text": text});
+            };
+            if let Some(text) = note(m, false, block) {
+                put(None, text);
+            } else if block["type"] == "tool_result" {
+                for (i, nested) in block["content"].as_array().into_iter().flatten().enumerate() {
+                    if let Some(text) = note(m, true, nested) {
+                        put(Some(i), text);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Validate one tool's rich output before committing it to a tool_result.
 /// Callers can replace Err with a plain-text tool error; no offending bytes
 /// need enter history. The outgoing full-history check remains mandatory,
@@ -120,7 +212,8 @@ pub(crate) fn bounded_tool_results(
         // when old history became invalid while the tools were executing.
         return Err((error, results));
     }
-    let mut candidate = history.to_vec();
+    let mut candidate =
+        without_unsupported_media(model, history).unwrap_or_else(|| history.to_vec());
     candidate.push(std::sync::Arc::new(
         serde_json::json!({"role":"user","content":results}),
     ));
@@ -197,7 +290,12 @@ impl Transport {
                 .any(|(known, _)| *known == id);
         // A cache hit is authoritative, including a text-only/empty/unknown
         // list: NEVER fall through to static image evidence after a hit.
-        let cached = capability_cache::get(&qualified);
+        // xAI's own lookup also knows aliases, and falls back to the table.
+        let cached = if provider == catalog::XAI_PROVIDER_KEY {
+            catalog::xai_catalog_row(id)
+        } else {
+            capability_cache::get(&qualified)
+        };
         let fallback = if cached.is_none() && provider == "openai-codex" {
             catalog::codex_static_catalog_models()
                 .into_iter()
@@ -229,11 +327,11 @@ impl Transport {
             let row = cached.or(fallback);
             row.is_some_and(|row| {
                 // Generic compatible routes require exact LIVE advertising.
-                // Codex alone has an evidence-backed static modality table.
+                // Codex and xAI have evidence-backed static modality tables.
                 row.provider_key == provider
                     && row.id == id
                     && (row.source == CatalogSource::Live
-                        || (provider == "openai-codex"
+                        || (matches!(provider, "openai-codex" | catalog::XAI_PROVIDER_KEY)
                             && row.source == CatalogSource::StaticFallback))
                     && row.input_modalities.contains(&modality)
             })
@@ -630,6 +728,68 @@ mod tests {
         row.input_modalities = modalities;
         row.source = source;
         row
+    }
+
+    #[test]
+    fn documented_grok_models_take_pictures_and_pdfs() {
+        for id in ["grok-4.7", "grok-4.6-latest", "grok-4.3", "grok-5-beta"] {
+            let model = format!("xai-auth/{id}");
+            for block in [image(), pdf(), text("hello")] {
+                assert!(check(&model, block).is_ok(), "{model}");
+            }
+            assert!(validate_tool_blocks(&model, &[image()]).is_ok(), "{model}");
+        }
+        // No inference from the name, and no docs entry for `grok-latest`.
+        for id in ["grok-4.7-preview", "grok-latest"] {
+            assert!(check(&format!("xai-auth/{id}"), image()).is_err(), "{id}");
+        }
+    }
+
+    #[test]
+    fn earlier_media_becomes_a_note_for_a_model_without_it_and_comes_back() {
+        const PLAIN: &str = "xai-auth/grok-latest";
+        let tool = json!({"type":"tool_result","tool_use_id":"t","content":[
+            {"type":"text","text":"screen"}, image()]});
+        let history = vec![
+            message(vec![json!({"type":"text","text":"look"}), image(), pdf(), text("notes")]),
+            Arc::new(json!({"role":"assistant","content":"seen"})),
+            message(vec![tool]),
+            Arc::new(json!({"role":"assistant","content":"done"})),
+            Arc::new(json!({"role":"user","content":"go on"})),
+        ];
+        let original = history.clone();
+        assert!(validate_history_for_request(PLAIN, &history).is_ok());
+        let sent = without_unsupported_media(PLAIN, &history).unwrap();
+        assert_eq!(sent[0]["content"][0]["text"], "look");
+        assert_eq!(sent[0]["content"][1]["text"], IMAGE_NOT_SENT);
+        assert_eq!(sent[0]["content"][2]["text"], PDF_NOT_SENT);
+        assert_eq!(sent[0]["content"][3], text("notes"));
+        assert_eq!(sent[2]["content"][0]["tool_use_id"], "t");
+        assert_eq!(sent[2]["content"][0]["content"][1]["text"], IMAGE_NOT_SENT);
+        // Untouched messages are shared, and the history keeps everything.
+        assert!(Arc::ptr_eq(&sent[1], &history[1]));
+        assert_eq!(history, original);
+        for model in [ASTRA, "xai-auth/grok-4.7", NATIVE] {
+            let sent = without_unsupported_media(model, &history);
+            let sent = sent.as_deref().unwrap_or(&history);
+            assert_eq!(sent[0]["content"][1], image(), "{model}");
+        }
+        // Astra takes pictures but no PDF.
+        let astra = without_unsupported_media(ASTRA, &history).unwrap();
+        assert_eq!(astra[0]["content"][2]["text"], PDF_NOT_SENT);
+    }
+
+    #[test]
+    fn a_new_attachment_is_refused_not_replaced() {
+        for block in [image(), pdf()] {
+            let history = [message(vec![image()]), message(vec![block])];
+            assert!(validate_history_for_request("xai-auth/grok-latest", &history).is_err());
+        }
+        // A picture a tool just returned is no reason to fail the turn.
+        let result = json!({"type":"tool_result","tool_use_id":"t","content":[image()]});
+        assert!(
+            validate_history_for_request("xai-auth/grok-latest", &[message(vec![result])]).is_ok()
+        );
     }
 
     #[test]

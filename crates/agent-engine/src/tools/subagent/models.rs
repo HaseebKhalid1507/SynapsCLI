@@ -54,6 +54,7 @@ impl Tool for SubagentModelsTool {
             .as_ref()
             .ok_or_else(|| RuntimeError::Tool("delegation policy unavailable".into()))?;
         let config = super::spawn_config();
+        super::prepare_spawn_model(policy, None, config.subagent_model.as_deref()).await;
         Ok(models_report(policy, config.subagent_model.as_deref()).to_string())
     }
 }

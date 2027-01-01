@@ -56,6 +56,7 @@ pub mod trace;
 pub mod worker_context;
 pub(crate) mod transport;
 mod types;
+mod xai_images;
 
 use api::ApiMethods;
 use auth::AuthMethods;
@@ -1826,20 +1827,20 @@ impl Runtime {
     }
 
     /// Load provider capability evidence for `model` into THIS process before
-    /// a model / reasoning mutation is validated against it. Only Meta Muse
-    /// needs this: its exact effort set comes from a live, server-driven
+    /// a model / reasoning mutation is validated against it. Meta Muse and
+    /// xAI need this: exact effort sets come from a live, server-driven
     /// catalog held in a process-local cache, which a daemon-hosted session
     /// does not share with the TUI that listed the model. Uses this
     /// runtime's own credential source (local or remote broker); bounded,
     /// backed off, and never fails the caller.
     pub async fn prepare_model_capabilities(&self, model: &str) {
-        if model.starts_with("muse/") {
+        if crate::runtime::openai::catalog::has_live_evidence_provider(model) {
             let broker = crate::auth::broker_from_source(
                 &self.credential_source,
                 &self.token_cache,
                 self.client.clone(),
             );
-            crate::runtime::openai::catalog::ensure_muse_catalog_for(model, &broker).await;
+            crate::runtime::openai::catalog::ensure_live_catalog_for(model, &broker).await;
         }
     }
 
@@ -1959,7 +1960,7 @@ impl Runtime {
     /// Restore a saved session's `thinking_level` string as an explicit user
     /// choice, then clamp it against the current model. Call **after**
     /// `set_model(session.model)`: re-applying the saved level would otherwise
-    /// undo the clamp `set_model` performed (old grok+xhigh session files).
+    /// undo the clamp `set_model` performed (old session files with a level the model never had).
     /// Returns the clamp applied, if any, so callers can surface it.
     pub fn restore_session_reasoning(&mut self, thinking_level: &str) -> Option<ReasoningClamp> {
         if let Some(level) = agent_core::reasoning::ReasoningLevel::parse(thinking_level) {
@@ -5811,7 +5812,7 @@ mod set_reasoning_level_checked_tests {
         assert_eq!(rt.reasoning_level(), ReasoningLevel::High);
         for level in [
             ReasoningLevel::Off,
-            ReasoningLevel::XHigh,
+            ReasoningLevel::Max,
             ReasoningLevel::Ultra,
         ] {
             let before = rt.reasoning_level();
@@ -5828,7 +5829,7 @@ mod set_reasoning_level_checked_tests {
     #[test]
     fn checked_rejects_named_on_intrinsic_xai_model_and_defaults_adaptive() {
         let mut rt = Runtime::new_headless();
-        rt.set_model("xai-auth/grok-4.3".to_string());
+        rt.set_model("xai-auth/grok-4.20-0309-reasoning".to_string());
         assert_eq!(rt.reasoning_level(), ReasoningLevel::Adaptive);
         assert!(rt
             .set_reasoning_level_checked(ReasoningLevel::Medium)
@@ -5857,14 +5858,14 @@ mod set_reasoning_level_checked_tests {
     #[test]
     fn explicit_unsupported_level_is_clamped_to_model_default_on_switch() {
         let mut rt = Runtime::new_headless();
-        rt.set_reasoning_level_explicit(ReasoningLevel::XHigh);
+        rt.set_reasoning_level_explicit(ReasoningLevel::Max);
         let clamp = rt
             .try_set_model("xai-auth/grok-4.6".to_string())
             .expect("model switch succeeds");
         assert_eq!(
             clamp,
             Some(ReasoningClamp {
-                from: ReasoningLevel::XHigh,
+                from: ReasoningLevel::Max,
                 to: ReasoningLevel::High,
             })
         );
@@ -5927,22 +5928,22 @@ mod set_reasoning_level_checked_tests {
     #[test]
     fn set_model_returns_clamp() {
         let mut rt = Runtime::new_headless();
-        rt.set_reasoning_level_explicit(ReasoningLevel::XHigh);
+        rt.set_reasoning_level_explicit(ReasoningLevel::Max);
         let clamp = rt.set_model("xai-auth/grok-4.6".to_string());
         assert_eq!(clamp.map(|c| c.to), Some(ReasoningLevel::High));
     }
 
-    /// Resume path: a saved grok+xhigh session (written before clamping
+    /// Resume path: a saved grok+max session (written before clamping
     /// existed) must not resume into a permanently failing state.
     #[test]
     fn restore_session_reasoning_clamps_after_reapply() {
         let mut rt = Runtime::new_headless();
         rt.set_model("xai-auth/grok-4.6".to_string());
-        let clamp = rt.restore_session_reasoning("xhigh");
+        let clamp = rt.restore_session_reasoning("max");
         assert_eq!(
             clamp,
             Some(ReasoningClamp {
-                from: ReasoningLevel::XHigh,
+                from: ReasoningLevel::Max,
                 to: ReasoningLevel::High,
             })
         );
@@ -5968,7 +5969,7 @@ mod set_reasoning_level_checked_tests {
         let mut rt = Runtime::new_headless();
         rt.apply_config(&crate::config::SynapsConfig {
             model: Some("xai-auth/grok-4.6".to_string()),
-            thinking_level: Some(ReasoningLevel::XHigh),
+            thinking_level: Some(ReasoningLevel::Max),
             ..Default::default()
         });
         assert_eq!(rt.model(), "xai-auth/grok-4.6");

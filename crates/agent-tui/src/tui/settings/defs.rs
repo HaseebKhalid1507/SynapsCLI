@@ -780,9 +780,9 @@ mod tests {
             apply_setting_dispatch("thinking", "off", &mut app),
             SettingApply::Local(Err(_))
         ));
-        // xhigh is not documented for grok-4.5 either.
+        // max is not documented for grok-4.5 either.
         assert!(matches!(
-            apply_setting_dispatch("thinking", "xhigh", &mut app),
+            apply_setting_dispatch("thinking", "max", &mut app),
             SettingApply::Local(Err(_))
         ));
         // A documented effort is accepted.

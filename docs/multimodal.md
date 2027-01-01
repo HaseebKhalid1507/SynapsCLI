@@ -96,6 +96,11 @@ capabilities; not every image-capable model accepts PDFs. Unknown or unsupported
 routes fail closed rather than dropping data or turning base64 into prompt text.
 Changing models or resuming history triggers runtime preflight again.
 
+After a switch to an OpenAI-compatible or Responses/Codex model that can't take
+pictures or PDFs, earlier ones are replaced by a short text in the request, so the
+conversation goes on. The saved history keeps them, and a model that can take them
+gets them again. A new attachment such a model can't take is still refused.
+
 ## Privacy and retention
 
 **Attachment bytes are included in provider requests and stored in private
@@ -123,6 +128,7 @@ images as Responses `input_image`; UTF-8 files become labelled `input_text`.
 The observed Astra catalog does **not** advertise PDF/file input, so PDFs are
 rejected rather than guessed supported. Native known Anthropic models accept
 PDF document blocks; compatible routes require exact advertised file capability.
+xAI models take images and PDFs as listed in [providers/xai.md](providers/xai.md).
 This implements inline request attachments, not a provider Files API upload/delete
 lifecycle. Explicit cloud invokes and extension
 providers currently reject attachments. Clipboard image decoding and WebSocket

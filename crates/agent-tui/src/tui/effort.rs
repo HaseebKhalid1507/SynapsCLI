@@ -181,7 +181,7 @@ mod tests {
         assert_eq!(sol.options[0], "off");
 
         // xAI intrinsic-reasoning model: only the provider default.
-        let grok = EffortModalState::new("xai-auth/grok-4.3", "adaptive");
+        let grok = EffortModalState::new("xai-auth/grok-4.20-0309-reasoning", "adaptive");
         assert_eq!(grok.options, vec!["adaptive"]);
 
         // Fable exposes the exact Anthropic logical modes, without Codex ultra.

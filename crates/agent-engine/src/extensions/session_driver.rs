@@ -927,7 +927,7 @@ fn validate_model_capability(model: &str, level: ReasoningLevel) -> Result<(), S
                 .iter()
                 .any(|(known, _)| *known == id),
             "openai-codex" => catalog::codex_static_capability(id).is_some(),
-            "xai-auth" => catalog::xai_model(id).is_some(),
+            "xai-auth" => catalog::xai_catalog_row(id).is_some(),
             "kimi-code" => catalog::kimi_code_model(id).is_some(),
             "github-copilot" => catalog::github_copilot_runtime_model(id).is_some(),
             "muse" => catalog::muse_runtime_model(id),

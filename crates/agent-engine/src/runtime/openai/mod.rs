@@ -89,7 +89,12 @@ pub fn resolve_route(model: &str) -> Option<ResolvedRoute> {
                 wire: WireProtocol::AnthropicMessages,
             });
         }
-        if prefix == "xai-auth" && catalog::xai_model(rest).is_some() {
+        if prefix == "xai-auth" {
+            // Server-listed like `muse`: any safe-shaped id goes to the
+            // pinned origin and xAI decides whether the account has it.
+            if !catalog::xai_routable_id(rest) {
+                return None;
+            }
             return Some(ResolvedRoute {
                 endpoint: "https://api.x.ai/v1".into(),
                 model: rest.into(),
@@ -287,12 +292,12 @@ pub(crate) async fn try_route_with_memory_backend(
     trace: &crate::runtime::trace::TraceContext,
     suppress_stream_deltas: bool,
 ) -> Option<Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>>> {
-    // Muse capability evidence (exact effort set, modalities) lives in the
+    // Muse and xAI capability evidence (exact effort set, modalities) lives in the
     // process-local cache; load it here via the turn's broker when this
     // process has none for the model, BEFORE body validation consults it.
-    if model.starts_with("muse/") {
+    if catalog::has_live_evidence_provider(model) {
         let broker = crate::auth::broker_from_source(source, cache, client.clone());
-        catalog::ensure_muse_catalog_for(model, &broker).await;
+        catalog::ensure_live_catalog_for(model, &broker).await;
     }
     if let Err(error) = super::attachments::validate_history_for_request(model, messages) {
         return Some(Err(error.into()));
@@ -302,6 +307,17 @@ pub(crate) async fn try_route_with_memory_backend(
     // returns `None` below without reading `messages`, skips the copy.
     let wire = routed_wire_messages(model, messages);
     let messages = wire.as_deref().unwrap_or(messages);
+    let sendable = super::attachments::without_unsupported_media(model, messages);
+    let messages = sendable.as_deref().unwrap_or(messages);
+    let converted = if model.starts_with("xai-auth/") {
+        match super::xai_images::sendable(messages).await {
+            Ok(converted) => converted,
+            Err(error) => return Some(Err(error.into())),
+        }
+    } else {
+        None
+    };
+    let messages = converted.as_deref().unwrap_or(messages);
     if let Some((plugin_id, provider_id, model_id)) = ProviderRegistry::parse_model_id(model) {
         if let Some(manager) = extension_manager_for_routing() {
             // Extension-hosted provider: routing gates, audits, and the
@@ -493,10 +509,14 @@ mod tests {
         assert_eq!(copilot_responses.wire, WireProtocol::OpenAiResponses);
         assert!(resolve_route("github-copilot/unverified-model").is_none());
         assert!(resolve_route("unknown-provider/model").is_none());
-        assert!(resolve_route("xai-auth/not-a-real-model").is_none());
-        assert!(resolve_route("xai-auth/grok-build-0.1").is_none());
-        assert!(resolve_route("xai-auth/grok-build-latest").is_none());
-        assert!(resolve_route("xai-auth/grok-imagine-image").is_none());
+        // Server-listed: an id this build doesn't know goes to the same pinned
+        // origin; only the safe shape is checked.
+        let unlisted = resolve_route("xai-auth/grok-77-nova").unwrap();
+        assert_eq!(unlisted.endpoint, "https://api.x.ai/v1");
+        assert_eq!(unlisted.wire, WireProtocol::OpenAiResponses);
+        for id in ["", "../keys", "grok/../keys", "grok 5", "grok-5?x=1", "https://x.test"] {
+            assert!(resolve_route(&format!("xai-auth/{id}")).is_none(), "{id}");
+        }
 
         // The removed Gemini Code Assist provider routes nowhere.
         for id in ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-pro-latest"] {
@@ -651,7 +671,7 @@ mod tests {
                 "cannot be disabled",
             ),
             (
-                agent_core::reasoning::ReasoningLevel::XHigh,
+                agent_core::reasoning::ReasoningLevel::Max,
                 "not supported",
             ),
             (

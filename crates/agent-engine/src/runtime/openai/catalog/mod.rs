@@ -40,7 +40,7 @@ pub mod muse;
 mod nvidia;
 mod openrouter;
 pub mod validation;
-mod xai;
+pub(crate) mod xai;
 
 pub use anthropic::{
     anthropic_mode_capabilities, anthropic_models_url, anthropic_static_capability,
@@ -82,9 +82,23 @@ pub use muse::{
 pub use nvidia::{infer_nvidia_reasoning, parse_nvidia_catalog_models};
 pub use openrouter::parse_openrouter_catalog_models;
 pub use xai::{
-    xai_model, xai_static_capability, xai_static_catalog_models, XaiModelDescriptor,
-    XaiReasoningCapability, XAI_TEXT_MODELS,
+    xai_capability, xai_catalog_row, xai_model, xai_routable_id, xai_static_capability,
+    xai_static_catalog_models, XaiModelDescriptor, XaiReasoningCapability,
+    XAI_LANGUAGE_MODELS_PATH, XAI_MODELS_PATH, XAI_PROVIDER_KEY, XAI_TEXT_MODELS,
 };
+
+/// Conservative id shape for rows a provider's own list names: lowercase
+/// ascii alnum plus `.-_`, starting alphanumeric, bounded length. Anything
+/// else is dropped.
+fn valid_server_model_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 128
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes.iter().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_')
+        })
+}
 
 // ─── Modality ────────────────────────────────────────────────────────────────
 
@@ -579,7 +593,9 @@ impl ModelCatalogProvider for XaiCatalogProvider {
         &'a self,
         _client: &'a reqwest::Client,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<CatalogModel>, String>> + Send + 'a>> {
-        Box::pin(async move { Ok(xai_static_catalog_models()) })
+        Box::pin(async move {
+            Ok(xai::xai_catalog_or_last_known(&crate::auth::broker::global_broker()).await)
+        })
     }
 }
 
@@ -635,34 +651,120 @@ impl ModelCatalogProvider for MuseCatalogProvider {
     }
 }
 
-/// Spacing after a SUCCESSFUL Muse catalog warm-up, so an id absent from the
+/// Spacing after a SUCCESSFUL catalog warm-up, so an id absent from the
 /// live catalog can never turn every turn or setting change into a catalog
 /// request.
-const MUSE_WARMUP_BACKOFF: std::time::Duration = std::time::Duration::from_secs(300);
+const WARMUP_BACKOFF: std::time::Duration = std::time::Duration::from_secs(300);
 /// Spacing after a FAILED warm-up (timeout, broker error, not logged in,
 /// unparseable catalog). Short, because without evidence a saved effort
-/// level fails the turn: one failed fetch must not block Muse for 5 minutes.
-const MUSE_WARMUP_FAILURE_BACKOFF: std::time::Duration = std::time::Duration::from_secs(20);
+/// level fails the turn: one failed fetch must not block a model for 5
+/// minutes.
+const WARMUP_FAILURE_BACKOFF: std::time::Duration = std::time::Duration::from_secs(20);
 /// Upper bound on one warm-up: it runs on the model-change / settings path.
-const MUSE_WARMUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+const WARMUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
-/// Earliest time the next warm-up may start.
-static MUSE_WARMUP_NEXT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+/// Earliest time a provider's next warm-up may start.
+struct Warmup(std::sync::Mutex<Option<std::time::Instant>>);
 
-fn set_muse_warmup_backoff(backoff: std::time::Duration) {
-    *MUSE_WARMUP_NEXT.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some(std::time::Instant::now() + backoff);
+static MUSE_WARMUP: Warmup = Warmup(std::sync::Mutex::new(None));
+static XAI_WARMUP: Warmup = Warmup(std::sync::Mutex::new(None));
+
+impl Warmup {
+    /// Run `load` (`true` = the catalog was loaded) unless one ran lately.
+    async fn run(&self, provider: &str, load: impl Future<Output = bool>) {
+        {
+            let mut next = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let now = std::time::Instant::now();
+            if next.is_some_and(|at| now < at) {
+                return;
+            }
+            // Claimed BEFORE the request (long, covering the in-flight
+            // fetch): concurrent callers don't stampede. A failure shortens
+            // it below.
+            *next = Some(now + WARMUP_BACKOFF);
+        }
+        // Anything but a successful load (including this future being dropped
+        // mid-fetch when the turn is aborted) leaves only the short backoff.
+        let mut failure = WarmupFailureGuard(self, true);
+        match tokio::time::timeout(WARMUP_TIMEOUT, load).await {
+            Ok(loaded) => failure.1 = !loaded,
+            Err(_) => tracing::warn!("{provider} catalog warm-up timed out"),
+        }
+    }
+
+    #[cfg(test)]
+    fn reset(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    #[cfg(test)]
+    fn retry_in(&self) -> Option<std::time::Duration> {
+        let next = (*self.0.lock().unwrap_or_else(|e| e.into_inner()))?;
+        next.checked_duration_since(std::time::Instant::now())
+    }
 }
 
-#[cfg(test)]
-pub(crate) fn reset_muse_warmup_backoff() {
-    *MUSE_WARMUP_NEXT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+/// Shortens the in-flight warm-up claim to the failure backoff on drop,
+/// unless the warm-up loaded the catalog.
+struct WarmupFailureGuard<'a>(&'a Warmup, bool);
+
+impl Drop for WarmupFailureGuard<'_> {
+    fn drop(&mut self) {
+        if self.1 {
+            *self.0 .0.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(std::time::Instant::now() + WARMUP_FAILURE_BACKOFF);
+        }
+    }
 }
 
-#[cfg(test)]
-pub(crate) fn muse_warmup_retry_in() -> Option<std::time::Duration> {
-    let next = (*MUSE_WARMUP_NEXT.lock().unwrap_or_else(|e| e.into_inner()))?;
-    next.checked_duration_since(std::time::Instant::now())
+/// Load the live capability evidence `model` needs into THIS process:
+/// [`ensure_muse_catalog_for`] or [`ensure_xai_catalog_for`]; a no-op for
+/// every other provider.
+pub async fn ensure_live_catalog_for(
+    model: &str,
+    broker: &std::sync::Arc<dyn crate::auth::CredentialBroker>,
+) {
+    ensure_muse_catalog_for(model, broker).await;
+    ensure_xai_catalog_for(model, broker).await;
+}
+
+/// True when `model` belongs to a provider [`ensure_live_catalog_for`] may
+/// have to ask.
+pub fn has_live_evidence_provider(model: &str) -> bool {
+    model.starts_with("muse/") || model.starts_with("xai-auth/")
+}
+
+/// Load xAI's live list for an `xai-auth/` id this build has no entry for.
+/// Same bounds as [`ensure_muse_catalog_for`]: never affects routing, never
+/// fails the caller.
+async fn ensure_xai_catalog_for(
+    model: &str,
+    broker: &std::sync::Arc<dyn crate::auth::CredentialBroker>,
+) {
+    let Some(id) = model.strip_prefix("xai-auth/") else {
+        return;
+    };
+    if !xai_routable_id(id) || xai_catalog_row(id).is_some() {
+        return;
+    }
+    let load = async {
+        match xai::load_xai_catalog(broker).await {
+            Ok(models) => {
+                let listed = xai_catalog_row(id).is_some();
+                tracing::info!(models = models.len(), listed, "xAI catalog loaded");
+                true
+            }
+            Err(CatalogBrokerError::NotAuthenticated(_)) => {
+                tracing::info!("xAI catalog warm-up skipped: no xAI login");
+                false
+            }
+            Err(CatalogBrokerError::Failed(err)) => {
+                tracing::warn!("xAI catalog warm-up failed: {err}");
+                false
+            }
+        }
+    };
+    XAI_WARMUP.run("xAI", load).await;
 }
 
 /// Load live Muse capability evidence for `model` into THIS process.
@@ -673,9 +775,9 @@ pub(crate) fn muse_warmup_retry_in() -> Option<std::time::Duration> {
 /// well-formed `muse/` id with no live row in this process, fetch the live
 /// catalog once through `broker` and refresh the cache. Bounded: a no-op for
 /// non-Muse / malformed ids or ids already known live; at most one attempt
-/// per [`MUSE_WARMUP_BACKOFF`] after a success, or per
-/// [`MUSE_WARMUP_FAILURE_BACKOFF`] after a failure; each attempt capped at
-/// [`MUSE_WARMUP_TIMEOUT`]. Never affects routing (shape-based) and never
+/// per [`WARMUP_BACKOFF`] after a success, or per
+/// [`WARMUP_FAILURE_BACKOFF`] after a failure; each attempt capped at
+/// [`WARMUP_TIMEOUT`]. Never affects routing (shape-based) and never
 /// fails the caller — errors are logged; validation reports the outcome.
 pub async fn ensure_muse_catalog_for(
     model: &str,
@@ -690,64 +792,36 @@ pub async fn ensure_muse_catalog_for(
     {
         return;
     }
-    {
-        let mut next = MUSE_WARMUP_NEXT.lock().unwrap_or_else(|e| e.into_inner());
-        let now = std::time::Instant::now();
-        if next.is_some_and(|at| now < at) {
-            return;
-        }
-        // Claimed BEFORE the request (long, covering the in-flight fetch):
-        // concurrent callers don't stampede. A failure shortens it below.
-        *next = Some(now + MUSE_WARMUP_BACKOFF);
-    }
-    // Anything but a successful load (including this future being dropped
-    // mid-fetch when the turn is aborted) leaves only the short backoff.
-    let mut failure = WarmupFailureGuard(true);
-    let fetch = broker_proxy_catalog_body_via(broker, MUSE_PROVIDER_KEY, MUSE_MODELS_PATH);
-    let loaded = match tokio::time::timeout(MUSE_WARMUP_TIMEOUT, fetch).await {
-        Ok(Ok(body)) => match parse_muse_catalog_models(&body) {
-            Ok(models) => {
-                let row = models.iter().find(|m| m.id == id);
-                tracing::info!(
-                    models = models.len(),
-                    listed = row.is_some(),
-                    efforts = ?row.map(|m| &m.reasoning),
-                    "muse catalog loaded for {model}"
-                );
-                capability_cache::replace_provider(MUSE_PROVIDER_KEY, &models);
-                true
-            }
-            Err(err) => {
-                tracing::warn!("muse catalog warm-up parse failed: {err}");
+    let load = async {
+        match broker_proxy_catalog_body_via(broker, MUSE_PROVIDER_KEY, MUSE_MODELS_PATH).await {
+            Ok(body) => match parse_muse_catalog_models(&body) {
+                Ok(models) => {
+                    let row = models.iter().find(|m| m.id == id);
+                    tracing::info!(
+                        models = models.len(),
+                        listed = row.is_some(),
+                        efforts = ?row.map(|m| &m.reasoning),
+                        "muse catalog loaded for {model}"
+                    );
+                    capability_cache::replace_provider(MUSE_PROVIDER_KEY, &models);
+                    true
+                }
+                Err(err) => {
+                    tracing::warn!("muse catalog warm-up parse failed: {err}");
+                    false
+                }
+            },
+            Err(CatalogBrokerError::NotAuthenticated(_)) => {
+                tracing::info!("muse catalog warm-up skipped: no Muse login or META_API_KEY");
                 false
             }
-        },
-        Ok(Err(CatalogBrokerError::NotAuthenticated(_))) => {
-            tracing::info!("muse catalog warm-up skipped: no Muse login or META_API_KEY");
-            false
-        }
-        Ok(Err(CatalogBrokerError::Failed(err))) => {
-            tracing::warn!("muse catalog warm-up failed: {err}");
-            false
-        }
-        Err(_) => {
-            tracing::warn!("muse catalog warm-up timed out");
-            false
+            Err(CatalogBrokerError::Failed(err)) => {
+                tracing::warn!("muse catalog warm-up failed: {err}");
+                false
+            }
         }
     };
-    failure.0 = !loaded;
-}
-
-/// Shortens the in-flight warm-up claim to the failure backoff on drop,
-/// unless the warm-up loaded the catalog.
-struct WarmupFailureGuard(bool);
-
-impl Drop for WarmupFailureGuard {
-    fn drop(&mut self) {
-        if self.0 {
-            set_muse_warmup_backoff(MUSE_WARMUP_FAILURE_BACKOFF);
-        }
-    }
+    MUSE_WARMUP.run("muse", load).await;
 }
 
 impl ModelCatalogProvider for GenericCatalogProvider {
@@ -1849,7 +1923,7 @@ mod muse_warmup_tests {
 
     fn fresh() {
         capability_cache::replace_provider(MUSE_PROVIDER_KEY, &[]);
-        reset_muse_warmup_backoff();
+        MUSE_WARMUP.reset();
     }
 
     const CATALOG: &str = r#"{"models":[{"id":"muse-warmup-probe-zz7","display_order":1,
@@ -1880,7 +1954,7 @@ mod muse_warmup_tests {
         );
 
         // Live row now known → no second fetch, even with the backoff reset.
-        reset_muse_warmup_backoff();
+        MUSE_WARMUP.reset();
         run(model, &b);
         assert_eq!(b.seen.lock().unwrap().len(), 1);
         fresh();
@@ -1972,7 +2046,7 @@ mod muse_warmup_tests {
                     "the fetch hangs and is dropped"
                 );
             });
-        let wait = muse_warmup_retry_in().expect("backed off");
+        let wait = MUSE_WARMUP.retry_in().expect("backed off");
         assert!(wait <= std::time::Duration::from_secs(30), "{wait:?}");
         fresh();
     }
@@ -1989,18 +2063,18 @@ mod muse_warmup_tests {
         ] {
             fresh();
             run("muse/muse-warmup-probe-zz7", &broker(Err(err)));
-            let wait = muse_warmup_retry_in().expect("backed off");
+            let wait = MUSE_WARMUP.retry_in().expect("backed off");
             assert!(wait <= std::time::Duration::from_secs(30), "{wait:?}");
             assert!(wait >= std::time::Duration::from_secs(10), "{wait:?}");
         }
         // Unparseable catalog: also a failure.
         fresh();
         run("muse/muse-warmup-probe-zz7", &broker(Ok("not json")));
-        assert!(muse_warmup_retry_in().unwrap() <= std::time::Duration::from_secs(30));
+        assert!(MUSE_WARMUP.retry_in().unwrap() <= std::time::Duration::from_secs(30));
 
         fresh();
         run("muse/not-in-live-catalog-zz8", &broker(Ok(CATALOG)));
-        let wait = muse_warmup_retry_in().expect("backed off");
+        let wait = MUSE_WARMUP.retry_in().expect("backed off");
         assert!(wait > std::time::Duration::from_secs(240), "{wait:?}");
         fresh();
     }

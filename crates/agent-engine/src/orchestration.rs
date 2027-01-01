@@ -151,7 +151,8 @@ pub fn canonical_foreground_identity(raw: &str) -> Result<QualifiedModelId, Stri
 
 /// Validate an exact identity against source-controlled runtime routing/catalog
 /// descriptors before allowing a model-driven session grant. This operation is
-/// credential- and network-blind: availability is checked later by normal
+/// credential- and network-blind (a caller loads live list rows first, see
+/// `tools::subagent::prepare_worker_model`): availability is checked later by normal
 /// provider execution, while invented identities fail before policy mutation.
 pub fn validate_user_authorizable_model(raw: &str) -> Result<QualifiedModelId, String> {
     let model = QualifiedModelId::parse(raw)
@@ -165,7 +166,7 @@ pub fn validate_user_authorizable_model(raw: &str) -> Result<QualifiedModelId, S
             .iter()
             .any(|entry| entry.runtime_id() == model.as_str())
     } else if model.provider() == "xai-auth" {
-        crate::runtime::openai::catalog::xai_model(model.model()).is_some()
+        crate::runtime::openai::catalog::xai_catalog_row(model.model()).is_some()
     } else if model.provider() == "github-copilot" {
         crate::runtime::openai::catalog::github_copilot_runtime_model(model.model()).is_some()
     } else if model.provider() == "muse" {

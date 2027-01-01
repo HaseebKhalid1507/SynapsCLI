@@ -13,7 +13,7 @@ use agent_core::reasoning::ReasoningLevel;
 use super::{
     anthropic_static_capability, capability_cache, codex_static_capability, kimi_code_capability,
     kimi_static_capability, muse_default_level, muse_routable_id, muse_supported_levels,
-    plan_codex_execution, xai_static_capability, CatalogProviderKind, CodexMultiAgentVersion,
+    plan_codex_execution, xai_capability, CatalogProviderKind, CodexMultiAgentVersion,
     CodexRequestRole, KimiReasoningCapability, ReasoningSupport, XaiReasoningCapability,
 };
 
@@ -141,7 +141,7 @@ pub fn validate_reasoning_mutation(model: &str, level: ReasoningLevel) -> Result
         if level == ReasoningLevel::Adaptive {
             return Ok(());
         }
-        return match xai_static_capability(model_id) {
+        return match xai_capability(model_id) {
             Some(XaiReasoningCapability::Effort {
                 supported,
                 can_disable,
@@ -152,7 +152,7 @@ pub fn validate_reasoning_mutation(model: &str, level: ReasoningLevel) -> Result
                     "reasoning cannot be disabled on {model}; use adaptive or a supported effort"
                 )),
                 l if supported.contains(&l) => Ok(()),
-                l => Err(unsupported_msg(l, model, supported)),
+                l => Err(unsupported_msg(l, model, &supported)),
             },
             Some(XaiReasoningCapability::IntrinsicReasoning) => match level {
                 ReasoningLevel::Off => Err(format!(
@@ -278,7 +278,7 @@ pub fn default_level_for_model(model: &str) -> Option<ReasoningLevel> {
         };
     }
     if let Some(model_id) = model.strip_prefix("xai-auth/") {
-        return Some(match xai_static_capability(model_id) {
+        return Some(match xai_capability(model_id) {
             Some(XaiReasoningCapability::Effort {
                 default_level: Some(level),
                 ..
@@ -318,7 +318,7 @@ pub fn reasoning_type_for_model(model: &str) -> &'static str {
         return "effort (named)";
     }
     if let Some(model_id) = model.strip_prefix("xai-auth/") {
-        return match xai_static_capability(model_id) {
+        return match xai_capability(model_id) {
             Some(XaiReasoningCapability::Effort { .. }) => "effort",
             Some(XaiReasoningCapability::IntrinsicReasoning) => "intrinsic",
             Some(XaiReasoningCapability::NonReasoning) => "none",
@@ -375,7 +375,7 @@ pub fn thinking_options_for_model(model: &str) -> Vec<String> {
         return owned(CONSERVATIVE_OPTIONS);
     }
     if let Some(model_id) = model.strip_prefix("xai-auth/") {
-        return match xai_static_capability(model_id) {
+        return match xai_capability(model_id) {
             Some(XaiReasoningCapability::Effort {
                 supported,
                 can_disable,
@@ -521,19 +521,19 @@ mod tests {
     // ── xAI mutation matrix ──────────────────────────────────────────────────
 
     #[test]
-    fn xai_45_and_46_accept_exact_efforts_and_reject_off_xhigh_max_ultra() {
+    fn xai_45_and_46_accept_exact_efforts_and_reject_off_max_ultra() {
         for model in [
             "xai-auth/grok-4.5",
             "xai-auth/grok-4.5-latest",
             "xai-auth/grok-4.6",
         ] {
-            for level in [Adaptive, Low, Medium, High] {
+            for level in [Adaptive, Low, Medium, High, XHigh] {
                 assert!(
                     validate_reasoning_mutation(model, level).is_ok(),
                     "{model} {level}"
                 );
             }
-            for level in [Off, XHigh, Max, Ultra] {
+            for level in [Off, Max, Ultra] {
                 let err = validate_reasoning_mutation(model, level).unwrap_err();
                 assert!(err.contains(model), "{err}");
             }
@@ -557,8 +557,6 @@ mod tests {
     #[test]
     fn xai_intrinsic_reasoning_rejects_named_and_off_accepts_adaptive() {
         for id in [
-            "grok-4.3",
-            "grok-4.3-latest",
             "grok-latest",
             "grok-4.20-0309-reasoning",
         ] {
@@ -714,7 +712,11 @@ mod tests {
             default_level_for_model("xai-auth/grok-4.20-multi-agent-0309"),
             Some(Adaptive)
         );
-        assert_eq!(default_level_for_model("xai-auth/grok-4.3"), Some(Adaptive));
+        assert_eq!(default_level_for_model("xai-auth/grok-4.3"), Some(Low));
+        assert_eq!(
+            default_level_for_model("xai-auth/grok-5-beta"),
+            Some(Medium)
+        );
         assert_eq!(
             default_level_for_model("xai-auth/grok-4.20-0309-non-reasoning"),
             Some(Adaptive)
@@ -732,11 +734,11 @@ mod tests {
     fn xai_options_derive_from_exact_capabilities() {
         assert_eq!(
             thinking_options_for_model("xai-auth/grok-4.5"),
-            vec!["adaptive", "low", "medium", "high"]
+            vec!["adaptive", "low", "medium", "high", "xhigh"]
         );
         assert_eq!(
             thinking_options_for_model("xai-auth/grok-4.6"),
-            vec!["adaptive", "low", "medium", "high"]
+            vec!["adaptive", "low", "medium", "high", "xhigh"]
         );
         assert_eq!(
             thinking_options_for_model("xai-auth/grok-4.20-multi-agent-0309"),
@@ -744,7 +746,7 @@ mod tests {
         );
         assert_eq!(
             thinking_options_for_model("xai-auth/grok-4.3"),
-            vec!["adaptive"]
+            vec!["off", "adaptive", "low", "medium", "high", "xhigh"]
         );
         assert_eq!(
             thinking_options_for_model("xai-auth/grok-4.20-0309-non-reasoning"),
@@ -772,7 +774,11 @@ mod tests {
         // xAI: documented effort control / intrinsic / non-reasoning.
         assert_eq!(reasoning_type_for_model("xai-auth/grok-4.5"), "effort");
         assert_eq!(reasoning_type_for_model("xai-auth/grok-4.6"), "effort");
-        assert_eq!(reasoning_type_for_model("xai-auth/grok-4.3"), "intrinsic");
+        assert_eq!(reasoning_type_for_model("xai-auth/grok-4.3"), "effort");
+        assert_eq!(
+            reasoning_type_for_model("xai-auth/grok-4.20-0309-reasoning"),
+            "intrinsic"
+        );
         assert_eq!(
             reasoning_type_for_model("xai-auth/grok-4.20-0309-non-reasoning"),
             "none"

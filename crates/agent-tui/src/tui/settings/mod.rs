@@ -482,10 +482,10 @@ mod thinking_options_tests {
         assert_eq!(super::reasoning_type_for_model(rt.model()), "effort");
         assert_eq!(
             thinking_options_for_model(rt.model()),
-            vec!["adaptive", "low", "medium", "high"]
+            vec!["adaptive", "low", "medium", "high", "xhigh"]
         );
 
-        apply(&mut rt, "xai-auth/grok-4.3");
+        apply(&mut rt, "xai-auth/grok-4.20-0309-reasoning");
         assert_eq!(super::reasoning_type_for_model(rt.model()), "intrinsic");
         assert_eq!(thinking_options_for_model(rt.model()), vec!["adaptive"]);
 
@@ -502,7 +502,7 @@ mod thinking_options_tests {
     #[test]
     fn snapshot_carries_reasoning_type_for_active_model() {
         let mut rt = synaps_cli::Runtime::new_headless();
-        rt.set_model("xai-auth/grok-4.3".to_string());
+        rt.set_model("xai-auth/grok-4.20-0309-reasoning".to_string());
         let registry = synaps_cli::skills::registry::CommandRegistry::new(&[], Vec::new());
         let snap = super::RuntimeSnapshot::from_runtime(&rt, &registry);
         assert_eq!(snap.reasoning_type, "intrinsic");
@@ -569,8 +569,8 @@ mod thinking_options_tests {
     fn xai_options_derive_from_exact_static_capabilities() {
         assert_eq!(
             thinking_options_for_model("xai-auth/grok-4.5"),
-            vec!["adaptive", "low", "medium", "high"],
-            "grok-4.5: documented low/medium/high, cannot be disabled → no off, no xhigh"
+            vec!["adaptive", "low", "medium", "high", "xhigh"],
+            "grok-4.5: documented low to xhigh, cannot be disabled → no off"
         );
         assert_eq!(
             thinking_options_for_model("xai-auth/grok-4.20-multi-agent-0309"),
@@ -578,8 +578,8 @@ mod thinking_options_tests {
         );
         assert_eq!(
             thinking_options_for_model("xai-auth/grok-4.3"),
-            vec!["adaptive"],
-            "no documented effort control → provider default only"
+            vec!["off", "adaptive", "low", "medium", "high", "xhigh"],
+            "documented with effort none"
         );
         assert_eq!(
             thinking_options_for_model("xai-auth/grok-4.20-0309-non-reasoning"),

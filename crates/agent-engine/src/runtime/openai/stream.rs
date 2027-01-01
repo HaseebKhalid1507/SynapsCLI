@@ -3923,6 +3923,48 @@ pub(crate) async fn call_xai_responses_stream_inner(
     trace: &crate::runtime::trace::TraceContext,
     exact_wire_bytes: bool,
 ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+    let sent = send_xai_responses(
+        cfg, broker, tools_schema, system_prompt, messages, tx, max_tokens, reasoning_level,
+        cancel, max_retries, trace, exact_wire_bytes,
+    )
+    .await;
+    // xAI reads an inline PDF but doesn't document it. If it ever refuses the
+    // request, the turn goes out once more without the PDF and says so.
+    let refused = sent.as_ref().err().is_some_and(|error| {
+        matches!(tr::broker_error_status(&error.to_string()), Some(400 | 415 | 422))
+    });
+    if !refused {
+        return sent;
+    }
+    let Some(messages) = crate::runtime::attachments::without_pdfs(messages, XAI_PDF_REFUSED) else {
+        return sent;
+    };
+    tracing::warn!("xAI refused the request with this file; sending it once more without the PDF");
+    send_xai_responses(
+        cfg, broker, tools_schema, system_prompt, &messages, tx, max_tokens, reasoning_level,
+        cancel, max_retries, trace, exact_wire_bytes,
+    )
+    .await
+}
+
+/// What a PDF leaves in the one repeated request after xAI refused it.
+const XAI_PDF_REFUSED: &str = "[PDF not sent: xAI refused the request with this file. Say so, and ask for its text or extract it with a tool if it is needed.]";
+
+#[allow(clippy::too_many_arguments)]
+async fn send_xai_responses(
+    cfg: &ProviderConfig,
+    broker: &std::sync::Arc<dyn crate::auth::CredentialBroker>,
+    tools_schema: &[Value],
+    system_prompt: &Option<String>,
+    messages: &[crate::SharedMessage],
+    tx: &mpsc::UnboundedSender<StreamEvent>,
+    max_tokens: Option<u32>,
+    reasoning_level: agent_core::reasoning::ReasoningLevel,
+    cancel: &tokio_util::sync::CancellationToken,
+    max_retries: u32,
+    trace: &crate::runtime::trace::TraceContext,
+    exact_wire_bytes: bool,
+) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
     let (tools, names) = translate::tools_to_responses(tools_schema);
     let input = codex_input_messages(translate::messages_to_oai(messages, system_prompt, &names));
     // Pure, validated body construction — rejects unsupported reasoning
@@ -4429,7 +4471,8 @@ pub(crate) fn take_preamble_nudge(
 /// `docs/specs/anthropic-xai-reasoning-modes-spec.md` BEFORE any credential or
 /// network access, via the shared per-provider validator:
 /// - `Off` is rejected (never silently omitted) on models whose reasoning
-///   cannot be disabled; on the non-reasoning model it is trivially omission.
+///   cannot be disabled and sent as effort `none` where it can; on the
+///   non-reasoning model it is trivially omission.
 /// - `Adaptive` omits the `reasoning` field → documented provider default.
 /// - Named levels are emitted as exact `reasoning:{effort:"..."}` only when
 ///   the exact model id documents them; otherwise `Err` (fail closed).
@@ -4449,6 +4492,8 @@ pub(crate) fn build_xai_body(
     body.insert("model".into(), json!(model));
     body.insert("input".into(), input);
     body.insert("stream".into(), json!(true));
+    // The whole history travels in `input`; xAI keeps no copy of the turn.
+    body.insert("store".into(), json!(false));
     if !tools.is_empty() {
         body.insert("tools".into(), Value::Array(tools));
     }
@@ -4456,9 +4501,19 @@ pub(crate) fn build_xai_body(
         body.insert("max_output_tokens".into(), json!(max));
     }
     match level {
-        // Off (validated: only reachable where reasoning is absent/disableable)
-        // and Adaptive: omit `reasoning` — provider default applies.
-        ReasoningLevel::Off | ReasoningLevel::Adaptive => {}
+        // Adaptive: omit `reasoning`, the provider default applies.
+        ReasoningLevel::Adaptive => {}
+        // Off (validated): `none` where reasoning can be switched off; a
+        // non-reasoning model takes no `reasoning` field at all.
+        ReasoningLevel::Off => {
+            use crate::runtime::openai::catalog::{xai_capability, XaiReasoningCapability};
+            if matches!(
+                xai_capability(model),
+                Some(XaiReasoningCapability::Effort { .. })
+            ) {
+                body.insert("reasoning".into(), json!({ "effort": "none" }));
+            }
+        }
         l => {
             body.insert("reasoning".into(), json!({ "effort": l.as_str() }));
         }
@@ -4490,11 +4545,13 @@ mod xai_tests {
             (ReasoningLevel::Low, "low"),
             (ReasoningLevel::Medium, "medium"),
             (ReasoningLevel::High, "high"),
+            (ReasoningLevel::XHigh, "xhigh"),
         ] {
             let body = body_for("grok-4.5", level).expect("supported effort");
             assert_eq!(body["reasoning"], json!({"effort": effort}), "{level}");
             assert_eq!(body["model"], "grok-4.5");
             assert_eq!(body["stream"], json!(true));
+            assert_eq!(body["store"], json!(false));
             assert_eq!(body["max_output_tokens"], json!(1024));
         }
     }
@@ -4518,10 +4575,10 @@ mod xai_tests {
             assert_eq!(body["max_output_tokens"], 1024);
             assert!(body.get("messages").is_none());
             assert!(body.get("reasoning_effort").is_none());
-            // Default ciphertext does not require opting into include or
-            // changing storage policy (official docs say ignoring it works).
+            // Default ciphertext does not require opting into include
+            // (official docs say ignoring it works).
             assert!(body.get("include").is_none());
-            assert!(body.get("store").is_none());
+            assert_eq!(body["store"], json!(false));
         }
         assert!(body_for("grok-4.7", ReasoningLevel::Adaptive).unwrap().get("reasoning").is_none());
         for level in [ReasoningLevel::Off, ReasoningLevel::Max, ReasoningLevel::Ultra, ReasoningLevel::UltraCode] {
@@ -4565,7 +4622,6 @@ mod xai_tests {
             "grok-4.5-latest",
             "grok-4.6",
             "grok-4.20-multi-agent-0309",
-            "grok-4.3",
         ] {
             let err = body_for(model, ReasoningLevel::Off).unwrap_err();
             assert!(err.contains(model), "{model}: {err}");
@@ -4573,25 +4629,42 @@ mod xai_tests {
         // Non-reasoning model: Off is trivially satisfied by omission.
         let body = body_for("grok-4.20-0309-non-reasoning", ReasoningLevel::Off).unwrap();
         assert!(body.get("reasoning").is_none());
+        // Documented as switchable: an explicit `none`, not omission (the
+        // default is `low`).
+        for model in ["grok-4.3", "grok-4.3-latest"] {
+            let body = body_for(model, ReasoningLevel::Off).unwrap();
+            assert_eq!(body["reasoning"], json!({"effort": "none"}), "{model}");
+        }
     }
 
     #[test]
     fn unsupported_named_efforts_are_rejected_pre_network() {
-        // 4.5/4.6 have no documented xhigh; max/ultra never exist on xAI.
-        for level in [
-            ReasoningLevel::XHigh,
-            ReasoningLevel::Max,
-            ReasoningLevel::Ultra,
-        ] {
+        for level in [ReasoningLevel::Max, ReasoningLevel::Ultra] {
             assert!(body_for("grok-4.5", level).is_err(), "{level}");
             assert!(body_for("grok-4.6", level).is_err(), "{level}");
         }
         // Intrinsic-reasoning models have no documented effort control.
-        assert!(body_for("grok-4.3", ReasoningLevel::Medium).is_err());
+        assert!(body_for("grok-4.20-0309-reasoning", ReasoningLevel::Medium).is_err());
         // Non-reasoning models reject named reasoning outright.
         assert!(body_for("grok-4.20-0309-non-reasoning", ReasoningLevel::Medium).is_err());
         // Unknown exact ids fail closed.
         assert!(body_for("grok-9000", ReasoningLevel::Medium).is_err());
+    }
+
+    #[test]
+    fn grok5_beta_sends_its_documented_efforts() {
+        for (level, effort) in [
+            (ReasoningLevel::Low, "low"),
+            (ReasoningLevel::Medium, "medium"),
+            (ReasoningLevel::High, "high"),
+            (ReasoningLevel::Max, "max"),
+        ] {
+            let body = body_for("grok-5-beta", level).unwrap();
+            assert_eq!(body["reasoning"], json!({"effort": effort}));
+        }
+        for level in [ReasoningLevel::Off, ReasoningLevel::XHigh] {
+            assert!(body_for("grok-5-beta", level).is_err(), "{level}");
+        }
     }
 
     #[test]
@@ -4650,6 +4723,7 @@ mod xai_capacity_retry_tests {
         "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":7,\"output_tokens\":2}}}\n\n",
     );
 
+    /// (A body `HTTP 400 Bad Request` is that refusal instead of a stream.)
     /// Serves `bodies[n]` for the n-th `proxy_stream` call (the last body
     /// repeats once exhausted) and records every request body it saw.
     struct ScriptedXaiBroker {
@@ -4679,6 +4753,11 @@ mod xai_capacity_retry_tests {
             let n = self.calls.fetch_add(1, Ordering::SeqCst);
             self.seen.lock().unwrap().push(request);
             let body = self.bodies[n.min(self.bodies.len() - 1)];
+            if let Some(status) = body.strip_prefix("HTTP ") {
+                return Err(BrokerError::Transport(format!(
+                    "provider request failed: {status}"
+                )));
+            }
             Ok(Box::pin(futures::stream::iter(vec![Ok(
                 bytes::Bytes::from(body),
             )])))
@@ -4778,6 +4857,14 @@ mod xai_capacity_retry_tests {
     }
 
     async fn run_xai(bodies: Vec<&'static str>, max_retries: u32) -> Run {
+        run_xai_with(bodies, max_retries, &[]).await
+    }
+
+    async fn run_xai_with(
+        bodies: Vec<&'static str>,
+        max_retries: u32,
+        messages: &[crate::SharedMessage],
+    ) -> Run {
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let broker: Arc<dyn crate::auth::CredentialBroker> = Arc::new(ScriptedXaiBroker {
@@ -4796,7 +4883,7 @@ mod xai_capacity_retry_tests {
             &broker,
             &[],
             &Some("system".to_string()),
-            &[],
+            messages,
             &tx,
             None,
             agent_core::reasoning::ReasoningLevel::Adaptive,
@@ -4828,6 +4915,50 @@ mod xai_capacity_retry_tests {
                 _ => None,
             })
             .collect()
+    }
+
+    const REFUSED: &str = "HTTP 400 Bad Request";
+
+    fn pdf_history() -> Vec<crate::SharedMessage> {
+        vec![Arc::new(json!({"role": "user", "content": [
+            {"type": "text", "text": "what does it say?"},
+            {"type": "document", "title": "report.pdf", "source":
+                {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}},
+        ]}))]
+    }
+
+    fn wire(request: &ProxyRequest) -> String {
+        request.body.as_ref().unwrap().to_string()
+    }
+
+    /// The undocumented inline PDF stops being taken: one more request, the
+    /// same turn with a note in the file's place.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_pdf_goes_out_once_more_as_a_note() {
+        let history = pdf_history();
+        let run = run_xai_with(vec![REFUSED, XAI_SUCCESS_SSE], 3, &history).await;
+        assert_eq!(run.result.unwrap()["content"][0]["text"], "GROK_OK");
+        assert_eq!(run.calls, 2);
+        assert!(wire(&run.seen[0]).contains("data:application/pdf;base64,JVBERi0="));
+        let second = wire(&run.seen[1]);
+        assert!(!second.contains("application/pdf") && !second.contains("JVBERi0="), "{second}");
+        assert!(second.contains("PDF not sent") && second.contains("what does it say?"));
+        // The conversation itself still has the file.
+        assert_eq!(history, pdf_history());
+
+        let run = run_xai_with(vec![REFUSED], 3, &history).await;
+        assert_eq!(run.calls, 2, "never a third request");
+        assert!(run.result.unwrap_err().to_string().contains("400"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn other_refusals_are_not_sent_again() {
+        let text = [Arc::new(json!({"role": "user", "content": "hello"}))];
+        assert_eq!(run_xai_with(vec![REFUSED], 3, &text).await.calls, 1);
+        for status in ["HTTP 401 Unauthorized", "HTTP 404 Not Found", "HTTP 429 Too Many Requests"] {
+            let run = run_xai_with(vec![status], 3, &pdf_history()).await;
+            assert_eq!(run.calls, 1, "{status}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

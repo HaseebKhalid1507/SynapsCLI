@@ -332,7 +332,7 @@ fn remove_favorite_compat(id: &str) {
 /// the eleven source-controlled OAuth slugs (`codex_static_catalog_models`)
 /// and must never be replaced by live `/models` results.
 pub(crate) fn auto_refresh_catalog_providers() -> &'static [&'static str] {
-    &["anthropic"]
+    &["anthropic", "xai-auth"]
 }
 
 /// Providers whose model lists are source-controlled: any live/injected
@@ -2069,14 +2069,16 @@ mod tests {
     }
 
     /// (a) Auto refresh must exclude openai-codex (its picker rows are
-    /// hardcoded OAuth slugs) while retaining live Anthropic discovery.
+    /// hardcoded OAuth slugs) while retaining live Anthropic and xAI discovery.
     #[test]
-    fn auto_refresh_excludes_openai_codex_but_retains_anthropic() {
+    fn auto_refresh_excludes_openai_codex_but_retains_anthropic_and_xai() {
         let providers = auto_refresh_catalog_providers();
-        assert!(
-            providers.contains(&"anthropic"),
-            "anthropic live discovery must be preserved: {providers:?}"
-        );
+        for live in ["anthropic", "xai-auth"] {
+            assert!(
+                providers.contains(&live),
+                "{live} live discovery must be preserved: {providers:?}"
+            );
+        }
         assert!(
             !providers.contains(&"openai-codex"),
             "openai-codex picker rows are hardcoded — no auto catalog refresh: {providers:?}"

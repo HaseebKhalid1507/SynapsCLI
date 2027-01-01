@@ -49,6 +49,10 @@ use super::storage;
 
 /// Maximum serialized size of a proxy request body.
 pub const MAX_PROXY_REQUEST_BYTES: usize = 2 * 1024 * 1024;
+/// The same bound for an xAI Responses request this process sends itself: it
+/// carries the conversation's pictures and PDFs inline. Requests that reach a
+/// broker over HTTP, sent or served, keep [`MAX_PROXY_REQUEST_BYTES`].
+pub const MAX_LOCAL_XAI_REQUEST_BYTES: usize = 24 * 1024 * 1024;
 /// Maximum buffered (non-streaming) response body size.
 pub const MAX_PROXY_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 /// Historical cap for upstream error-body snippets. Upstream/broker error
@@ -363,6 +367,22 @@ impl ProxyRequest {
     /// Validate provider identity and path shape. Fail closed on anything
     /// that could redirect a broker-owned credential.
     pub fn validate(&self) -> Result<(), BrokerError> {
+        self.validate_with_limit(MAX_PROXY_REQUEST_BYTES)
+    }
+
+    /// [`Self::validate`] for the broker inside this process, where the body
+    /// crosses no HTTP hop before the provider.
+    fn validate_local(&self) -> Result<(), BrokerError> {
+        let media_route = self.path == "/responses"
+            && self.base_provider().is_ok_and(|provider| provider == "xai-auth");
+        self.validate_with_limit(if media_route {
+            MAX_LOCAL_XAI_REQUEST_BYTES
+        } else {
+            MAX_PROXY_REQUEST_BYTES
+        })
+    }
+
+    fn validate_with_limit(&self, max_bytes: usize) -> Result<(), BrokerError> {
         let (provider, _account) = self.split_provider()?;
         let provider = provider.as_str();
         if provider != LOCAL_PROVIDER_KEY
@@ -387,7 +407,11 @@ impl ProxyRequest {
         // Per-provider endpoint allowlist: a signed proxy request can only
         // reach the cataloged inference/model paths, never other same-host
         // endpoints (key management, billing, admin, …).
-        let oauth_path_allowed = provider == "xai-auth" && self.path == "/responses"
+        // xAI: Responses inference plus the two read-only model lists.
+        let oauth_path_allowed = provider == "xai-auth"
+            && (self.path == "/responses"
+                || self.method == ProxyMethod::Get
+                    && matches!(self.path.as_str(), "/models" | "/language-models"))
             || provider == "github-copilot"
                 && matches!(
                     self.path.as_str(),
@@ -431,9 +455,9 @@ impl ProxyRequest {
             (None, None) => None,
         };
         if let Some(size) = size {
-            if size > MAX_PROXY_REQUEST_BYTES {
+            if size > max_bytes {
                 return Err(BrokerError::Denied(format!(
-                    "request body exceeds the {MAX_PROXY_REQUEST_BYTES}-byte broker limit"
+                    "request body exceeds the {max_bytes}-byte broker limit"
                 )));
             }
         }
@@ -3492,7 +3516,7 @@ impl LocalBroker {
     }
 
     async fn send(&self, request: &ProxyRequest) -> Result<reqwest::Response, BrokerError> {
-        request.validate()?;
+        request.validate_local()?;
         let (provider_key, explicit_account) = request.split_provider()?;
         let provider_key = provider_key.as_str();
         // OAuth-proxied providers: resolve ONE credential (explicit account
@@ -5713,6 +5737,71 @@ mod tests {
         match req.validate() {
             Err(BrokerError::Denied(msg)) => assert!(msg.contains("byte"), "got: {msg}"),
             other => panic!("oversize body must be denied, got {other:?}"),
+        }
+    }
+
+    /// xAI: Responses inference and the two read-only model lists, nothing
+    /// else on that host.
+    #[test]
+    fn proxy_allows_only_pinned_xai_paths() {
+        let request = |method, path: &str| ProxyRequest {
+            provider: "xai-auth".into(),
+            method,
+            path: path.into(),
+            body: None,
+            stream: false,
+            body_bytes: None,
+        };
+        for (method, path) in [
+            (ProxyMethod::Post, "/responses"),
+            (ProxyMethod::Get, "/models"),
+            (ProxyMethod::Get, "/language-models"),
+        ] {
+            assert!(request(method, path).validate().is_ok(), "{path}");
+        }
+        for (method, path) in [
+            (ProxyMethod::Post, "/models"),
+            (ProxyMethod::Post, "/language-models"),
+            (ProxyMethod::Get, "/api-key"),
+            (ProxyMethod::Get, "/files"),
+            (ProxyMethod::Get, "/models/../api-key"),
+            (ProxyMethod::Get, "/models?x=1"),
+        ] {
+            assert!(
+                matches!(request(method, path).validate(), Err(BrokerError::Denied(_))),
+                "{path}"
+            );
+        }
+    }
+
+    /// Pictures and PDFs travel inline to xAI: the in-process broker takes a
+    /// larger body for that one route; over HTTP the usual limit stays.
+    #[test]
+    fn only_local_xai_responses_take_a_larger_body() {
+        let request = |provider: &str, path: &str, size: usize| ProxyRequest {
+            provider: provider.into(),
+            method: ProxyMethod::Post,
+            path: path.into(),
+            body: None,
+            stream: true,
+            body_bytes: Some(bytes::Bytes::from(vec![b'x'; size])),
+        };
+        let large = MAX_PROXY_REQUEST_BYTES + 1;
+        let xai = request("xai-auth", "/responses", large);
+        assert!(xai.validate_local().is_ok());
+        assert!(xai.validate().is_err());
+        assert!(request("xai-auth@work", "/responses", large).validate_local().is_ok());
+        for other in [
+            request("groq", "/chat/completions", large),
+            request("github-copilot", "/responses", large),
+            request("xai-auth", "/responses", MAX_LOCAL_XAI_REQUEST_BYTES + 1),
+        ] {
+            assert!(
+                matches!(other.validate_local(), Err(BrokerError::Denied(_))),
+                "{} {}",
+                other.provider,
+                other.path
+            );
         }
     }
 
