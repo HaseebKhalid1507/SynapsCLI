@@ -131,14 +131,25 @@ fn hangs(chunks: &[Result<&'static str, &'static str>]) -> Script {
 }
 
 /// A broker that answers each `proxy_stream` with the next script.
-struct ScriptedBroker(Mutex<VecDeque<Script>>);
+struct ScriptedBroker(Mutex<VecDeque<Script>>, crate::auth::AccountSelector);
 
 fn scripted(scripts: Vec<Script>) -> Arc<dyn CredentialBroker> {
-    Arc::new(ScriptedBroker(Mutex::new(scripts.into())))
+    scripted_for_account(scripts, "auto")
+}
+
+fn scripted_for_account(scripts: Vec<Script>, slot: &str) -> Arc<dyn CredentialBroker> {
+    Arc::new(ScriptedBroker(
+        Mutex::new(scripts.into()),
+        crate::auth::AccountSelector::parse(slot).unwrap(),
+    ))
 }
 
 #[async_trait]
 impl CredentialBroker for ScriptedBroker {
+    fn account_selector(&self, _: crate::auth::OAuthProviderId) -> crate::auth::AccountSelector {
+        self.1.clone()
+    }
+
     async fn access_token(
         &self,
         _p: agent_core::auth::OAuthProviderId,
@@ -1025,6 +1036,24 @@ async fn cache_reuse_distinguishes_missing_from_explicit_zero_on_both_wires() {
         assert_eq!(traces[0].outcome.usage.unwrap().cache_read_tokens, None);
         assert_eq!(traces[1].outcome.usage.unwrap().cache_read_tokens, Some(0));
     }
+}
+
+#[tokio::test]
+async fn responses_compare_visible_slots_even_without_a_routing_key() {
+    let s = session();
+    for slot in ["private-a", "private-a", "private-b", "auto", "auto"] {
+        let broker = scripted_for_account(vec![ends(&[Ok(CODEX_WITH_CACHE_WRITES)])], slot);
+        drive_xai(broker, &s.request_trace("xai-auth/grok-4.7"), 0, None)
+            .await
+            .unwrap();
+    }
+    let rows = s.api_log_records();
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[1]["cache_reuse"]["changes"]["account"], false);
+    assert_eq!(rows[2]["cache_reuse"]["changes"]["account"], true);
+    assert_eq!(rows[3]["cache_reuse"]["changes"]["account"], true);
+    assert!(rows[4]["cache_reuse"]["changes"].get("account").is_none());
+    assert!(!serde_json::to_string(&rows).unwrap().contains("private-"));
 }
 
 #[tokio::test]
