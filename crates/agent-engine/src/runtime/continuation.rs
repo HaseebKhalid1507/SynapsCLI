@@ -1785,6 +1785,8 @@ impl crate::Runtime {
     /// Authority and opt-in configuration remain runtime-owned. Never carry a
     /// previous conversation's model-authored note or phase into the next one.
     pub fn reset_context_continuation(&self, session_id: &str, messages: &[SharedMessage]) {
+        // Includes /clear, RPC new_session and in-place compaction/reload.
+        self.xai_affinity.reset();
         {
             let mut state = self
                 .continuation
@@ -5986,6 +5988,54 @@ mod calibration_transport_tests {
         m.extend((0..260).map(event));
         m.push(Arc::new(json!({"role":"user","content":"next"})));
         m
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(synaps_base_dir)]
+    async fn committed_rollover_rotates_xai_key_before_sending_the_new_window() {
+        let _base = crate::test_env::BaseDirGuard::new();
+        let keys = Arc::new(Mutex::new(Vec::new()));
+        let seen = keys.clone();
+        let app = Router::new().route(
+            "/proxy",
+            post(move |body: String| {
+                let seen = seen.clone();
+                async move {
+                    let request: Value = serde_json::from_str(&body).unwrap();
+                    let key = request["body"]["prompt_cache_key"].as_str().unwrap();
+                    seen.lock().unwrap().push(key.to_owned());
+                    (
+                        [("content-type", "text/event-stream")],
+                        concat!(
+                            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+                            "data: {\"type\":\"response.completed\"}\n\n",
+                        ),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut rt = runtime();
+        rt.credential_source = crate::auth::CredentialSource::Remote {
+            endpoint: format!("http://{addr}"),
+            machine_token: "fixture-only".into(),
+        };
+        rt.set_model("xai-auth/grok-4.5".into());
+        rt.set_env(Some(vec![("SYNAPS_XAI_CACHE_AFFINITY".into(), "1".into())]));
+        turn(&rt).await;
+        low_thresholds(&rt);
+        let out = turn_with(&rt, big_history(), Default::default()).await;
+        assert_eq!(out.heads.len(), 1);
+        let mut history = out.history;
+        history.push(Arc::new(json!({"role":"user","content":"continue"})));
+        let next = turn_with(&rt, history, Default::default()).await;
+        assert!(next.heads.is_empty());
+        let keys = keys.lock().unwrap();
+        assert_eq!(keys.len(), 3);
+        assert_ne!(keys[0], keys[1]);
+        assert_eq!(keys[1], keys[2]);
     }
 
     /// Size of the first durable head of a forced rollover after a turn

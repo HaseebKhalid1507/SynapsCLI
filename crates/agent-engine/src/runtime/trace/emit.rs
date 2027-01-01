@@ -143,6 +143,9 @@ impl TraceSink for CollectingTraceSink {
 /// session identity, and metadata-only degradation counters.
 #[derive(Clone)]
 pub struct TraceContext {
+    /// Private carrier for runtime turns only, including when tracing is off.
+    /// Never part of Debug, a trace record, or a public session handle.
+    pub(in crate::runtime) xai_affinity: crate::runtime::xai_affinity::Affinity,
     sink: Arc<dyn TraceSink>,
     session_id: TraceId,
     /// `None` → the installation default key path.
@@ -273,6 +276,7 @@ impl TraceContext {
             TraceId::new(format!("session-{}-{}-{seq}", std::process::id(), unix_ms_now()))
                 .expect("generated session id is valid");
         Self {
+            xai_affinity: Default::default(),
             sink,
             session_id,
             key_path: None,
@@ -297,6 +301,7 @@ impl TraceContext {
     /// inherited: the caller attaches them explicitly.
     pub fn fork_with_sink(&self, sink: Arc<dyn TraceSink>) -> Self {
         Self {
+            xai_affinity: self.xai_affinity.clone(),
             sink,
             session_id: self.session_id.clone(),
             key_path: self.key_path.clone(),
@@ -378,7 +383,7 @@ impl TraceContext {
     /// body only — never headers or credentials.
     pub fn capture_request_content(&self, request_id: &TraceId, body_bytes: &[u8]) {
         if let Some(capture) = &self.content_capture {
-            capture.capture(request_id, body_bytes);
+            capture.capture_body(request_id, body_bytes, self.xai_affinity.enabled());
         }
     }
 

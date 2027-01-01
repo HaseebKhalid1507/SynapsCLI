@@ -193,6 +193,15 @@ impl ContentCapture {
     /// private bundle. Never fails the request — any error is logged as
     /// metadata and the capture is simply lost. Fires at most once.
     pub fn capture(&self, request_id: &TraceId, body_bytes: &[u8]) {
+        self.capture_body(request_id, body_bytes, false);
+    }
+
+    pub(super) fn capture_body(
+        &self,
+        request_id: &TraceId,
+        body_bytes: &[u8],
+        redact_xai_affinity: bool,
+    ) {
         if self.consumed.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -207,6 +216,13 @@ impl ContentCapture {
         } else {
             match serde_json::from_slice::<serde_json::Value>(body_bytes) {
                 Ok(mut value) => {
+                    // Strip the private routing field from the capture copy only.
+                    // Leave the exact wire digest and other providers untouched.
+                    if redact_xai_affinity {
+                        if let Some(body) = value.as_object_mut() {
+                            body.remove("prompt_cache_key");
+                        }
+                    }
                     scrub_media_content(&mut value);
                     super::export::redact_value(&mut value);
                     Some(value)

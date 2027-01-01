@@ -1741,6 +1741,7 @@ impl StreamMethods {
                                     &memory_backend,
                                     cwd.as_deref(),
                                 )?;
+                                options.trace.xai_affinity.reset();
                                 budget_meter.start_context_segment();
                                 segment_has_provider_round = false;
                                 let window = continuation
@@ -1887,6 +1888,7 @@ impl StreamMethods {
                             messages = successor;
                             worker_policy_state.reset();
                             worker_window = report.window;
+                            options.trace.xai_affinity.reset();
                             first_request_of_window = true;
                             send_history!(clone);
                             // Already published: the next round checkpoint
