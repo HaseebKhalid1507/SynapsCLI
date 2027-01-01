@@ -18,6 +18,7 @@ mod auth;
 #[cfg(test)]
 mod body_golden;
 pub mod budget;
+mod cache_continuity;
 mod cache_diagnosis;
 pub(crate) mod cloud_invoke;
 pub mod compaction;
@@ -691,7 +692,7 @@ pub struct Runtime {
     /// Last foreground Anthropic message id (`msg_...`) — threaded into the
     /// next request's `diagnostics.previous_message_id` when diagnostics is
     /// on. Fresh per clone, shared by `share_ttl_latches`.
-    last_msg_id: Arc<Mutex<Option<String>>>,
+    last_msg_id: cache_diagnosis::LastMessage,
     /// Set once the API rejected cache diagnostics: off for the session.
     /// Shared across `Clone` (subagents never re-probe a rejecting API).
     cache_diag_rejected: Arc<std::sync::atomic::AtomicBool>,
@@ -1717,6 +1718,7 @@ impl Runtime {
     pub fn begin_conversation(&mut self, id: Option<String>) {
         self.session_allow_all.revoke();
         self.session_allow_all = std::sync::Arc::new(crate::tools::SessionConfirmLatch::new());
+        self.cache_anchor.clear_continuity();
         // New conversation, new cache-diagnosis chain (cleared in place so
         // shared driver/ping clones see it too).
         *self
@@ -3631,7 +3633,7 @@ impl Runtime {
             thinking_display: self.wire_thinking_display(),
             // Placeholder: the stream loop sets it per round once it has
             // applied request-local image retention.
-            retention_frontier: None,
+            retention: Default::default(),
             trace: self.effective_trace_context(),
             request_correlation: None,
             suppress_stream_deltas: false,

@@ -559,7 +559,7 @@ mod tests {
     fn already(retired: usize) -> Retention {
         Retention {
             retired,
-            frontier: None,
+            ..Retention::default()
         }
     }
     fn enforce(messages: &mut [SharedMessage], cache: &Mutex<Cache>) -> Result<usize, String> {
@@ -873,7 +873,7 @@ mod tests {
                 .find("HelperMethods::wire_tool_references(&mut cleaned_messages")
                 .unwrap();
             let project = source
-                .find("image_limits::enforce_image_limits(&mut cleaned_messages, retention)")
+                .find("image_limits::enforce_image_limits(&mut cleaned_messages, original)")
                 .unwrap();
             let check = source
                 .find("attachments::validate_messages(model, &cleaned_messages)")
@@ -891,7 +891,8 @@ mod tests {
                 .unwrap();
             assert!(first < replay && replay < project && project < check);
             assert!(check < anchor && anchor < sanitize);
-            assert!(check < sanitize && sanitize < wire && wire < marker);
+            let sticky = source.find("cache_continuity::Plan::prepare(").unwrap();
+            assert!(check < sanitize && sanitize < wire && wire < marker && marker < sticky);
         }
     }
     /// A query job (`without_waiting`) never queues on the decoder: with the

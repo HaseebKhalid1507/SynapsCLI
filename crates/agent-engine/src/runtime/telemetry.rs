@@ -323,6 +323,9 @@ pub struct TelemetryRecord {
     pub ratelimit: Option<RateLimitRecord>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_diag: Option<CacheDiagRecord>,
+    /// Local evidence, separate from the provider's divergence reason.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_continuity: Option<super::cache_continuity::Evidence>,
     pub context: ContextRecord,
     /// `true` only on prompt-cache keep-warm pings (task #444) so telemetry
     /// can separate pings from real turns. Absent on every turn record.

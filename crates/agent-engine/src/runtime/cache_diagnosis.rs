@@ -26,7 +26,10 @@ use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use super::cache_continuity::Tag;
 use crate::runtime::trace::{CacheMissReason, ServerCacheDiagnosis};
+
+pub(super) type LastMessage = Arc<Mutex<Option<(String, Option<Tag>)>>>;
 
 /// The cache-diagnosis beta token.
 pub(crate) const CACHE_DIAGNOSIS_BETA: &str = "cache-diagnosis-2026-04-07";
@@ -36,12 +39,12 @@ pub(crate) const CACHE_DIAGNOSIS_BETA: &str = "cache-diagnosis-2026-04-07";
 /// every clone observes the same chain.
 #[derive(Debug, Clone, Default)]
 pub struct CacheDiagnosis {
-    last_msg_id: Arc<Mutex<Option<String>>>,
+    last_msg_id: LastMessage,
     rejected: Arc<AtomicBool>,
 }
 
 impl CacheDiagnosis {
-    pub(crate) fn new(last_msg_id: Arc<Mutex<Option<String>>>, rejected: Arc<AtomicBool>) -> Self {
+    pub(super) fn new(last_msg_id: LastMessage, rejected: Arc<AtomicBool>) -> Self {
         Self {
             last_msg_id,
             rejected,
@@ -53,23 +56,30 @@ impl CacheDiagnosis {
         !self.rejected.load(Ordering::Relaxed)
     }
 
+    #[cfg(test)]
     pub(crate) fn previous_message_id(&self) -> Option<String> {
         self.last_msg_id
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .as_ref()
+            .map(|(id, _)| id.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record(&self, id: &str) {
+        self.record_for(id, None);
     }
 
     /// Advance the chain. Only `msg_…` ids are kept: the API 400s on any
     /// other `previous_message_id`, so a malformed id must never be sent.
-    pub(crate) fn record(&self, id: &str) {
+    pub(super) fn record_for(&self, id: &str, binding: Option<Tag>) {
         if !id.starts_with("msg_") {
             return;
         }
         *self
             .last_msg_id
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(id.to_string());
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((id.to_string(), binding));
     }
 
     /// Latch diagnostics off for the session. Logs once.
@@ -92,13 +102,22 @@ pub(super) struct DiagnosticsParam {
 /// `diagnostics` for a request with these options: `None` when the setting
 /// is off, latched off, or the request is a keep-warm ping or a compaction
 /// summary (neither is a link of the foreground chain).
-pub(super) fn diagnostics_for(options: &super::api::ApiOptions) -> Option<DiagnosticsParam> {
+pub(super) fn diagnostics_for(
+    options: &super::api::ApiOptions,
+    binding: Option<Tag>,
+) -> Option<DiagnosticsParam> {
     if options.keepwarm.is_some() || options.compaction.is_some() {
         return None;
     }
     let chain = options.cache_diagnosis.as_ref().filter(|c| c.active())?;
     Some(DiagnosticsParam {
-        previous_message_id: chain.previous_message_id(),
+        previous_message_id: chain
+            .last_msg_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|(_, old)| *old == binding)
+            .map(|(id, _)| id.clone()),
     })
 }
 
@@ -145,6 +164,22 @@ pub(super) fn strip_diagnostics(body: &[u8], param: &DiagnosticsParam) -> Option
     let rest = body.strip_prefix(prefix.as_slice())?;
     let mut out = Vec::with_capacity(rest.len() + 1);
     out.push(b'{');
+    out.extend_from_slice(rest);
+    Some(out)
+}
+
+/// Reset only the diagnostic link on a credential hop. Do not reassemble
+/// the history or drop the opt-in / beta header.
+pub(super) fn restart(body: &[u8], param: &mut DiagnosticsParam) -> Option<Vec<u8>> {
+    let previous = serde_json::to_vec(param).ok()?;
+    let prefix = b"{\"diagnostics\":";
+    let rest = body
+        .strip_prefix(prefix.as_slice())?
+        .strip_prefix(previous.as_slice())?;
+    param.previous_message_id = None;
+    let mut out = Vec::with_capacity(body.len());
+    out.extend_from_slice(prefix);
+    serde_json::to_writer(&mut out, param).ok()?;
     out.extend_from_slice(rest);
     Some(out)
 }
@@ -292,7 +327,7 @@ mod tests {
     #[test]
     fn off_path_sends_nothing() {
         let off = ApiOptions::default();
-        assert_eq!(diagnostics_for(&off), None);
+        assert_eq!(diagnostics_for(&off, None), None);
         assert!(!wants_beta_header("api_key", &off));
     }
 
@@ -300,14 +335,14 @@ mod tests {
     fn first_request_opts_in_with_null_then_threads_the_id() {
         let c = chain();
         assert_eq!(
-            diagnostics_for(&on(&c)),
+            diagnostics_for(&on(&c), None),
             Some(DiagnosticsParam {
                 previous_message_id: None
             })
         );
         c.record("msg_01abc");
         assert_eq!(
-            diagnostics_for(&on(&c))
+            diagnostics_for(&on(&c), None)
                 .unwrap()
                 .previous_message_id
                 .as_deref(),
@@ -334,7 +369,7 @@ mod tests {
             }),
             ..on(&c)
         };
-        assert_eq!(diagnostics_for(&ping), None);
+        assert_eq!(diagnostics_for(&ping, None), None);
         assert!(
             wants_beta_header("api_key", &ping),
             "header parity with the turn"
@@ -361,7 +396,7 @@ mod tests {
             ApiMethods::build_beta_header("api_key", &on(&c), model),
             None
         );
-        assert_eq!(diagnostics_for(&on(&c)), None);
+        assert_eq!(diagnostics_for(&on(&c), None), None);
     }
 
     #[test]
@@ -469,6 +504,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn account_change_starts_with_null_and_preserves_the_rest_of_the_body() {
+        let c = chain();
+        let a = Some(super::super::cache_continuity::tag("first"));
+        let b = Some(super::super::cache_continuity::tag("second"));
+        c.record_for("msg_first", a);
+        let mut same = diagnostics_for(&on(&c), a).unwrap();
+        assert_eq!(same.previous_message_id.as_deref(), Some("msg_first"));
+        let changed = diagnostics_for(&on(&c), b).unwrap();
+        assert_eq!(changed.previous_message_id, None);
+        let model = "claude-sonnet-4-6";
+        let body = body_bytes(Some(same.clone()), model);
+        assert_eq!(
+            restart(&body, &mut same).unwrap(),
+            body_bytes(Some(changed.clone()), model)
+        );
+        assert_eq!(same, changed);
+        assert_eq!(restart(&body, &mut same), None);
+    }
+
     // ── transport (loopback) ────────────────────────────────────────────
 
     type Captured = Arc<Mutex<Vec<(Option<String>, Value)>>>;
@@ -497,6 +552,10 @@ mod tests {
     /// `msg_1`, `msg_2`, … and a `system_changed` diagnosis from the second
     /// response on.
     async fn stub(reject: usize) -> (String, Captured) {
+        stub_with_cache(reject, 0).await
+    }
+
+    async fn stub_with_cache(reject: usize, cached: u64) -> (String, Captured) {
         let captured: Captured = Arc::new(Mutex::new(Vec::new()));
         let hits = Arc::new(AtomicUsize::new(0));
         let rejected = Arc::new(AtomicUsize::new(0));
@@ -531,7 +590,10 @@ mod tests {
                     (
                         StatusCode::OK,
                         [("content-type", "text/event-stream")],
-                        sse(&format!("msg_{n}"), diag),
+                        sse(&format!("msg_{n}"), diag).replace(
+                            "\"cache_read_input_tokens\":0",
+                            &format!("\"cache_read_input_tokens\":{cached}"),
+                        ),
                     )
                         .into_response()
                 }
@@ -596,6 +658,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn worker_moves_only_the_retention_marker_on_the_actual_wire() {
+        use crate::runtime::cache_continuity::tests::history;
+        use crate::runtime::image_retention::round_images;
+        use crate::runtime::openai::catalog::CodexRequestRole;
+        let (url, captured) = stub_with_cache(0, 90_000).await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let w = writer(tmp.path());
+        let mut o = ApiOptions {
+            codex_request_role: CodexRequestRole::Worker,
+            anthropic_base_url: Some(url),
+            cache_anchor: Some(Default::default()),
+            telemetry: Some(w.clone()),
+            ..Default::default()
+        };
+        let model = "claude-sonnet-4-6";
+        for n in 1..=5 {
+            let h = history(70, n);
+            let round = round_images(model, CodexRequestRole::Worker, &h).unwrap();
+            o.retention = round.applied();
+            let (tx, _rx) = mpsc::unbounded_channel::<StreamEvent>();
+            ApiMethods::call_api_stream(
+                &auth(),
+                &reqwest::Client::new(),
+                model,
+                &ToolRegistry::new(),
+                &None,
+                0,
+                agent_core::reasoning::ReasoningLevel::Adaptive,
+                round.views(&h).0,
+                tx,
+                0,
+                0,
+                &o,
+                TelemetryLevel::Basic,
+            )
+            .await
+            .unwrap();
+        }
+        w.shutdown(std::time::Duration::from_secs(5));
+        let records = std::fs::read_to_string(tmp.path().join("api-log.jsonl")).unwrap();
+        let rows: Vec<Value> = records
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 5);
+        let bodies = captured.lock().unwrap();
+        assert_eq!(bodies.len(), 5);
+        for (i, expected) in [1, 1, 1, 1, 7].into_iter().enumerate() {
+            let body = &bodies[i].1;
+            assert!(body.get("diagnostics").is_none());
+            let marks = crate::runtime::cache_sim::marker_layout(body);
+            assert_eq!(marks.len(), 2);
+            assert_eq!(marks[0].0, expected);
+            let images = &rows[i]["cache_continuity"]["images"];
+            assert_eq!(images["actual"], expected);
+            assert_eq!(images["sticky"], i == 2 || i == 3);
+            assert_eq!(rows[i]["context"]["breakpoints"][0], expected);
+        }
+        assert_eq!(rows[2]["cache_continuity"]["images"]["block_gap"], 70);
+        assert_eq!(bodies[1].1["messages"][1], bodies[2].1["messages"][1]);
+    }
+
+    #[tokio::test]
     async fn on_path_threads_the_chain_and_records_the_reason() {
         let (url, captured) = stub(0).await;
         let tmp = tempfile::TempDir::new().unwrap();
@@ -604,6 +729,7 @@ mod tests {
         let options = ApiOptions {
             anthropic_base_url: Some(url),
             telemetry: Some(w.clone()),
+            cache_anchor: Some(Default::default()),
             ..on(&c)
         };
         turn(&options, TelemetryLevel::Basic).await.unwrap();
@@ -635,6 +761,13 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(recs.len(), 2);
+        let local = &recs[1]["cache_continuity"];
+        assert_eq!(local["binding"], "unknown");
+        assert_eq!(local["previous_cached"], 0);
+        assert!(
+            local.get("likely_cause").is_none(),
+            "divergence isn't a miss"
+        );
         assert!(
             recs[0].get("cache_diag").is_none(),
             "no divergence → absent"

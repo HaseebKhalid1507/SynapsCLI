@@ -90,6 +90,13 @@ pub(super) fn durable_len(messages: &[SharedMessage]) -> usize {
     messages.len() - messages.iter().rev().take_while(|m| request_only(m)).count()
 }
 
+/// Exact wire prefix, including the retention marker and its TTL.
+pub(super) fn marked_digest(messages: &[SharedMessage]) -> u64 {
+    let mut h = Fnv::new();
+    let _ = serde_json::to_writer(&mut h, &super::continuation::WireMessages(messages));
+    h.0
+}
+
 /// FNV-1a 64 over `messages` as a request holds them BEFORE the transport
 /// marks them, host keys dropped (`WireMessages`): what a later request must
 /// start with, message for message, to read the cache entry a request with
@@ -344,6 +351,11 @@ impl<'a> RequestBody<'a> {
                 thinking.insert("display".to_string(), Value::from(display.as_str()));
             }
         }
+    }
+
+    /// A sticky retention marker moves on the request copy only.
+    pub(super) fn set_messages(&mut self, messages: &'a [SharedMessage]) {
+        self.messages = super::continuation::WireMessages(messages);
     }
 
     /// Opt this request into Anthropic cache diagnostics.

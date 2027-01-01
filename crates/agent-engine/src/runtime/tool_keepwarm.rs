@@ -315,6 +315,7 @@ pub(super) enum Stop {
     TurnCost,
     /// A ping read nothing, or wrote / paid uncached for a large share.
     Miss,
+    Cooldown,
     /// 4xx / configuration / exhausted transient retries.
     Failed(String),
 }
@@ -327,6 +328,7 @@ impl std::fmt::Display for Stop {
             Stop::Bound => f.write_str("next ping would pass the rewrite it saves"),
             Stop::TurnCost => f.write_str("turn max_cost_usd reached"),
             Stop::Miss => f.write_str("ping missed the cache"),
+            Stop::Cooldown => f.write_str("ping skipped: account cooling"),
             Stop::Failed(why) => write!(f, "ping failed: {why}"),
         }
     }
@@ -722,6 +724,21 @@ impl Job {
             )
             .await
             {
+                if let crate::RuntimeError::KeepWarmCooldown {
+                    until_ms,
+                    model_only,
+                } = e
+                {
+                    super::keepwarm::report_cooldown(
+                        until_ms,
+                        model_only,
+                        None,
+                        governing_ttl(ttl).as_secs(),
+                        self.elapsed().as_secs(),
+                        prefix_tokens,
+                    );
+                    return Stop::Cooldown;
+                }
                 return Stop::Failed(format!("auth refresh: {e}"));
             }
             // The tools may have returned during the refresh.
