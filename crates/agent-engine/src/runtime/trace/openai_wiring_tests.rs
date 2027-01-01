@@ -645,15 +645,15 @@ async fn xai_affinity_local_exact_bytes_and_trace_next_content() {
     let cancel = CancellationToken::new();
     let mut rt = crate::Runtime::new_headless();
     rt.set_model("xai-auth/grok-4.5".into());
-    rt.set_env(Some(vec![]));
-    // The legacy helper and an unarmed runtime must send identical bytes.
+    rt.set_env(Some(vec![("SYNAPS_XAI_CACHE_AFFINITY".into(), "0".into())]));
+    // Opting out must restore the exact legacy request bytes.
     drive_responses(&upstream, &TraceContext::disabled(), &cancel)
         .await
         .unwrap();
     drive_responses(&upstream, &rt.effective_trace_context(), &cancel)
         .await
         .unwrap();
-    rt.set_env(Some(vec![("SYNAPS_XAI_CACHE_AFFINITY".into(), "1".into())]));
+    rt.set_env(Some(vec![]));
     let turn = rt.effective_trace_context();
     assert!(!turn.enabled());
     drive_responses(&upstream, &turn, &cancel).await.unwrap();
@@ -780,9 +780,9 @@ async fn xai_affinity_remote_runtime_turns_tool_round_and_worker() {
     };
     rt.set_model("xai-auth/grok-4.5".into());
     rt.set_api_retries(0);
-    rt.set_env(Some(vec![]));
+    rt.set_env(Some(vec![("SYNAPS_XAI_CACHE_AFFINITY".into(), "0".into())]));
     turn(&rt).await;
-    rt.set_env(Some(vec![("SYNAPS_XAI_CACHE_AFFINITY".into(), "1".into())]));
+    rt.set_env(Some(vec![]));
     turn(&rt).await;
     rt.trace_ctx = h.trace.clone();
     let mut driver = rt.clone();

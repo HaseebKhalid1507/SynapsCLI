@@ -1,4 +1,4 @@
-//! Opt-in xai-auth Responses routing. Only the random UUID goes on the wire;
+//! Default-on xai-auth Responses routing. Only the random UUID goes on the wire;
 //! the broker's visible selector is for local change detection, not key material.
 
 use crate::auth::AccountSelector;
@@ -8,15 +8,16 @@ use uuid::Uuid;
 
 const SWITCH: &str = "SYNAPS_XAI_CACHE_AFFINITY";
 
-fn opted_in(env: Option<&SessionEnv>) -> bool {
+// Default on; keep treating explicit values other than `1` as disabled.
+fn enabled_for(env: Option<&SessionEnv>) -> bool {
     match env {
         // A daemon session's snapshot is authoritative, even when empty.
         Some(vars) => vars
             .iter()
             .rev()
             .find(|(k, _)| k == SWITCH)
-            .is_some_and(|(_, v)| v == "1"),
-        None => std::env::var(SWITCH).as_deref() == Ok("1"),
+            .is_none_or(|(_, v)| v == "1"),
+        None => std::env::var_os(SWITCH).is_none_or(|v| v == "1"),
     }
 }
 
@@ -32,7 +33,7 @@ struct Binding {
 
 impl Affinity {
     pub(super) fn from_env(env: Option<&SessionEnv>) -> Self {
-        Self(opted_in(env).then(Arc::default))
+        Self(enabled_for(env).then(Arc::default))
     }
 
     pub(super) fn enabled(&self) -> bool {
@@ -44,7 +45,7 @@ impl Affinity {
     }
 
     pub(super) fn set_env(&mut self, env: Option<&SessionEnv>) {
-        let on = opted_in(env);
+        let on = enabled_for(env);
         if on != self.enabled() {
             self.0 = on.then(Arc::default);
         }
@@ -87,42 +88,49 @@ mod tests {
     fn runtime() -> Runtime {
         let mut rt = Runtime::new_headless();
         rt.set_model(MODEL.into());
-        rt.set_env(Some(vec![(SWITCH.into(), "1".into())]));
+        rt.set_env(Some(vec![]));
         rt.begin_conversation(Some("example".into()));
         rt
     }
 
     #[test]
-    fn only_explicit_session_opt_in_survives_client_filter() {
+    #[serial_test::serial(synaps_base_dir)]
+    fn default_on_with_session_snapshot_taking_precedence() {
+        use crate::test_env::EnvVarGuard;
+        let _unset = EnvVarGuard::remove(SWITCH);
+        assert!(Affinity::from_env(None).enabled());
+        let _off = EnvVarGuard::set(SWITCH, "0");
+        assert!(!Affinity::from_env(None).enabled());
+        assert!(Affinity::from_env(Some(&SessionEnv::new())).enabled());
+        let _on = EnvVarGuard::set(SWITCH, "1");
+        assert!(Affinity::from_env(None).enabled());
         let (vars, stripped) =
-            crate::session::types::strip_client_env([(SWITCH.into(), "1".into())]);
+            crate::session::types::strip_client_env([(SWITCH.into(), "0".into())]);
         assert!(stripped.is_empty());
-        assert!(opted_in(Some(&vars)));
+        assert!(!Affinity::from_env(Some(&vars)).enabled());
+    }
+
+    #[test]
+    fn session_opt_out_drops_the_previous_key() {
         let mut rt = runtime();
         let slot = AccountSelector::parse("default").unwrap();
-        let key = || {
+        let key = |rt: &Runtime| {
             rt.effective_trace_context()
                 .xai_affinity
                 .key(&slot)
                 .unwrap()
         };
-        let original = key();
-        assert_eq!(original, key());
+        let original = key(&rt);
+        assert_eq!(original, key(&rt));
         assert!(!rt.trace_context().xai_affinity.enabled());
-        rt.set_env(Some(vec![]));
-        assert!(!rt.effective_trace_context().xai_affinity.enabled());
-        for value in ["", "0", "false", "yes", "not-a-key"] {
+        rt.set_env(Some(vec![(SWITCH.into(), "1".into())]));
+        assert_eq!(original, key(&rt));
+        for value in ["0", "", "false", "yes", "not-a-key"] {
             rt.set_env(Some(vec![(SWITCH.into(), value.into())]));
             assert!(!rt.effective_trace_context().xai_affinity.enabled());
         }
-        rt.set_env(Some(vars));
-        assert_ne!(
-            original,
-            rt.effective_trace_context()
-                .xai_affinity
-                .key(&slot)
-                .unwrap()
-        );
+        rt.set_env(Some(vec![]));
+        assert_ne!(original, key(&rt));
     }
 
     #[tokio::test]
