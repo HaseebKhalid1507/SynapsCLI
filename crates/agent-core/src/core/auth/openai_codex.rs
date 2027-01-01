@@ -11,7 +11,7 @@ use super::{
 };
 
 const PROVIDER: &str = "openai-codex";
-const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+pub(super) const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const AUTHORIZE_URL: &str = "https://auth.openai.com/oauth/authorize";
 const TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 const CALLBACK_PORT: u16 = 1455;
@@ -24,11 +24,17 @@ const REDIRECT_URI: &str = "http://localhost:1455/auth/callback";
 const SCOPE: &str = "openid profile email offline_access";
 const JWT_CLAIM_PATH: &str = "https://api.openai.com/auth";
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub(crate) struct CodexTokenResponse {
     access_token: String,
     refresh_token: String,
     expires_in: u64,
+}
+
+impl std::fmt::Debug for CodexTokenResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CodexTokenResponse([REDACTED])")
+    }
 }
 
 pub async fn login() -> std::result::Result<OAuthCredentials, String> {
@@ -115,12 +121,20 @@ pub async fn refresh_token(
     client: &Client,
     refresh: &str,
 ) -> std::result::Result<OAuthCredentials, RefreshFailure> {
+    refresh_token_at(client, TOKEN_URL, refresh).await
+}
+
+pub(super) async fn refresh_token_at(
+    client: &Client,
+    url: &str,
+    refresh: &str,
+) -> std::result::Result<OAuthCredentials, RefreshFailure> {
     let params = [
         ("grant_type", "refresh_token"),
         ("client_id", CLIENT_ID),
         ("refresh_token", refresh),
     ];
-    let token = token_request_at(client, TOKEN_URL, &params).await?;
+    let token = token_request_at(client, url, &params).await?;
     credentials_from_token(token).map_err(RefreshFailure::other)
 }
 
@@ -170,9 +184,12 @@ pub(crate) async fn token_request_at(
         .await
         .map_err(|e| RefreshFailure::transport(format!("Token request failed: {}", e)))?;
 
+    let cap = super::kimi_code::MAX_RESPONSE_BODY_BYTES;
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = super::kimi_code::read_body_capped(resp, cap)
+            .await
+            .unwrap_or_default();
         return Err(RefreshFailure::status(
             status.as_u16(),
             // Only the RFC 6749 error fields: a proxy may echo the request,
@@ -185,12 +202,15 @@ pub(crate) async fn token_request_at(
         ));
     }
 
-    resp.json()
+    let bad =
+        |e: String| RefreshFailure::bad_response(format!("Failed to parse token response: {}", e));
+    let body = super::kimi_code::read_body_capped(resp, cap)
         .await
-        .map_err(|e| RefreshFailure::bad_response(format!("Failed to parse token response: {}", e)))
+        .map_err(|e| bad(e.to_string()))?;
+    serde_json::from_str(&body).map_err(|e| bad(e.to_string()))
 }
 
-fn credentials_from_token(
+pub(super) fn credentials_from_token(
     token: CodexTokenResponse,
 ) -> std::result::Result<OAuthCredentials, String> {
     let account_id = extract_account_id(&token.access_token)

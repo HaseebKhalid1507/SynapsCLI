@@ -33,8 +33,10 @@ hook event and `tool.call` also carries `cwd`, the chat's working folder
   exactly as before. The only hook a worker runs is the `after_tool_call`
   output transform (extensions with `tools.transform_output`; see
   `hooks.md`, "Subagent workers"), and it arrives with `session_id: null`;
-  `SYNAPS_HOOK_SESSION_ID=0` changes nothing for it. Plugins must not assume
-  every tool call belongs to a session.
+  `SYNAPS_HOOK_SESSION_ID=0` changes nothing for it. With
+  `subagent.tool_hooks = on` a worker's `before_tool_call` fires too, with the
+  calling chat's `session_id` and the worker's `subagent_id`. Plugins must not
+  assume every tool call belongs to a session.
 - **The host's own `tool.call`s.** The calls the host makes to a memory
   extension for a chat (capture and recall) send `params.session_id: null`:
   the host makes them, not the chat's model. Their `params.cwd` is the

@@ -178,8 +178,10 @@ pub fn migrate_legacy_abort_context(
 ///   history was saved) and only the draft's removal was lost: nothing to
 ///   do;
 /// - otherwise the turn was cut off: the partial reply is appended as a real
-///   assistant message — only when the draft belongs to exactly this
-///   history (`base_len`), never a stale one — then the `Crash` marker.
+///   assistant message, then a note naming the tools that may have been
+///   running ([`tool_in_flight_note`]) — both only when the draft belongs to
+///   exactly this history (`base_len`), never a stale one — then the `Crash`
+///   marker.
 ///
 /// Returns whether `messages` changed. Either way the caller removes the
 /// draft once the result is saved.
@@ -193,11 +195,15 @@ pub fn recover_crashed_turn(
         Some(last) if marker_of(last) || last["role"] == "assistant" => return false,
         Some(_) => {}
     }
-    if draft.base_len == messages.len() && !draft.partial_text.trim().is_empty() {
+    let messages_before = messages.len();
+    if draft.base_len == messages_before && !draft.partial_text.trim().is_empty() {
         messages.push(std::sync::Arc::new(json!({
             "role": "assistant",
             "content": [{"type": "text", "text": draft.partial_text}]
         })));
+    }
+    if draft.base_len == messages_before && !draft.tools.is_empty() {
+        messages.push(tool_in_flight_note_message(InterruptReason::Crash, &draft.tools));
     }
     append_marker(messages, InterruptReason::Crash);
     true
@@ -361,6 +367,7 @@ mod tests {
         agent_core::core::session_draft::TurnDraft {
             base_len,
             partial_text: text.into(),
+            tools: Vec::new(),
         }
     }
 
@@ -388,6 +395,28 @@ mod tests {
             assert_eq!(msgs.len(), 2);
             assert_eq!(msgs[1]["content"], InterruptReason::Crash.marker());
         }
+    }
+
+    #[test]
+    fn a_crash_with_a_tool_running_names_it_before_the_marker() {
+        for (text, len) in [("Let me look", 4), ("", 3)] {
+            let mut d = draft(1, text);
+            d.tools = vec!["bash".into()];
+            let mut msgs = vec![user("do X")];
+            assert!(recover_crashed_turn(&mut msgs, &d));
+            assert_eq!(msgs.len(), len);
+            let note = &msgs[len - 2];
+            assert!(is_tool_in_flight_note(note), "{note}");
+            assert!(note["content"].as_str().unwrap().contains("`bash` was running. It may have already started"));
+            assert_eq!(msgs[len - 1]["content"], InterruptReason::Crash.marker());
+            assert!(!recover_crashed_turn(&mut msgs, &d), "second load");
+        }
+        // The round was saved with its results: nothing was running.
+        let mut stale = draft(1, "");
+        stale.tools = vec!["bash".into()];
+        let mut msgs = vec![user("do X"), assistant("calling"), user("tool result")];
+        assert!(recover_crashed_turn(&mut msgs, &stale));
+        assert_eq!(msgs.len(), 4, "the marker only");
     }
 
     #[test]

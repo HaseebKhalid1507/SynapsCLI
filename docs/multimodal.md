@@ -190,7 +190,9 @@ failures return actionable errors before sending, never silently fall back to
 the original. One process-wide blocking worker slot limits heavy decode work,
 including after cancellation. A shared SHA256-keyed FIFO memo holds only projected
 base64 bytes and explanatory metadata, limited to 16 entries and 16 MiB; cache
-hits and eviction do not alter projection results.
+hits and eviction do not alter projection results. The sizes of up to 4096
+projected images are remembered separately, so an image left out for its projected
+size is not encoded again on every request.
 
 ### Native Anthropic chunked image retention
 
@@ -222,11 +224,22 @@ The watermark is recomputed from every original batch on retries and reloads.
 same retired prefix through batch 140, then retire the next chunk at 141.
 Identical images count as distinct occurrences. Omissions use a fixed label.
 No session schema, persistent watermark or runtime retention state is introduced.
+
+A resized image can weigh more than its original, so the images this replay keeps
+are replayed once more at their **projected** sizes, with the same 20 MiB budget,
+chunks and 12 MiB target. The image count is not checked again. This second replay
+never fails a request for old images: a tool batch or an older message that exceeds
+20 MiB by itself is trimmed oldest image first. Only the top-level images of the
+newest user message are refused with an error, and once that message is no longer
+the newest it is trimmed like any other. When the original replay retires another
+chunk, the projected replay starts over behind it.
+
 Original messages are untouched. Compaction, truncation and edits start a new
 replay window: **global non-resurrection is not guaranteed** across those changes.
 
-Both native API paths plan retirement on pristine original batches, then project/check
-every original image and apply retirement in one blocking pass, followed by strict projected validation,
+The native API path plans retirement on pristine original batches, then projects the
+kept images, replays their projected sizes and applies both retirements in one blocking
+pass, followed by strict projected validation,
 then thinking sanitization/adjacent-role merging, tool-reference lowering and
 cache annotation. Strict checks therefore preserve original batch count semantics
 without weakening the eight-attachment admission limit. The continuation wire copy

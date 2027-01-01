@@ -129,6 +129,22 @@ pub trait ExtensionHandler: Send + Sync {
         self.handle(event).await
     }
 
+    /// [`Self::handle`] (or [`Self::handle_no_spawn`] when `no_spawn`) for a
+    /// guard that fails closed (manifest `on_failure: "block"`): when the
+    /// extension cannot answer (no reply in time, dead or stopped child,
+    /// failed start or respawn) the result is a `Block`, never `Continue`
+    /// ([`HookFailurePolicy::unanswered`]). Default: a handler with no such
+    /// failure mode answers as usual.
+    ///
+    /// [`HookFailurePolicy::unanswered`]: crate::extensions::hooks::events::HookFailurePolicy::unanswered
+    async fn handle_fail_closed(&self, event: &HookEvent, no_spawn: bool) -> HookResult {
+        if no_spawn {
+            self.handle_no_spawn(event).await
+        } else {
+            self.handle(event).await
+        }
+    }
+
     /// Call an extension-provided tool on behalf of a conversation. The
     /// only way to call a tool: every caller says who the call is for.
     ///

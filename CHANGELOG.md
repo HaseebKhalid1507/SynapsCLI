@@ -2,6 +2,63 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- **Code sign-in for `openai-codex` over the daemon socket**: a daemon client can read the sign-in
+  status and start, follow and cancel a device code sign-in (`auth_code_login`; see
+  [credential resolution](docs/providers/credential-resolution.md#5-code-sign-in-over-the-daemon-socket-openai-codex)).
+- **Extension guards can fail closed.** A `before_tool_call` subscription
+  with `"on_failure": "block"` blocks the calls it covers when the extension
+  crashes, times out, gives no usable answer, is stopped or never started.
+  The default is `"continue"`, as before. A plugin that is not installed, or
+  is disabled, blocks nothing. A subscription with an unknown key that says
+  `"block"` (a misspelled `on_failure`) now fails to load. See
+  [hooks.md](docs/extensions/hooks.md#manifest-syntax).
+- **Guards can cover subagents.** `subagent.tool_hooks = on` (default `off`,
+  also in `/settings`) runs the calling chat's `before_tool_call` hooks on its
+  subagents' tool calls, with the chat's confirm prompts. The events carry the
+  chat's `session_id` and the worker's `subagent_id`, and a guard that is down
+  blocks those calls too. See
+  [hooks.md](docs/extensions/hooks.md#subagent-workers).
+- **Tool hooks name their call.** `before_tool_call` and `after_tool_call`
+  carry `tool_call_id`, the same on both events of one call.
+
+### Fixed
+
+- **Subagents no longer share HTTP connections with other sessions through
+  the credential broker.** On providers served by the local broker (such as a
+  local OpenAI-compatible server), a request could fail with "error sending
+  request" when the subagent that opened the connection had just ended. Each
+  runtime now uses its own HTTP client; accounts and cooldowns stay shared.
+- **A context rollover whose archive cannot be saved** no longer ends the turn
+  while the request still fits. The turn goes on with its full history and the
+  rollover is retried. At hard capacity it still stops, with the history kept.
+- **Config writes keep lines added by other programs.** A line another
+  program added to `config` while Synaps was writing it could be lost. The
+  write now starts over when the file changed, and stops with an error, the
+  file left as it is, if it keeps changing or can't be read.
+- **Resized images no longer lock a chat.** On Anthropic models, an image
+  wider or taller than 2000 px is resized before it is sent, and can come
+  out larger than its original. The 20 MiB image budget only counted the
+  originals, so a chat just under it could go over once resized. That
+  request and every later one failed with `Attachments exceed the encoded
+  history byte limit`. Images are now counted at the size they are sent,
+  and the oldest are left out with a note, as for any other full budget.
+  Your own new attachments are still refused, not dropped, when they can't
+  fit together, and the next message goes through.
+- **An empty Codex reply no longer holds up a chat for minutes.** On an
+  automatic event turn, Codex can finish without saying anything. Synaps
+  checks for waiting input immediately, so a final transcript can follow a
+  silent draft. For a typed prompt, Synaps retries an empty reply once
+  after one second, then reports the missing reply. Network errors and
+  overloads keep their existing retry limits.
+- **Reloading one extension keeps its place in the hook chain.**
+  `synaps daemon reload-extension` put the reloaded extension behind all
+  the others, so a guard could run after an extension that changes tool
+  inputs.
+
 ## [0.13.1] — 2026-12-21
 
 Several clients can now reconnect to the same session at once without

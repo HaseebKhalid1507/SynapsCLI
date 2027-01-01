@@ -21,6 +21,7 @@ pub mod commands;
 pub mod config;
 pub mod config_store;
 pub mod feedback;
+mod guard_stand_in;
 pub mod hooks;
 pub mod info;
 pub mod invoke_output;
