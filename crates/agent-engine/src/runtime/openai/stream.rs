@@ -3947,7 +3947,7 @@ pub(crate) async fn call_xai_responses_stream_inner(
     let input = codex_input_messages(translate::messages_to_oai(messages, system_prompt, &names));
     // Pure, validated body construction — rejects unsupported reasoning
     // combinations BEFORE any broker credential access or network I/O.
-    let mut body = build_xai_body(
+    let body = build_xai_body(
         &cfg.model,
         reasoning_level,
         serde_json::to_value(input)?,
@@ -3955,13 +3955,6 @@ pub(crate) async fn call_xai_responses_stream_inner(
         max_tokens,
     )
     .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
-    // Only the validated xai-auth body, before the single exact serialization.
-    // No header, no change to the broker route, no keyless fallback.
-    if cfg.provider == XAI_RESPONSES.broker_provider {
-        if let Some(key) = trace.xai_affinity.key(broker.as_ref()) {
-            body["prompt_cache_key"] = Value::String(key);
-        }
-    }
     stream_broker_responses(
         XAI_RESPONSES,
         cfg,
@@ -4146,7 +4139,7 @@ async fn stream_broker_responses(
     profile: ResponsesProfile,
     cfg: &ProviderConfig,
     broker: &std::sync::Arc<dyn crate::auth::CredentialBroker>,
-    body: Value,
+    mut body: Value,
     names: &translate::ToolNameMap,
     tools_schema: &[Value],
     system_prompt: &Option<String>,
@@ -4157,12 +4150,26 @@ async fn stream_broker_responses(
     trace: &crate::runtime::trace::TraceContext,
     exact_wire_bytes: bool,
 ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
-    // This is a configured slot, not evidence of a broker's actual login.
-    // Don't consult account configuration for a telemetry-off request.
-    let selector = trace.request_telemetry().and_then(|_| {
-        let provider = profile.broker_provider.parse().ok()?;
-        Some(broker.account_selector(provider))
-    });
+    // Sample the configured selector once for both features. This is not
+    // evidence of a broker's actual login. No lookup when both are off.
+    let affinity = trace.xai_affinity.enabled()
+        && profile.broker_provider == XAI_RESPONSES.broker_provider
+        && cfg.provider == XAI_RESPONSES.broker_provider;
+    let selector = if affinity || trace.request_telemetry().is_some() {
+        profile
+            .broker_provider
+            .parse()
+            .ok()
+            .map(|id| broker.account_selector(id))
+    } else {
+        None
+    };
+    // Only the validated xai-auth body, before the single exact serialization.
+    if affinity {
+        if let Some(key) = selector.as_ref().and_then(|s| trace.xai_affinity.key(s)) {
+            body["prompt_cache_key"] = Value::String(key);
+        }
+    }
     let account = match &selector {
         Some(crate::auth::AccountSelector::Account(slot)) => Some(slot.label_str()),
         _ => None,

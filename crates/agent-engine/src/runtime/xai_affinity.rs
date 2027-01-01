@@ -1,7 +1,7 @@
 //! Opt-in xai-auth Responses routing. Only the random UUID goes on the wire;
 //! the broker's visible selector is for local change detection, not key material.
 
-use crate::auth::{AccountSelector, CredentialBroker, OAuthProviderId};
+use crate::auth::AccountSelector;
 use crate::session::types::SessionEnv;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
@@ -60,17 +60,16 @@ impl Affinity {
         }
     }
 
-    pub(super) fn key(&self, broker: &dyn CredentialBroker) -> Option<String> {
+    pub(super) fn key(&self, selector: &AccountSelector) -> Option<String> {
         let slot = self.0.as_ref()?;
-        let selector = broker.account_selector(OAuthProviderId::Xai);
         let mut current = slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if current.as_ref().is_some_and(|b| b.selector != selector) {
+        if current.as_ref().is_some_and(|b| &b.selector != selector) {
             *current = None;
         }
         let binding = current.get_or_insert_with(|| Binding {
-            selector,
+            selector: selector.clone(),
             key: Uuid::new_v4(),
         });
         Some(binding.key.to_string())
@@ -80,7 +79,6 @@ impl Affinity {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::{AccountPolicy, LocalBroker};
     use crate::runtime::openai::catalog::CodexRequestRole;
     use crate::Runtime;
 
@@ -94,12 +92,6 @@ mod tests {
         rt
     }
 
-    fn broker(label: &str) -> LocalBroker {
-        let mut policy = AccountPolicy::new();
-        policy.set(OAuthProviderId::Xai, AccountSelector::parse(label).unwrap());
-        LocalBroker::new(reqwest::Client::new()).with_account_policy(policy)
-    }
-
     #[test]
     fn only_explicit_session_opt_in_survives_client_filter() {
         let (vars, stripped) =
@@ -107,11 +99,11 @@ mod tests {
         assert!(stripped.is_empty());
         assert!(opted_in(Some(&vars)));
         let mut rt = runtime();
-        let broker = broker("default");
+        let slot = AccountSelector::parse("default").unwrap();
         let key = || {
             rt.effective_trace_context()
                 .xai_affinity
-                .key(&broker)
+                .key(&slot)
                 .unwrap()
         };
         let original = key();
@@ -128,7 +120,7 @@ mod tests {
             original,
             rt.effective_trace_context()
                 .xai_affinity
-                .key(&broker)
+                .key(&slot)
                 .unwrap()
         );
     }
@@ -136,7 +128,7 @@ mod tests {
     #[tokio::test]
     async fn conversation_clear_reload_rollover_and_binding_boundaries() {
         let mut rt = runtime();
-        let default = broker("default");
+        let default = AccountSelector::parse("default").unwrap();
         let key = |rt: &Runtime| {
             rt.effective_trace_context()
                 .xai_affinity
@@ -171,7 +163,7 @@ mod tests {
         assert!(!rt.effective_trace_context().xai_affinity.enabled());
         rt.set_model(MODEL.into());
         rotated(&rt);
-        let other = broker("other");
+        let other = AccountSelector::parse("other").unwrap();
         let named = rt
             .effective_trace_context()
             .xai_affinity
@@ -198,11 +190,11 @@ mod tests {
     async fn driver_preparation_and_stream_share_the_lane_but_workers_do_not() {
         use crate::extensions::session_driver::{prepare, Proposal, Selection};
         let mut owner = runtime();
-        let broker = broker("default");
+        let slot = AccountSelector::parse("default").unwrap();
         let key = |rt: &Runtime| {
             rt.effective_trace_context()
                 .xai_affinity
-                .key(&broker)
+                .key(&slot)
                 .unwrap()
         };
         let first = key(&owner);

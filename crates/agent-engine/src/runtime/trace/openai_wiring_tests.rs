@@ -694,6 +694,37 @@ async fn xai_affinity_local_exact_bytes_and_trace_next_content() {
 }
 
 #[tokio::test]
+async fn xai_api_log_distinguishes_experiment_arms_without_the_key() {
+    let (upstream, bodies) = spawn_responses_stub(None).await;
+    let session = super::openai_telemetry_tests::session();
+    let mut rt = crate::Runtime::new_headless();
+    rt.set_model("xai-auth/grok-4.5".into());
+    rt.trace_ctx = session.request_trace(rt.model());
+    for flag in ["0", "1", "1"] {
+        rt.set_env(Some(vec![(
+            "SYNAPS_XAI_CACHE_AFFINITY".into(),
+            flag.into(),
+        )]));
+        drive_responses(
+            &upstream,
+            &rt.effective_trace_context(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    }
+    let rows = session.api_log_records();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["cache_reuse"]["affinity"], false);
+    assert_eq!(rows[1]["cache_reuse"]["affinity"], true);
+    assert_eq!(rows[1]["cache_reuse"]["changes"]["affinity"], true);
+    assert_eq!(rows[2]["cache_reuse"]["changes"]["affinity"], false);
+    let sent: Value = serde_json::from_slice(&bodies.lock().unwrap()[1]).unwrap();
+    let key = sent["prompt_cache_key"].as_str().unwrap();
+    assert!(!serde_json::to_string(&rows).unwrap().contains(key));
+}
+
+#[tokio::test]
 async fn xai_affinity_remote_runtime_turns_tool_round_and_worker() {
     use crate::auth::CredentialSource;
     use crate::runtime::openai::catalog::CodexRequestRole;
