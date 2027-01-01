@@ -11,6 +11,8 @@ use agent_core::core::context_policy::{
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 
+pub(super) mod idle;
+
 pub type SharedContinuation = Arc<Mutex<ContinuationState>>;
 pub const ARCHIVE_NAMESPACE: &str = "context-windows-v1";
 
@@ -133,6 +135,7 @@ pub struct ContinuationState {
     epoch: uuid::Uuid,
     pub config: ContextManagementConfig,
     pub policy: ContextState,
+    pub(super) event_idle: idle::Clock,
     pub note: String,
     pub window: u64,
     last_advisory: Option<ContextAdvisory>,
@@ -173,6 +176,7 @@ impl Default for ContinuationState {
             epoch: uuid::Uuid::new_v4(),
             config: Default::default(),
             policy: Default::default(),
+            event_idle: Default::default(),
             note: String::new(),
             window: 1,
             last_advisory: None,
@@ -1816,6 +1820,9 @@ impl crate::Runtime {
         )
         .ok();
         let mut status = format!("context management: {} | window {} | capacity {} | pressure {} | rollover {} | archive {}\nAutomatic rollover preserves eligible source evidence in this folder's archive store and starts a fresh wall-clock allowance; permissions, running environment and other resource/cost budgets are unchanged.",s.config.mode.as_str(),s.window,self.context_window(),thresholds.map_or(0,|t|t.pressure_tokens),thresholds.map_or(0,|t|t.rollover_tokens),s.latest_archive.as_deref().unwrap_or("none"));
+        if idle::enabled(&s.config, self.env()) {
+            status.push_str(idle::STATUS);
+        }
         match &s.missing_archive {
             Some(MissingArchive { id, no_project: true }) => status.push_str(&format!(
                 "\narchive ctx-{id}, which this chat continues from, cannot be looked up: this \

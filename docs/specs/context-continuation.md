@@ -51,6 +51,34 @@ context_management.finish_rounds = 2
 context_management.target_tokens = auto
 ```
 
+### Long-idle event sessions (optional)
+
+For a dedicated session that wakes on events, start it with
+`SYNAPS_EVENT_IDLE_ROLLOVER=1 synaps --attach --new` and enable `/context auto`.
+`/context status` shows the option. Only `1` opts in. A captured session
+environment takes precedence over the process environment, even if empty.
+Attaching to an existing session does not change it. To stop, resume with
+`SYNAPS_EVENT_IDLE_ROLLOVER=0` or turn off automatic context management.
+Explicit pressure, rollover or target overrides disable this optimization.
+
+Before the first request of a foreground event turn, Synaps can roll a
+prompt of at least 120k tokens toward 60k if the previous event turn
+finished at least 40 minutes ago. This is a size heuristic, not a cache
+expiry claim. The same rule applies across providers, without pings or
+summary calls. Recent cache refreshes and evidence of a one-hour prefix
+can veto it. There is no idle timer to wake the session. The clock starts
+empty after a restart or context reset. Typed turns and workers never opt
+in through message text, and follow-up tool rounds do not recheck the gap.
+
+The normal policy takes priority, including hard limits and cooldowns.
+Pending workers, unavailable retrieval tools, planning or wrap-up, or fixed
+overhead already at the target skip the early rollover. Mandatory history
+can exceed the target. Eligible older evidence remains searchable, but
+more frequent rollovers may require more retrieval. Measure input per
+completed task and check continuity, not just cache hit rate.
+
+### Successor size
+
 `target_tokens` is the size a rolled-over context aims for, measured over the
 same footprint as the policy's usage (system prompt + tool schemas + retained
 messages). An explicit value must be positive and below the effective pressure
