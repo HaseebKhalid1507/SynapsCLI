@@ -1785,6 +1785,8 @@ impl crate::Runtime {
     /// Authority and opt-in configuration remain runtime-owned. Never carry a
     /// previous conversation's model-authored note or phase into the next one.
     pub fn reset_context_continuation(&self, session_id: &str, messages: &[SharedMessage]) {
+        // Includes /clear, RPC new_session and in-place compaction/reload.
+        self.xai_affinity.reset();
         {
             let mut state = self
                 .continuation

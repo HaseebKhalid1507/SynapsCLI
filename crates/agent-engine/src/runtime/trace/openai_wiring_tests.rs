@@ -640,6 +640,153 @@ async fn drive_responses(
 }
 
 #[tokio::test]
+async fn xai_affinity_local_exact_bytes_and_trace_next_content() {
+    let (upstream, bodies) = spawn_responses_stub(None).await;
+    let cancel = CancellationToken::new();
+    let mut rt = crate::Runtime::new_headless();
+    rt.set_model("xai-auth/grok-4.5".into());
+    rt.set_env(Some(vec![]));
+    // The legacy helper and an unarmed runtime must send identical bytes.
+    drive_responses(&upstream, &TraceContext::disabled(), &cancel)
+        .await
+        .unwrap();
+    drive_responses(&upstream, &rt.effective_trace_context(), &cancel)
+        .await
+        .unwrap();
+    rt.set_env(Some(vec![("SYNAPS_XAI_CACHE_AFFINITY".into(), "1".into())]));
+    let turn = rt.effective_trace_context();
+    assert!(!turn.enabled());
+    drive_responses(&upstream, &turn, &cancel).await.unwrap();
+    drive_responses(&upstream, &turn.clone(), &cancel)
+        .await
+        .unwrap();
+
+    let h = harness();
+    rt.trace_ctx = h.trace.clone();
+    rt.capture_dir = h._tmp.path().join("captures");
+    rt.trace_arm_next(true);
+    let armed = rt.effective_trace_context();
+    drive_responses(&upstream, &armed, &cancel).await.unwrap();
+    let records = h.sink.records();
+    assert_eq!(records.len(), 1);
+    let received = bodies.lock().unwrap();
+    assert_eq!(received.len(), 5);
+    assert_eq!(received[0], received[1]);
+    let mut keyed: Value = serde_json::from_slice(&received[2]).unwrap();
+    let key = keyed
+        .as_object_mut()
+        .unwrap()
+        .remove("prompt_cache_key")
+        .unwrap();
+    let key = key.as_str().unwrap();
+    assert_eq!(uuid::Uuid::parse_str(key).unwrap().get_version_num(), 4);
+    assert_eq!(serde_json::to_vec(&keyed).unwrap(), received[0]);
+    assert_eq!(received[2], received[3]);
+    assert_eq!(received[2], received[4]);
+    assert_exact_wire(&records[0], &h.key_path, &received[4]);
+    assert!(!format!("{armed:?}").contains(key));
+    assert!(!serde_json::to_string(&records).unwrap().contains(key));
+    let path = super::controls::capture_path(&rt.capture_dir, &records[0].request_id);
+    let capture = std::fs::read_to_string(path).unwrap();
+    assert!(capture.contains(SENTINEL)); // content really was captured
+    assert!(!capture.contains(key));
+    assert!(!capture.contains("prompt_cache_key"));
+}
+
+#[tokio::test]
+async fn xai_affinity_remote_runtime_turns_tool_round_and_worker() {
+    use crate::auth::CredentialSource;
+    use crate::runtime::openai::catalog::CodexRequestRole;
+    use futures::StreamExt;
+
+    async fn turn(rt: &crate::Runtime) {
+        let mut stream = rt
+            .run_stream_with_messages(messages(), CancellationToken::new(), None, None, false)
+            .await;
+        let mut answered = false;
+        while let Some(event) = stream.next().await {
+            match event {
+                StreamEvent::Session(crate::SessionEvent::Error(_)) => panic!("mock turn failed"),
+                StreamEvent::Llm(LlmEvent::Text(text)) => answered |= text == "hello",
+                _ => {}
+            }
+        }
+        assert!(answered);
+    }
+
+    // No real tool: the gate returns a denial and the loop sends its result.
+    const TOOL: &str = concat!(
+        r#"data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"call_test","name":"fixture_missing","arguments":"{}"}}"#,
+        "\n\ndata: {\"type\":\"response.completed\"}\n\n",
+    );
+    let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen = requests.clone();
+    let endpoint = serve(Router::new().route(
+        "/proxy",
+        axum_post(move |headers: axum::http::HeaderMap, body: Bytes| {
+            let seen = seen.clone();
+            async move {
+                for name in ["x-grok-conv-id", "thread-id", "session-id"] {
+                    assert!(!headers.contains_key(name));
+                }
+                let mut requests = seen.lock().unwrap();
+                requests.push(serde_json::from_slice(&body).unwrap());
+                let sse = if requests.len() == 2 {
+                    TOOL
+                } else {
+                    RESPONSES_SSE_SUCCESS
+                };
+                ([("content-type", "text/event-stream")], sse)
+            }
+        }),
+    ))
+    .await;
+    let h = harness();
+    let mut rt = crate::Runtime::new_headless();
+    rt.credential_source = CredentialSource::Remote {
+        endpoint,
+        machine_token: "fixture-only".into(),
+    };
+    rt.set_model("xai-auth/grok-4.5".into());
+    rt.set_api_retries(0);
+    rt.set_env(Some(vec![]));
+    turn(&rt).await;
+    rt.set_env(Some(vec![("SYNAPS_XAI_CACHE_AFFINITY".into(), "1".into())]));
+    turn(&rt).await;
+    rt.trace_ctx = h.trace.clone();
+    let mut driver = rt.clone();
+    driver.share_ttl_latches(&rt);
+    turn(&driver).await;
+    let mut worker = rt.clone();
+    worker.set_codex_request_role(CodexRequestRole::Worker);
+    turn(&worker).await;
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    for request in requests.iter() {
+        assert_eq!(request["provider"], "xai-auth");
+        assert_eq!(request["path"], "/responses");
+        assert!(request.get("body_bytes").is_none());
+        assert!(request["body"].get("previous_response_id").is_none());
+    }
+    assert!(requests[0]["body"].get("prompt_cache_key").is_none());
+    let key = requests[1]["body"]["prompt_cache_key"].as_str().unwrap();
+    assert_ne!(requests[1]["body"]["input"], requests[2]["body"]["input"]);
+    assert_eq!(requests[2]["body"]["prompt_cache_key"], key);
+    assert_eq!(requests[3]["body"]["prompt_cache_key"], key);
+    assert_ne!(
+        requests[4]["body"]["prompt_cache_key"].as_str().unwrap(),
+        key
+    );
+    let records = h.sink.records();
+    assert!(!records.is_empty());
+    assert!(records
+        .iter()
+        .all(|r| r.transport == TransportKind::CloudProxy && r.wire.is_none()));
+    assert!(!serde_json::to_string(&records).unwrap().contains(key));
+}
+
+#[tokio::test]
 async fn responses_success_emits_one_record_with_exact_wire_digest() {
     let (upstream, bodies) = spawn_responses_stub(None).await;
     let h = harness();

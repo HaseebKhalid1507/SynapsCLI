@@ -54,6 +54,7 @@ mod read_dedupe;
 pub mod tool_spill;
 pub mod trace;
 pub mod worker_context;
+mod xai_affinity;
 pub(crate) mod transport;
 mod types;
 
@@ -641,6 +642,8 @@ pub struct Runtime {
     /// Shared across clones so all requests of the session carry the same
     /// session-scoped context IDs.
     trace_ctx: trace::TraceContext,
+    /// Conversation-owned, independent of telemetry and trace identity.
+    xai_affinity: xai_affinity::Affinity,
     /// Explicit one-shot trace controls (Task 12): `/trace next` arms
     /// exactly the next outgoing provider request, even when telemetry is
     /// Off, then auto-disarms. Shared across clones.
@@ -1103,6 +1106,7 @@ impl Runtime {
             telemetry_log_generations: crate::runtime::telemetry::DEFAULT_MAX_GENERATIONS,
             telemetry_writer: None,
             trace_ctx: trace::TraceContext::disabled(),
+            xai_affinity: xai_affinity::Affinity::from_env(None),
             trace_controls: std::sync::Arc::new(trace::TraceControls::new()),
             // Unbound until `bind_memory`, which replaces this binding with the
             // project of the folder given by `set_cwd`; until then, the process
@@ -1395,6 +1399,7 @@ impl Runtime {
         let composed = candidate.composed().to_owned();
         self.effective_prompt = Some(candidate);
         self.system_prompt = Some(composed);
+        self.xai_affinity = self.xai_affinity.fresh();
         self.prompt_generation = self.prompt_generation.saturating_add(1);
         Ok(self.prompt_generation)
     }
@@ -1602,6 +1607,9 @@ impl Runtime {
         } else {
             None
         };
+        if self.model != cleaned {
+            self.xai_affinity = self.xai_affinity.fresh();
+        }
         self.model = cleaned.to_owned();
         // Replace the manifestless policy atomically after a safe model change so
         // inheritance and exact same-provider choices follow the new foreground.
@@ -1708,6 +1716,7 @@ impl Runtime {
     pub fn set_session_id(&mut self, id: Option<String>) {
         if self.session_id != id {
             self.trace_ctx.reuse.clear();
+            self.xai_affinity = self.xai_affinity.fresh();
         }
         self.session_id = id;
     }
@@ -1727,7 +1736,9 @@ impl Runtime {
             .last_msg_id
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        self.set_session_id(id);
+        // Explicit resume, even of the same id, detaches old turn handles.
+        self.xai_affinity = self.xai_affinity.fresh();
+        self.session_id = id;
     }
 
     pub fn session_id(&self) -> Option<&str> {
@@ -1747,12 +1758,13 @@ impl Runtime {
     /// Per-session environment snapshot handed to tools via
     /// `ToolCapabilities.env`. `None` = inherit process env.
     pub fn set_env(&mut self, env: Option<crate::session::types::SessionEnv>) {
-        self.env = env.map(Into::into);
+        self.set_tool_env(env.map(Into::into));
     }
 
     /// [`Self::set_env`] with the forwarded secrets an owned session's tools
     /// also see (kept apart, merged at spawn).
     pub fn set_tool_env(&mut self, env: Option<crate::session::types::ToolEnv>) {
+        self.xai_affinity.set_env(env.as_ref().map(|e| &e.vars));
         self.env = env;
     }
 
@@ -2679,6 +2691,8 @@ impl Runtime {
     /// A2: scrubs `AuthState` when Remote so no local `auth.json` credential is
     /// used or held (invariant 1).
     pub fn apply_auth_config(&mut self, config: &crate::config::SynapsConfig) {
+        // An explicit rebind/reload can replace a login under the same label.
+        self.xai_affinity = self.xai_affinity.fresh();
         let new_source = config.auth.credential_source();
         if new_source != self.credential_source {
             self.token_cache.invalidate("anthropic");
@@ -2951,7 +2965,7 @@ impl Runtime {
     /// (telemetry Basic/Full) the arm only adds the optional content
     /// capture.
     pub(crate) fn effective_trace_context(&self) -> trace::TraceContext {
-        match self.trace_controls.consume() {
+        let mut context = match self.trace_controls.consume() {
             None => self.trace_ctx.clone(),
             Some(with_content) => {
                 let base = if self.trace_ctx.enabled() {
@@ -2981,7 +2995,13 @@ impl Runtime {
                     base
                 }
             }
+        };
+        // Attach only to the private turn copy, after any one-shot sink fork.
+        // The public trace handle and internal summary/ping requests stay inert.
+        if self.model.starts_with("xai-auth/") {
+            context.xai_affinity = self.xai_affinity.clone();
         }
+        context
     }
 
     /// Arm tracing for exactly the next outgoing provider request
@@ -3222,10 +3242,23 @@ impl Runtime {
             .durability_blocked
     }
 
+    /// The session driver prepares a replacement runtime and then clones it
+    /// again to stream. Only carry the conversation key across the same lane.
+    pub(crate) fn inherit_driver_affinity(&mut self, parent: &Runtime) {
+        if self.xai_affinity.enabled()
+            && self.session_id == parent.session_id
+            && self.model == parent.model
+            && self.credential_source == parent.credential_source
+        {
+            self.xai_affinity = parent.xai_affinity.clone();
+        }
+    }
+
     /// Thread a parent runtime's TTL atomics onto this (cloned) runtime so
     /// that a driver-owned turn shares the session's single downgrade latch
     /// instead of firing a redundant 1h→5m notice.
     pub fn share_ttl_latches(&mut self, parent: &Runtime) {
+        self.inherit_driver_affinity(parent);
         self.ttl_downgrade_notified = parent.ttl_downgrade_notified.clone();
         self.saw_1h_honored = parent.saw_1h_honored.clone();
         self.cache_anchor = parent.cache_anchor.clone();
@@ -3302,6 +3335,7 @@ impl Runtime {
     /// refresh if the file still holds the token we had). Returns a
     /// token-free status line.
     pub async fn reload_auth(&self) -> Result<String> {
+        self.xai_affinity.reset();
         AuthMethods::reload_after_rejection(
             Arc::clone(&self.auth),
             &self.client,
@@ -3794,6 +3828,7 @@ impl Clone for Runtime {
             // set of session-scoped context IDs per session.
             telemetry_writer: self.telemetry_writer.clone(),
             trace_ctx: self.trace_ctx.clone(),
+            xai_affinity: self.xai_affinity.fresh(),
             trace_controls: Arc::clone(&self.trace_controls),
             memory_backend: self.memory_backend.clone(),
             memory_bound: self.memory_bound,

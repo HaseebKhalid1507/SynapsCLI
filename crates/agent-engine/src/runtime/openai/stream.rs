@@ -3946,7 +3946,7 @@ pub(crate) async fn call_xai_responses_stream_inner(
     let input = codex_input_messages(translate::messages_to_oai(messages, system_prompt, &names));
     // Pure, validated body construction — rejects unsupported reasoning
     // combinations BEFORE any broker credential access or network I/O.
-    let body = build_xai_body(
+    let mut body = build_xai_body(
         &cfg.model,
         reasoning_level,
         serde_json::to_value(input)?,
@@ -3954,6 +3954,13 @@ pub(crate) async fn call_xai_responses_stream_inner(
         max_tokens,
     )
     .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+    // Only the validated xai-auth body, before the single exact serialization.
+    // No header, no change to the broker route, no keyless fallback.
+    if cfg.provider == XAI_RESPONSES.broker_provider {
+        if let Some(key) = trace.xai_affinity.key(broker.as_ref()) {
+            body["prompt_cache_key"] = Value::String(key);
+        }
+    }
     stream_broker_responses(
         XAI_RESPONSES,
         cfg,
@@ -4805,6 +4812,14 @@ mod xai_capacity_retry_tests {
     }
 
     async fn run_xai(bodies: Vec<&'static str>, max_retries: u32) -> Run {
+        run_xai_with_trace(bodies, max_retries, &Default::default()).await
+    }
+
+    async fn run_xai_with_trace(
+        bodies: Vec<&'static str>,
+        max_retries: u32,
+        trace: &crate::runtime::trace::TraceContext,
+    ) -> Run {
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let broker: Arc<dyn crate::auth::CredentialBroker> = Arc::new(ScriptedXaiBroker {
@@ -4829,7 +4844,7 @@ mod xai_capacity_retry_tests {
             agent_core::reasoning::ReasoningLevel::Adaptive,
             &tokio_util::sync::CancellationToken::new(),
             max_retries,
-            &crate::runtime::trace::TraceContext::disabled(),
+            trace,
             true,
         )
         .await;
@@ -4845,6 +4860,27 @@ mod xai_capacity_retry_tests {
             seen,
             events,
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn xai_affinity_retries_exact_body_but_never_falls_back_on_rejection() {
+        let mut rt = crate::Runtime::new_headless();
+        rt.set_model("xai-auth/grok-4.5".into());
+        rt.set_env(Some(vec![("SYNAPS_XAI_CACHE_AFFINITY".into(), "1".into())]));
+        let trace = rt.effective_trace_context();
+        let retried = run_xai_with_trace(vec![XAI_CAPACITY_SSE, XAI_SUCCESS_SSE], 3, &trace).await;
+        assert!(retried.result.is_ok());
+        assert_eq!(retried.calls, 2);
+        assert!(retried.seen[0].body.as_ref().unwrap()["prompt_cache_key"].is_string());
+        assert_eq!(retried.seen[0].body_bytes, retried.seen[1].body_bytes);
+        let rejection = concat!(
+            r#"data: {"type":"error","code":"invalid_request_error","param":"prompt_cache_key"}"#,
+            "\n\n",
+        );
+        let rejected = run_xai_with_trace(vec![rejection, XAI_SUCCESS_SSE], 3, &trace).await;
+        assert!(rejected.result.is_err());
+        assert_eq!(rejected.calls, 1);
+        assert_eq!(retried.seen[0].body_bytes, rejected.seen[0].body_bytes);
     }
 
     fn text_events(events: &[StreamEvent]) -> Vec<String> {

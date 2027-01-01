@@ -2312,7 +2312,10 @@ impl SessionActor {
                                     &proposal.prompt,
                                 );
                             }
-                            // Apply the prepared runtime.
+                            // Preparation clones twice. Rejoin only the committed
+                            // same-lane candidate, never a speculative selection.
+                            let mut candidate = candidate;
+                            candidate.inherit_driver_affinity(&self.runtime);
                             *self.runtime = candidate;
                             self.conv.session.model = self.runtime.model().to_owned();
                             self.conv.session.thinking_level =
