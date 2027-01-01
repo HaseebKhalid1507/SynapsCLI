@@ -149,13 +149,15 @@ fn gemini_row(id: &str) -> Option<ProviderRow> {
     })
 }
 
-// xAI: <https://docs.x.ai/developers/pricing> (read 2026-11-23); `-latest`
+// xAI: <https://docs.x.ai/developers/pricing> (read 2026-12-31); `-latest`
 // aliases from <https://docs.x.ai/developers/models>. Long tier is
-// "≥ 200k prompt tokens".
+// "≥ 200k prompt tokens", 256k on Grok 5 Beta, whose row is the beta price
+// (half of its list price).
 fn xai_row(id: &str) -> Option<ProviderRow> {
     const LONG: u64 = 200_000;
     Some(match id {
-        "grok-4.7" | "grok-4.6" => tiered(rates(2.0, 6.0, 0.5), LONG, rates(4.0, 12.0, 1.0)),
+        "grok-5-beta" => tiered(rates(1.0, 3.0, 0.1), 256_000, rates(2.0, 6.0, 0.2)),
+        "grok-4.7" | "grok-4.7-latest" | "grok-4.6" | "grok-4.6-latest" => tiered(rates(2.0, 6.0, 0.5), LONG, rates(4.0, 12.0, 1.0)),
         "grok-4.5" | "grok-4.5-latest" => tiered(rates(2.0, 6.0, 0.3), LONG, rates(4.0, 12.0, 0.6)),
         "grok-4.3"
         | "grok-4.3-latest"
@@ -190,6 +192,17 @@ fn kimi_row(id: &str) -> Option<ProviderRow> {
     })
 }
 
+/// The price the provider's live model list gave for a model without a row
+/// here ([`crate::core::live_models`]).
+fn live_row(model: &str) -> Option<ProviderRow> {
+    let price = crate::core::live_models::get(model)?.price?;
+    let own = |r: crate::core::live_models::LiveRates| rates(r.input, r.output, r.cached);
+    Some(ProviderRow {
+        base: own(price.base),
+        long: price.long.map(|(from, r)| (from, own(r))),
+    })
+}
+
 /// The non-Anthropic price row for a full Synaps model string. The route
 /// prefix picks the provider (the same ID can cost differently elsewhere, e.g.
 /// `groq/openai/gpt-oss-20b`); a bare or unknown-prefix ID has no row.
@@ -199,7 +212,7 @@ fn provider_row(model: &str) -> Option<ProviderRow> {
         "openai-codex" => openai_row(id),
         "github-copilot" => openai_row(id).or_else(|| gemini_row(id)),
         "google" | "google-gemini" => gemini_row(id),
-        "xai-auth" => xai_row(id),
+        "xai-auth" => xai_row(id).or_else(|| live_row(model)),
         "groq" => groq_row(id),
         "kimi" => kimi_row(id),
         _ => None,
@@ -994,7 +1007,9 @@ mod tests {
     #[test]
     fn xai_groq_and_kimi_rows_at_list_price() {
         assert_rates(&[
+            ("xai-auth/grok-5-beta", 1.0, 3.0, 0.1),
             ("xai-auth/grok-4.7", 2.0, 6.0, 0.5),
+            ("xai-auth/grok-4.7-latest", 2.0, 6.0, 0.5),
             ("xai-auth/grok-4.5-latest", 2.0, 6.0, 0.3),
             ("xai-auth/grok-4.20-0309-non-reasoning", 1.25, 2.5, 0.2),
             ("groq/openai/gpt-oss-120b", 0.15, 0.6, 0.075),
@@ -1039,6 +1054,12 @@ mod tests {
                 (2.0, 6.0, 0.5),
                 (4.0, 12.0, 1.0),
             ),
+            (
+                "xai-auth/grok-5-beta",
+                255_999,
+                (1.0, 3.0, 0.1),
+                (2.0, 6.0, 0.2),
+            ),
         ] {
             for (prompt, (i, o, c)) in [(edge, base), (edge + 1, long)] {
                 // Half the prompt cached; 1M output.
@@ -1056,6 +1077,34 @@ mod tests {
         let m = "openai-codex/gpt-5.4-mini";
         let cost = calculate_cost(m, 1_000_000, 0, 0, 0);
         assert!((cost - 0.75).abs() < 1e-9, "${cost}");
+    }
+
+    #[test]
+    fn a_live_price_counts_only_for_a_model_without_a_row() {
+        use crate::core::live_models::{record, LiveModel, LivePrice, LiveRates};
+        let per = |input, output, cached| LiveRates {
+            input,
+            output,
+            cached,
+        };
+        let facts = LiveModel {
+            context_tokens: None,
+            price: Some(LivePrice {
+                base: per(1.0, 3.0, 0.1),
+                long: Some((256_000, per(2.0, 6.0, 0.2))),
+            }),
+        };
+        let listed = "xai-auth/grok-live-price-test";
+        assert!(!has_list_price(listed));
+        for model in [listed, "xai-auth/grok-4.7", "groq/live-price-test"] {
+            record(model, facts);
+        }
+        assert!(has_list_price(listed));
+        assert!((calculate_cost(listed, 100_000, 1_000_000, 0, 0) - 3.1).abs() < 1e-9);
+        assert!((calculate_cost(listed, 1_000_000, 1_000_000, 0, 0) - 8.0).abs() < 1e-9);
+        // The table wins, and only xAI reads live prices.
+        assert!((calculate_cost("xai-auth/grok-4.7", 100_000, 0, 0, 0) - 0.2).abs() < 1e-9);
+        assert!(!has_list_price("groq/live-price-test"));
     }
 
     #[test]

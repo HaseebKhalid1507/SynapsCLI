@@ -940,17 +940,17 @@ mod tests {
 
     #[test]
     fn custom_budget_rejected_on_xai_intrinsic_reasoning_leaves_state_unchanged() {
-        // /thinking 8192 derives High; grok-4.3 has no effort control → reject
+        // /thinking 8192 derives High; grok-4.20-0309-reasoning has no effort control → reject
         // immediately, no mutation, no silent downgrade.
         let mut rt = crate::Runtime::new_headless();
-        rt.set_model("xai-auth/grok-4.3".to_string());
+        rt.set_model("xai-auth/grok-4.20-0309-reasoning".to_string());
         let before_budget = rt.thinking_budget_raw();
         let before_level = rt.reasoning_level();
         let before_explicit = rt.is_reasoning_explicit();
         match handle_engine_command("thinking", "8192", &mut rt) {
             Some(CommandResult::Error(msg)) => {
                 assert!(
-                    msg.contains("xai-auth/grok-4.3"),
+                    msg.contains("xai-auth/grok-4.20-0309-reasoning"),
                     "message names model: {msg}"
                 )
             }
@@ -1012,8 +1012,9 @@ mod tests {
     #[test]
     fn model_command_reports_reasoning_clamp_for_unsupported_explicit_level() {
         let mut rt = crate::Runtime::new_headless();
-        handle_engine_command("thinking", "xhigh", &mut rt).expect("thinking applies");
-        assert_eq!(rt.reasoning_level(), ReasoningLevel::XHigh);
+        rt.set_model("xai-auth/grok-5-beta".to_string());
+        handle_engine_command("thinking", "max", &mut rt).expect("thinking applies");
+        assert_eq!(rt.reasoning_level(), ReasoningLevel::Max);
         match handle_engine_command("model", "xai-auth/grok-4.6", &mut rt) {
             Some(CommandResult::ModelChanged {
                 model,
@@ -1023,7 +1024,7 @@ mod tests {
                 assert_eq!(
                     reasoning_clamped,
                     Some(crate::runtime::ReasoningClamp {
-                        from: ReasoningLevel::XHigh,
+                        from: ReasoningLevel::Max,
                         to: ReasoningLevel::High,
                     })
                 );

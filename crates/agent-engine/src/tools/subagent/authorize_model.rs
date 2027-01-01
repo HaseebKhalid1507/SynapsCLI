@@ -43,6 +43,7 @@ impl Tool for SubagentModelAuthorizeTool {
                 "worker-model authorization denied: model identity exceeds 256 bytes".into(),
             ));
         }
+        super::prepare_worker_model(model).await;
         let model = crate::orchestration::validate_user_authorizable_model(model)
             .map_err(RuntimeError::Tool)?;
         let policy = ctx

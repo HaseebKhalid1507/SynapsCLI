@@ -24,6 +24,22 @@ All notable changes to this project will be documented in this file.
   [hooks.md](docs/extensions/hooks.md#subagent-workers).
 - **Tool hooks name their call.** `before_tool_call` and `after_tool_call`
   carry `tool_call_id`, the same on both events of one call.
+- **xAI models come from xAI's live list.** New Grok text models appear in the
+  picker without an update, with their thinking levels, picture input, context
+  window and price. See [docs/providers/xai.md](docs/providers/xai.md).
+- **Grok 5 Beta** (`xai-auth/grok-5-beta`), for accounts that have access.
+- **Pictures and PDFs for Grok models**, attached or returned by a tool. GIFs are
+  sent as a PNG of their first frame.
+
+### Changed
+
+- Grok models use their documented context windows (500,000 or 1,000,000 tokens)
+  instead of 200,000. `grok-4.5` and `grok-4.6` also offer `xhigh`; `grok-4.3`
+  offers named levels and `off`, and now defaults to `low`.
+- After a switch to an OpenAI-compatible or Responses/Codex model that can't take
+  pictures or PDFs, earlier ones are replaced by a short text in the request. The
+  saved conversation keeps them.
+- xAI requests are sent with `store: false`.
 
 ### Fixed
 

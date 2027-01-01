@@ -16,28 +16,28 @@ use std::{
 };
 
 const MAX_SIDE: u32 = 2000;
-const MAX_PIXELS: u64 = 16_000_000;
+pub(super) const MAX_PIXELS: u64 = 16_000_000;
 // image 0.24 partial library guard, NOT a total JPEG decoder memory ceiling:
 // limits are not propagated to JPEG internals (e.g. progressive buffers).
 // The 16 MP cap and one worker bound workload, not decoder memory to 128 MiB.
-const MAX_ALLOC: u64 = 128 * 1024 * 1024;
+pub(super) const MAX_ALLOC: u64 = 128 * 1024 * 1024;
 const CACHE_BYTES: usize = 16 * 1024 * 1024;
 const CACHE_COUNT: usize = 16;
 /// Remembered projected sizes (about 60 bytes each).
 const SIZE_COUNT: usize = 4096;
-const INVALID: &str = "Image projection failed: corrupt or unsupported image; export a static PNG/JPEG at most 2000 pixels per side and reattach it";
-const RESOURCE: &str = "Image projection exceeds resource limits; export a static PNG/JPEG at most 2000 pixels per side and reattach it";
+pub(super) const INVALID: &str = "Image projection failed: corrupt or unsupported image; export a static PNG/JPEG at most 2000 pixels per side and reattach it";
+pub(super) const RESOURCE: &str = "Image projection exceeds resource limits; export a static PNG/JPEG at most 2000 pixels per side and reattach it";
 const NEW_INPUT_OVER_BUDGET: &str = "The images in this message exceed the request budget once resized to at most 2000 pixels per side; attach fewer images at a time or export smaller ones";
 /// What a history image that cannot be sent leaves in its place.
-const UNSENDABLE: &str = "[Image omitted: it could not be sent within the image limits. Re-export it as a static PNG or JPEG at most 2000 pixels per side and attach or read it again if it is still needed.]";
+pub(super) const UNSENDABLE: &str = "[Image omitted: it could not be sent within the image limits. Re-export it as a static PNG or JPEG at most 2000 pixels per side and attach or read it again if it is still needed.]";
 
 /// Where an image block sits: `content[block]` of message `msg`, or
 /// `content[block].content[inner]` for media nested in a `tool_result`.
 #[derive(Clone, Copy, Debug)]
-struct Slot {
-    msg: usize,
-    block: usize,
-    inner: Option<usize>,
+pub(super) struct Slot {
+    pub(super) msg: usize,
+    pub(super) block: usize,
+    pub(super) inner: Option<usize>,
 }
 
 fn is_image(block: &Value) -> bool {
@@ -47,7 +47,7 @@ fn is_image(block: &Value) -> bool {
 /// Every image block in send order, oldest first. Mirrors the shapes the
 /// attachment preflight admits: top-level `content[]` and one level of
 /// `tool_result.content[]`.
-fn image_slots(messages: &[SharedMessage]) -> Vec<Slot> {
+pub(super) fn image_slots(messages: &[SharedMessage]) -> Vec<Slot> {
     let mut slots = Vec::new();
     for (msg, message) in messages.iter().enumerate() {
         let Some(blocks) = message["content"].as_array() else {
@@ -76,7 +76,7 @@ fn image_slots(messages: &[SharedMessage]) -> Vec<Slot> {
     slots
 }
 
-fn block_at(messages: &[SharedMessage], slot: Slot) -> &Value {
+pub(super) fn block_at(messages: &[SharedMessage], slot: Slot) -> &Value {
     let outer = &messages[slot.msg]["content"][slot.block];
     match slot.inner {
         Some(inner) => &outer["content"][inner],
@@ -85,10 +85,10 @@ fn block_at(messages: &[SharedMessage], slot: Slot) -> &Value {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct Projection {
-    data: String,
-    mime: &'static str,
-    note: String,
+pub(super) struct Projection {
+    pub(super) data: String,
+    pub(super) mime: &'static str,
+    pub(super) note: String,
 }
 
 /// What a projected image puts on the wire in place of its original's data.
@@ -107,7 +107,7 @@ impl From<&Projection> for Size {
 }
 
 #[derive(Default)]
-struct Cache {
+pub(super) struct Cache {
     entries: VecDeque<([u8; 32], Arc<Projection>)>,
     bytes: usize,
     /// Sizes outlive the evicted outputs: an image retired for its projected
@@ -115,13 +115,13 @@ struct Cache {
     sizes: HashMap<[u8; 32], Size>,
 }
 impl Cache {
-    fn get(&self, key: &[u8; 32]) -> Option<Arc<Projection>> {
+    pub(super) fn get(&self, key: &[u8; 32]) -> Option<Arc<Projection>> {
         self.entries
             .iter()
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.clone())
     }
-    fn insert(&mut self, key: [u8; 32], value: Arc<Projection>) {
+    pub(super) fn insert(&mut self, key: [u8; 32], value: Arc<Projection>) {
         if self.sizes.len() >= SIZE_COUNT {
             self.sizes.clear();
         }
@@ -158,7 +158,7 @@ impl Write for BoundedOutput {
     }
 }
 
-fn encode(image: &image::DynamicImage, jpeg: bool, limit: usize) -> Result<Vec<u8>, String> {
+pub(super) fn encode(image: &image::DynamicImage, jpeg: bool, limit: usize) -> Result<Vec<u8>, String> {
     let mut out = BoundedOutput {
         bytes: Vec::new(),
         limit,
@@ -477,6 +477,20 @@ pub async fn hold_gate_for_tests() -> tokio::sync::OwnedSemaphorePermit {
         .expect("the gate is never closed")
 }
 
+/// The one decoder permit; a query job does not wait for it.
+pub(super) async fn decoder_permit() -> Result<tokio::sync::OwnedSemaphorePermit, String> {
+    if NONBLOCKING.try_with(|n| *n).unwrap_or(false) {
+        Arc::clone(gate())
+            .try_acquire_owned()
+            .map_err(|_| IMAGE_GATE_BUSY.to_string())
+    } else {
+        Arc::clone(gate())
+            .acquire_owned()
+            .await
+            .map_err(|_| RESOURCE.to_string())
+    }
+}
+
 /// Acquire before spawn, then MOVE the permit inside blocking work. Cancellation
 /// of the async waiter cannot admit another decoder while this one still runs.
 /// Only projected bytes/metadata survive in the process-wide bounded memo cache.
@@ -492,16 +506,7 @@ pub(super) async fn enforce_image_limits(
     if image_slots(messages).is_empty() {
         return Ok(original);
     }
-    let permit = if NONBLOCKING.try_with(|n| *n).unwrap_or(false) {
-        Arc::clone(gate())
-            .try_acquire_owned()
-            .map_err(|_| IMAGE_GATE_BUSY.to_string())?
-    } else {
-        Arc::clone(gate())
-            .acquire_owned()
-            .await
-            .map_err(|_| RESOURCE)?
-    };
+    let permit = decoder_permit().await?;
     let mut outgoing = messages.to_vec();
     let (outgoing, retention) = blocking_with_permit(permit, move || {
         let retention = enforce_with_retirement(
@@ -516,7 +521,7 @@ pub(super) async fn enforce_image_limits(
     Ok(retention)
 }
 
-async fn blocking_with_permit<T: Send + 'static>(
+pub(super) async fn blocking_with_permit<T: Send + 'static>(
     permit: tokio::sync::OwnedSemaphorePermit,
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {

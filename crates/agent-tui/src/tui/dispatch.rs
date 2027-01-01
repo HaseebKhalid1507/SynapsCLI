@@ -54,37 +54,41 @@ fn spawn_auto_catalog_refreshes(app: &mut App, http: &LazyHttp) {
                 .map(|models| {
                     models
                         .into_iter()
-                        .map(|model| {
-                            let full_id = model.runtime_id();
-                            let label = model.display_label().to_string();
-                            let mut metadata = Vec::new();
-                            if let Some(context) = model.context_tokens {
-                                metadata.push(if context >= 1_000_000 {
-                                    format!("{}M ctx", context / 1_000_000)
-                                } else if context >= 1_000 {
-                                    format!("{}K ctx", context / 1_000)
-                                } else {
-                                    format!("{context} ctx")
-                                });
-                            }
-                            match model.reasoning {
-                                synaps_cli::runtime::openai::catalog::ReasoningSupport::None => {}
-                                synaps_cli::runtime::openai::catalog::ReasoningSupport::Unknown => {
-                                }
-                                _ => metadata.push("thinking".to_string()),
-                            }
-                            if model.pricing.has_internal_reasoning_cost() {
-                                metadata.push("reasoning $".to_string());
-                            }
-                            models::ExpandedModelEntry::with_metadata(
-                                full_id, label, false, metadata,
-                            )
-                        })
+                        .map(live_model_entry)
                         .collect()
                 });
             let _ = tx.send((key, result));
         });
     }
+}
+
+/// A live catalog row as the picker shows it.
+fn live_model_entry(
+    model: synaps_cli::runtime::openai::catalog::CatalogModel,
+) -> models::ExpandedModelEntry {
+    use synaps_cli::runtime::openai::catalog::{ReasoningSupport, XAI_PROVIDER_KEY};
+    let full_id = model.runtime_id();
+    let label = model.display_label().to_string();
+    let mut metadata = Vec::new();
+    if let Some(context) = model.context_tokens {
+        metadata.push(if context >= 1_000_000 {
+            format!("{}M ctx", context / 1_000_000)
+        } else if context >= 1_000 {
+            format!("{}K ctx", context / 1_000)
+        } else {
+            format!("{context} ctx")
+        });
+    }
+    if !matches!(model.reasoning, ReasoningSupport::None | ReasoningSupport::Unknown) {
+        metadata.push("thinking".to_string());
+    }
+    if model.pricing.has_internal_reasoning_cost() {
+        metadata.push("reasoning $".to_string());
+    }
+    if model.provider_key == XAI_PROVIDER_KEY && !synaps_cli::pricing::has_list_price(&full_id) {
+        metadata.push("price unknown".to_string());
+    }
+    models::ExpandedModelEntry::with_metadata(full_id, label, false, metadata)
 }
 
 /// The borrow bundle: everything `run()`'s event loop lends the dispatch for
@@ -1445,32 +1449,7 @@ pub(crate) async fn handle_input_action(
                 .map(|models| {
                     models
                         .into_iter()
-                        .map(|model| {
-                            let full_id = model.runtime_id();
-                            let label = model.display_label().to_string();
-                            let mut metadata = Vec::new();
-                            if let Some(context) = model.context_tokens {
-                                metadata.push(if context >= 1_000_000 {
-                                    format!("{}M ctx", context / 1_000_000)
-                                } else if context >= 1_000 {
-                                    format!("{}K ctx", context / 1_000)
-                                } else {
-                                    format!("{context} ctx")
-                                });
-                            }
-                            match model.reasoning {
-                                synaps_cli::runtime::openai::catalog::ReasoningSupport::None => {}
-                                synaps_cli::runtime::openai::catalog::ReasoningSupport::Unknown => {
-                                }
-                                _ => metadata.push("thinking".to_string()),
-                            }
-                            if model.pricing.has_internal_reasoning_cost() {
-                                metadata.push("reasoning $".to_string());
-                            }
-                            models::ExpandedModelEntry::with_metadata(
-                                full_id, label, false, metadata,
-                            )
-                        })
+                        .map(live_model_entry)
                         .collect()
                 });
                 let _ = tx.send((provider_key, result));

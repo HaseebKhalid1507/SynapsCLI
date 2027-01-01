@@ -101,7 +101,7 @@ Local models: Synaps targets Ollama's default `http://localhost:11434/v1`. LM St
 - **Sessions outlive the window.** A background daemon owns every session. `/sessions` lists them, and pinned ones come back after a restart. [More](docs/daemon-mode.md)
 - **Every terminal is you.** Attach several clients to one session; any of them can type, steer, or take over.
 - **Run a crew.** Named subagents work in parallel. Open any one in its own view and steer it mid-flight. [More](docs/subagent-watch.md)
-- **Any model.** Claude, Codex, Grok, Copilot, Gemini, Kimi, [Meta Muse](docs/providers/muse.md), Azure, Bedrock, Vertex, any OpenAI-compatible endpoint, or Ollama.
+- **Any model.** Claude, Codex, [Grok](docs/providers/xai.md), Copilot, Gemini, Kimi, [Meta Muse](docs/providers/muse.md), Azure, Bedrock, Vertex, any OpenAI-compatible endpoint, or Ollama.
 - **Credentials stay in the broker.** Agents get short-lived, scoped tokens, never your keys. Several accounts per provider. [More](docs/providers/multi-account-broker.md)
 - **Bounded turns, when you want them.** Optional caps on rounds, tool calls, time, tokens and cost.
 - **Long sessions stay cheap.** The prompt cache lasts an hour on a Claude subscription, large tool output waits on disk behind a short preview, re-reads of unchanged files are deduplicated, and workers roll their context over instead of filling the window.

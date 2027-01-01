@@ -463,6 +463,33 @@ pub(crate) fn resolve_subagent_thinking(
     }
 }
 
+/// Load the live capability evidence of a model about to be trusted or run
+/// as a worker ([`ensure_live_catalog_for`]): a daemon may never have read
+/// the list that model is on. Goes through the process-wide broker, which
+/// every host and runtime installs from its own credential source.
+///
+/// [`ensure_live_catalog_for`]: crate::runtime::openai::catalog::ensure_live_catalog_for
+pub(crate) async fn prepare_worker_model(model: &str) {
+    if crate::runtime::openai::catalog::has_live_evidence_provider(model) {
+        let broker = crate::auth::broker::global_broker();
+        crate::runtime::openai::catalog::ensure_live_catalog_for(model, &broker).await;
+    }
+}
+
+/// [`prepare_worker_model`] for the model a spawn will resolve to. A
+/// requested model the session may not use is denied without any request.
+pub(crate) async fn prepare_spawn_model(
+    policy: &crate::orchestration::OrchestrationRuntime,
+    requested: Option<&str>,
+    configured: Option<&str>,
+) {
+    match (requested, configured) {
+        (Some(model), _) if policy.preflight(model).is_ok() => prepare_worker_model(model).await,
+        (Some(_), _) | (None, None) => {}
+        (None, Some(model)) => prepare_worker_model(model.trim()).await,
+    }
+}
+
 /// Last reasoning mutation before dispatch: neither model defaults nor a
 /// foreground Ultra inheritance may override the worker's selected effort.
 pub(crate) fn apply_subagent_thinking(

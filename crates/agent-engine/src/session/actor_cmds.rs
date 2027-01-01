@@ -707,7 +707,7 @@ mod tests {
     async fn restore_session_reasoning_clamps_unsupported_level() {
         let mut runtime = Runtime::new().await.unwrap();
         runtime.set_model("xai-auth/grok-4.6".to_string());
-        let clamp = runtime.restore_session_reasoning("xhigh");
+        let clamp = runtime.restore_session_reasoning("max");
         assert!(clamp.is_some());
         assert_eq!(
             runtime.reasoning_level(),

@@ -700,7 +700,7 @@ async fn load_rpc_user_content(
     let candidate = std::sync::Arc::new(serde_json::json!({"role": "user", "content": content}));
     let mut proposed = existing_messages.to_vec();
     proposed.push(candidate);
-    agent_engine::runtime::attachments::validate_messages(model, &proposed)?;
+    agent_engine::runtime::attachments::validate_history_for_request(model, &proposed)?;
     // Return the content (not the full message) — caller wraps it.
     Ok((content, count))
 }

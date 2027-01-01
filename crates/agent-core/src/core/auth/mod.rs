@@ -63,7 +63,8 @@ pub use broker::{
     broker_from_source, global_broker, global_broker_install_count, local_auth_state,
     preflight_cloud_capability, set_global_broker, AccessToken, BrokerError, CredentialBroker,
     CredentialKind, LocalBroker, PinnedToken, ProviderStatus, ProxyByteStream, ProxyMethod,
-    ProxyRequest, ProxyResponse, RemoteBroker, StaticKeyStatus, MAX_PROXY_REQUEST_BYTES,
+    ProxyRequest, ProxyResponse, RemoteBroker, StaticKeyStatus, MAX_LOCAL_XAI_REQUEST_BYTES,
+    MAX_PROXY_REQUEST_BYTES,
     MAX_PROXY_RESPONSE_BYTES, MAX_UPSTREAM_ERROR_BYTES, PROXY_REQUEST_TIMEOUT,
 };
 pub use broker_token::{

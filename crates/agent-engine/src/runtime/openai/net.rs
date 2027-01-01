@@ -91,8 +91,7 @@ fn humanize_broker_status_message(qualified_model: &str, msg: &str) -> Option<St
         return None;
     }
     let status = crate::runtime::trace::openai::broker_error_status(msg)?;
-    let label = broker_error_label(msg)?;
-    crate::core::error::humanize_proxy_status_error(provider, status, Some(label))
+    crate::core::error::humanize_proxy_status_error(provider, status, broker_error_label(msg))
 }
 
 /// Admit only the complete broker-authored HTTP status envelope. Other broker

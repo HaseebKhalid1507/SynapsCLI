@@ -251,14 +251,38 @@ pub fn model_keeps_earlier_thinking(model: &str) -> bool {
 /// Exception: models whose only published window is larger and that need no
 /// opt-in header. GPT-6.3 Astra and GPT-6.2 Astra and Sol publish a
 /// 1,050,000-token context window (922,000 max input, 128,000 max output).
-/// Exact ids only, bare or `openai-codex/`-qualified.
+/// Exact ids only, bare or `openai-codex/`-qualified. xAI models have one
+/// published window each and no opt-in either
+/// (<https://docs.x.ai/developers/models>); an `xai-auth/` id missing here
+/// uses the window xAI's live model list gave, if this process has read it.
 pub fn context_window_for_model(model: &str) -> u64 {
     match model {
         "gpt-6.3-astra" | "openai-codex/gpt-6.3-astra" => 1_050_000,
         "gpt-6.2-astra" | "openai-codex/gpt-6.2-astra" => 1_050_000,
         "gpt-6.2-sol" | "openai-codex/gpt-6.2-sol" => 1_050_000,
-        _ => 200_000,
+        _ => model
+            .strip_prefix("xai-auth/")
+            .and_then(|id| {
+                xai_context_window(id).or_else(|| super::live_models::get(model)?.context_tokens)
+            })
+            .unwrap_or(200_000),
     }
+}
+
+/// Published context window of an exact xAI model id, input and output
+/// together (<https://docs.x.ai/developers/models>, read 2026-12-31).
+pub fn xai_context_window(id: &str) -> Option<u64> {
+    Some(match id {
+        "grok-5-beta" => 576_000,
+        "grok-4.7" | "grok-4.7-latest" | "grok-4.6" | "grok-4.6-latest" | "grok-4.5"
+        | "grok-4.5-latest" => 500_000,
+        "grok-4.3"
+        | "grok-4.3-latest"
+        | "grok-4.20-0309-reasoning"
+        | "grok-4.20-0309-non-reasoning"
+        | "grok-4.20-multi-agent-0309" => 1_000_000,
+        _ => return None,
+    })
 }
 
 #[cfg(test)]

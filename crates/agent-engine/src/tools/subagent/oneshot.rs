@@ -99,15 +99,18 @@ impl Tool for SubagentTool {
         };
         let subagent_id = NEXT_SUBAGENT_ID.fetch_add(1, Ordering::Relaxed);
         let orchestration_id = format!("sa_{}", subagent_id);
-        let decision = ctx
+        let orchestration = ctx
             .capabilities
             .orchestration
             .as_ref()
-            .ok_or_else(|| RuntimeError::Tool("delegation policy unavailable".into()))?
+            .ok_or_else(|| RuntimeError::Tool("delegation policy unavailable".into()))?;
+        let configured_model = config.subagent_model.as_deref();
+        super::prepare_spawn_model(orchestration, requested_model, configured_model).await;
+        let decision = orchestration
             .resolve_and_authorize_with_default(
                 &orchestration_id,
                 requested_model,
-                config.subagent_model.as_deref(),
+                configured_model,
             )
             .map_err(|error| RuntimeError::Tool(error.to_string()))?;
         let model = decision.model.as_str().to_owned();

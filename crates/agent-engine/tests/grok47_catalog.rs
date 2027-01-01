@@ -50,11 +50,16 @@ fn grok47_validation_and_picker_share_exact_reasoning_capability() {
 }
 
 #[test]
-fn grok47_does_not_authorize_guessed_aliases_or_change_existing_models() {
-    for id in ["grok-4.7-latest", "grok-4.70", "grok-4.7-preview"] {
+fn an_id_like_grok47_routes_but_borrows_none_of_its_capabilities() {
+    for id in ["grok-4.70", "grok-4.7-preview"] {
+        let model = format!("xai-auth/{id}");
         assert!(catalog::xai_model(id).is_none());
-        assert!(resolve_route(&format!("xai-auth/{id}")).is_none());
         assert!(catalog::xai_static_capability(id).is_none());
+        assert_eq!(
+            resolve_route(&model).expect("xAI decides").endpoint,
+            "https://api.x.ai/v1"
+        );
+        assert!(validation::validate_reasoning_mutation(&model, High).is_err());
     }
     assert!(resolve_route("xai-auth/grok-4.6").is_some());
     assert!(resolve_route("xai-auth/grok-4.5").is_some());

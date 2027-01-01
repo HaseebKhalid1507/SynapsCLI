@@ -391,6 +391,7 @@ impl Tool for SubagentResumeTool {
             .orchestration
             .as_ref()
             .ok_or_else(|| RuntimeError::Tool("delegation policy unavailable".into()))?;
+        super::prepare_spawn_model(orchestration, Some(&model), None).await;
         orchestration
             .reserve_delegation(&handle_id, ctx.capabilities.delegation_parent.as_deref())
             .map_err(|reason| {

@@ -4780,7 +4780,9 @@ impl SessionActor {
         // Capability evidence must exist in THIS (possibly daemon) process
         // before the mutation is validated and a reasoning clamp decided.
         match &setting {
-            SessionSetting::Model { model } => self.runtime.prepare_model_capabilities(model).await,
+            SessionSetting::Model { model } | SessionSetting::GrantWorkerModel { model } => {
+                self.runtime.prepare_model_capabilities(model).await
+            }
             SessionSetting::ReasoningLevel { .. } => {
                 let model = self.runtime.model().to_string();
                 self.runtime.prepare_model_capabilities(&model).await;

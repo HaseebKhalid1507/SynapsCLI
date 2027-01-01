@@ -126,6 +126,8 @@ impl Tool for SubagentStartTool {
             .orchestration
             .as_ref()
             .ok_or_else(|| RuntimeError::Tool("delegation policy unavailable".into()))?;
+        let configured_model = config.subagent_model.as_deref();
+        super::prepare_spawn_model(orchestration, requested_model, configured_model).await;
         orchestration
             .reserve_delegation(&handle_id, ctx.capabilities.delegation_parent.as_deref())
             .map_err(|reason| RuntimeError::Tool(format!("delegation denied: {reason}")))?;
@@ -133,7 +135,7 @@ impl Tool for SubagentStartTool {
             .resolve_and_authorize_with_default(
                 &handle_id,
                 requested_model,
-                config.subagent_model.as_deref(),
+                configured_model,
             )
             .map_err(|error| {
                 orchestration
